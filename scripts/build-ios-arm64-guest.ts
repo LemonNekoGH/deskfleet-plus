@@ -376,10 +376,10 @@ export async function buildArm64GuestDiskImage(options: {
       "/opt/deskfleet/node --version",
       "echo '--- ldd deskfleet.node ---'",
       "ldd /opt/deskfleet/deskfleet.node",
-      "echo '--- smoke test deskfleet-daemon status ---'",
-      "status_json=$(HOME=/tmp XDG_CONFIG_HOME=/tmp XDG_DATA_HOME=/tmp /opt/deskfleet/deskfleet-daemon status)",
-      'echo "ARM64 daemon OK: $status_json"',
-      'echo "$status_json" | grep -q \'"registrations"\'',
+      "echo '--- smoke test deskfleet-daemon --info ---'",
+      "info_json=$(HOME=/tmp XDG_CONFIG_HOME=/tmp XDG_DATA_HOME=/tmp /opt/deskfleet/deskfleet-daemon --info)",
+      'echo "ARM64 daemon OK: $info_json"',
+      'echo "$info_json" | grep -q \'"native"\'',
     ].join("\n")
     execFileSync(
       "docker",
