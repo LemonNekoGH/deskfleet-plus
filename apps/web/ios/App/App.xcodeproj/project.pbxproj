@@ -380,14 +380,14 @@
 			);
 			inputPaths = (
 			);
-			name = "Bundle RISC-V Guest Firmware";
+			name = "Bundle Optional ARM64 Guest Overrides";
 			outputFileListPaths = (
 			);
 			outputPaths = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -eu\nGUEST_SRC=\"$SRCROOT/../../../../packages/capacitor-bridge/ios/Frameworks/Guest\"\nif [ \"${PLATFORM_NAME:-iphoneos}\" = \"iphonesimulator\" ] && [ ! -d \"$GUEST_SRC\" ]; then\n  exit 0\nfi\nGUEST_DST=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Guest\"\nrm -rf \"$GUEST_DST\"\nmkdir -p \"$GUEST_DST\"\nfor f in fw_payload.bin fw_jump.bin; do\n  if [ -f \"$GUEST_SRC/$f\" ]; then\n    cp \"$GUEST_SRC/$f\" \"$GUEST_DST/$f\"\n  fi\ndone\n";
+			shellScript = "set -eu\nGUEST_SRC=\"$SRCROOT/../../../../packages/capacitor-bridge/ios/Frameworks/Guest\"\nGUEST_DST=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Guest\"\nrm -rf \"$GUEST_DST\"\nif [ ! -d \"$GUEST_SRC\" ]; then\n  exit 0\nfi\nmkdir -p \"$GUEST_DST\"\nfor f in Image initrd.img; do\n  if [ -f \"$GUEST_SRC/$f\" ]; then\n    cp \"$GUEST_SRC/$f\" \"$GUEST_DST/$f\"\n  fi\ndone\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

@@ -90,17 +90,17 @@ jobs:
       IOS_GOOGLE_SERVICE_INFO_PLIST: ${{ secrets.IOS_GOOGLE_SERVICE_INFO_PLIST }}
 
   ios_guest:
-    name: Update iOS RISC-V 64 guest image
+    name: Update iOS ARM64 guest image
     needs: [validate, test]
     # Only refresh the live pre-baked guest image on formal stable releases.
     if: >-
       ${{ !cancelled() && needs.validate.result == 'success' &&
           needs.validate.outputs.prerelease != 'true' &&
           (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.validate.outputs.skip_test == 'true')) }}
-    uses: ./.github/workflows/ios-guest-riscv64.yml
+    uses: ./.github/workflows/ios-guest-arm64.yml
     with:
       publish_release: true
-      release_tag: ios-guest-riscv64
+      release_tag: ios-guest-arm64
     permissions:
       contents: write
 

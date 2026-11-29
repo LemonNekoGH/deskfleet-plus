@@ -8,7 +8,7 @@ import Foundation
 internal enum IosScreenShareProtocol {
     static let appGroupId = "group.moe.remon.deskfleet.plus"
     static let replayKitSocketFileName = "df-screen.sock"
-    static let guestBridgeHost = "192.168.0.254"
+    static let guestBridgeHost = "10.0.2.2"
     static let coreDeviceHostIp = "10.7.0.1"
 
     static let frameKindKeepalive: UInt8 = 0

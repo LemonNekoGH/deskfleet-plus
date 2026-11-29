@@ -24,13 +24,13 @@ let package = Package(
             path: "ios/Frameworks/IshPlusRPPairing.xcframework"
         ),
         .binaryTarget(
-            name: "Librvvm",
-            path: "ios/Frameworks/Librvvm.xcframework"
+            name: "Arm64Emu",
+            path: "ios/Frameworks/Arm64Emu.xcframework"
         ),
         .target(
             name: "RvvmRuntime",
             dependencies: [
-                "Librvvm"
+                "Arm64Emu"
             ],
             path: "ios/Sources/RvvmRuntime",
             publicHeadersPath: "include",
@@ -48,7 +48,7 @@ let package = Package(
                 .product(name: "FirebaseAnalytics", package: "firebase-ios-sdk"),
                 "DeskfleetDesktopViewerFFI",
                 "IshPlusRPPairing",
-                "Librvvm",
+                "Arm64Emu",
                 "RvvmRuntime"
             ],
             path: "ios/Sources/DeskFleetBridge",

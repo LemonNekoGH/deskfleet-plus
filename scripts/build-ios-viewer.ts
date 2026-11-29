@@ -77,50 +77,26 @@ export const STIKJIT_SPEC: BinaryArtifactSpec = {
 }
 
 /**
- * LekKit/RVVM pinned source archive. Only the MPL-2.0 librvvm static library is built;
- * GPL-3.0 CLI entry points (src/main.c, src/rvvm_user_main.c) are deleted prior to build.
+ * sylirre/arm64emu-system pinned source archive (Apache-2.0, pure C11 AArch64 full-system
+ * emulator with AArch64 host JIT, virtio-blk/net/9p/console, and usernet NAT).
  */
-export const RVVM_SOURCE_SPEC: BinaryArtifactSpec = {
-  name: "librvvm source",
-  version: "0.7-abb3ace2",
-  filename: "RVVM-abb3ace2cd5a8ed7be00394212551abd630745e1.tar.gz",
-  url: "https://github.com/LekKit/RVVM/archive/abb3ace2cd5a8ed7be00394212551abd630745e1.tar.gz",
-  sha256: "edcfecc27461ee1caf5058802939cdabc8d50e4d45438532631b67098509bbd4",
+export const ARM64EMU_SOURCE_SPEC: BinaryArtifactSpec = {
+  name: "arm64emu-system source",
+  version: "55c8128c",
+  filename: "arm64emu-system-55c8128cb02d8ba3809f6579f7c6d316537e0546.tar.gz",
+  url: "https://github.com/sylirre/arm64emu-system/archive/55c8128cb02d8ba3809f6579f7c6d316537e0546.tar.gz",
+  sha256: "0215526ea53302474091d99bc65ef51a596964b79e0ff2af9606d481209a6b88",
 }
 
 /**
- * OpenSBI + U-Boot RISC-V guest firmware (mere-aggregation guest binary loaded inside VM).
+ * CLI-only source excluded when building the embeddable libarm64emu static library.
  */
-export const RVVM_FW_PAYLOAD_SPEC: BinaryArtifactSpec = {
-  name: "RVVM fw_payload.bin",
-  version: "v0.5",
-  filename: "fw_payload.bin",
-  url: "https://github.com/LekKit/RVVM/releases/download/v0.5/fw_payload.bin",
-  sha256: "5b7e6bd7afb302f61f643571a032bcaac9b9432cabd72c64419a02f971fa11f7",
-}
-
-/**
- * OpenSBI jump RISC-V guest firmware (BSD-2-Clause, loaded when booting a direct Linux Image).
- */
-export const RVVM_FW_JUMP_SPEC: BinaryArtifactSpec = {
-  name: "RVVM fw_jump.bin",
-  version: "v0.5",
-  filename: "fw_jump.bin",
-  url: "https://github.com/LekKit/RVVM/releases/download/v0.5/fw_jump.bin",
-  sha256: "bcf41493ee53e040555b0384b573fcb45f87d57d9df2715d6846a178abd9e0d7",
-}
-
-/**
- * GPL-licensed CLI entry points in the upstream RVVM archive that must be removed
- * before compiling the MPL-2.0 librvvm static library.
- */
-export const RVVM_EXCLUDED_GPL_SOURCES: readonly string[] = [
+export const ARM64EMU_EXCLUDED_SOURCES: readonly string[] = [
   "src/main.c",
-  "src/rvvm_user_main.c",
 ]
 
 /**
- * Legacy GPL QEMU/iSH+ artifacts that must never be present in staged iOS frameworks.
+ * Legacy GPL QEMU/iSH+ and retired RISC-V artifacts that must never be present in staged iOS frameworks.
  */
 export const FORBIDDEN_STAGED_ARTIFACTS: readonly string[] = [
   "libqemu-aarch64-softmmu.dylib",
@@ -130,6 +106,9 @@ export const FORBIDDEN_STAGED_ARTIFACTS: readonly string[] = [
   "Guest/modloop",
   "Guest/support.img",
   "Guest/4k",
+  "Guest/fw_payload.bin",
+  "Guest/fw_jump.bin",
+  "Librvvm.xcframework",
   "MoltenVK.framework",
 ]
 
@@ -491,188 +470,161 @@ export function stageStikJitFramework(
 }
 
 /**
- * Deletes GPL-3.0 CLI entry points from an extracted RVVM source tree so only
- * the MPL-2.0 librvvm library sources remain before CMake configuration.
+ * Collects all C11 library sources from a patched arm64emu-system tree,
+ * excluding CLI entry points (src/main.c).
  */
-export function purgeGplRvvmSources(rvvmSourceDir: string): string[] {
-  const removed: string[] = []
-  for (const rel of RVVM_EXCLUDED_GPL_SOURCES) {
-    const target = join(rvvmSourceDir, rel)
-    if (existsSync(target)) {
-      rmSync(target, { force: true })
-      removed.push(rel)
+export function collectArm64EmuSources(srcRoot: string): string[] {
+  const dirs = ["src", "src/devices", "src/fdt", "src/net", "src/jit"]
+  const excluded = new Set(ARM64EMU_EXCLUDED_SOURCES)
+  const sources: string[] = []
+  for (const relDir of dirs) {
+    const absDir = join(srcRoot, relDir)
+    if (!existsSync(absDir)) continue
+    for (const file of readdirSync(absDir).sort()) {
+      if (!file.endsWith(".c")) continue
+      const rel = `${relDir}/${file}`
+      if (excluded.has(rel)) continue
+      sources.push(join(srcRoot, rel))
     }
   }
-  for (const rel of RVVM_EXCLUDED_GPL_SOURCES) {
-    if (existsSync(join(rvvmSourceDir, rel))) {
-      throw new Error(`Failed to remove GPL source ${rel} from RVVM tree`)
+  return sources
+}
+
+/**
+ * Removes legacy GPL QEMU/iSH+ and retired librvvm/OpenSBI artifacts from Frameworks/.
+ */
+export function purgeForbiddenStagedArtifacts(frameworksDir: string): string[] {
+  mkdirSync(frameworksDir, { recursive: true })
+  const removed: string[] = []
+  for (const forbidden of FORBIDDEN_STAGED_ARTIFACTS) {
+    const target = join(frameworksDir, forbidden)
+    if (existsSync(target)) {
+      rmSync(target, { recursive: true, force: true })
+      removed.push(forbidden)
     }
   }
   return removed
 }
 
-/**
- * Stages public MPL-2.0 headers and modulemap for Librvvm.xcframework.
- */
-export function prepareLibrvvmHeaders(rvvmSourceDir: string, headersDir: string): string {
-  rmSync(headersDir, { recursive: true, force: true })
-  const rvvmPublicDir = join(headersDir, "rvvm")
-  mkdirSync(rvvmPublicDir, { recursive: true })
-
-  const srcIncludeDir = join(rvvmSourceDir, "include/rvvm")
-  for (const file of readdirSync(srcIncludeDir)) {
-    if (!file.endsWith(".h")) continue
-    copyFileSync(join(srcIncludeDir, file), join(rvvmPublicDir, file))
-  }
-
-  const extraMplHeaders: readonly [string, string][] = [
-    ["src/util/rvvmlib.h", "rvvmlib.h"],
-    ["src/devices/chardev.h", "chardev.h"],
-    ["src/devices/ns16550a.h", "ns16550a.h"],
-    ["src/devices/rtl8169.h", "rtl8169.h"],
-    ["src/devices/tap_api.h", "tap_api.h"],
-  ]
-  for (const [srcRel, dstRel] of extraMplHeaders) {
-    const srcPath = join(rvvmSourceDir, srcRel)
-    if (!existsSync(srcPath)) {
-      throw new Error(`Missing required MPL-2.0 librvvm header: ${srcRel}`)
-    }
-    copyFileSync(srcPath, join(headersDir, dstRel))
-  }
-
-  writeFileSync(
-    join(headersDir, "module.modulemap"),
-    `module Librvvm {
-    header "rvvm/rvvm.h"
-    header "rvvm/rvvm_board.h"
-    header "ns16550a.h"
-    header "rtl8169.h"
-    export *
-}
-`,
-    "utf8",
-  )
-  return headersDir
-}
-
-export function buildLibrvvmXcframework(
+export function buildArm64EmuXcframework(
   repoRoot: string,
-  rvvmTarballPath: string,
+  arm64EmuTarballPath: string,
   frameworksDir: string,
+  targets: readonly IosViewerTarget[] = ALL_IOS_VIEWER_TARGETS,
 ): string {
-  const patchPath = join(repoRoot, "packages/capacitor-bridge/ios/rvvm/ios-jit.patch")
+  const patchPath = join(repoRoot, "packages/capacitor-bridge/ios/arm64emu/ios-embed.patch")
   if (!existsSync(patchPath)) {
-    throw new Error(`Missing librvvm iOS patch: ${patchPath}`)
+    throw new Error(`Missing arm64emu iOS embed patch: ${patchPath}`)
   }
 
-  const workDir = mkdtempSync(join(tmpdir(), "deskfleet-librvvm-"))
+  const workDir = mkdtempSync(join(tmpdir(), "deskfleet-arm64emu-"))
   try {
     const srcRoot = join(workDir, "src")
     mkdirSync(srcRoot, { recursive: true })
-    execFileSync("tar", ["-xzf", rvvmTarballPath, "-C", srcRoot, "--strip-components=1"], {
+    execFileSync("tar", ["-xzf", arm64EmuTarballPath, "-C", srcRoot, "--strip-components=1"], {
       cwd: repoRoot,
       stdio: "inherit",
     })
-
-    // Remove GPL-3.0 CLI entry points before configuring or building anything.
-    purgeGplRvvmSources(srcRoot)
 
     execFileSync("patch", ["-p1", "-i", patchPath], {
       cwd: srcRoot,
       stdio: "inherit",
     })
 
-    const commonCmakeArgs = [
-      "-DBUILD_STATIC_LIBS=ON",
-      "-DBUILD_SHARED_LIBS=OFF",
-      "-DBUILD_LIBRETRO=OFF",
-      "-DUSE_GUI=OFF",
-      "-DUSE_SDL=OFF",
-      "-DUSE_VFIO=OFF",
-      "-DUSE_TAP_LINUX=OFF",
-      "-DUSE_ISOLATION=OFF",
-      "-DUSE_RV32=OFF",
-      "-DUSE_RV64=ON",
-      "-DUSE_JIT=ON",
-      "-DUSE_NET=ON",
-      "-DUSE_FDT=ON",
-      "-DUSE_GDBSTUB=OFF",
-      "-DUSE_JNI=OFF",
-      "-DCMAKE_BUILD_TYPE=Release",
-      "-DCMAKE_SYSTEM_NAME=iOS",
-      "-DCMAKE_OSX_ARCHITECTURES=arm64",
-      "-DCMAKE_OSX_DEPLOYMENT_TARGET=16.0",
-      "-DCMAKE_SYSTEM_PROCESSOR=aarch64",
-    ]
-
-    const slices = [
-      { name: "iphoneos", sysroot: "iphoneos" },
-      { name: "iphonesimulator", sysroot: "iphonesimulator" },
-    ] as const
-
-    const builtLibs: string[] = []
-    for (const slice of slices) {
-      const buildDir = join(workDir, `build-${slice.name}`)
-      execFileSync(
-        "cmake",
-        [
-          "-S",
-          srcRoot,
-          "-B",
-          buildDir,
-          ...commonCmakeArgs,
-          `-DCMAKE_OSX_SYSROOT=${slice.sysroot}`,
-          "-DCMAKE_C_FLAGS=-DRVVM_STATIC=1",
-        ],
-        { cwd: repoRoot, stdio: "inherit" },
-      )
-      execFileSync("cmake", ["--build", buildDir, "--target", "rvvm_static", "--parallel"], {
-        cwd: repoRoot,
-        stdio: "inherit",
-      })
-      const libPath = join(buildDir, "librvvm_static.a")
-      if (!existsSync(libPath)) {
-        throw new Error(`Expected built static library at ${libPath}`)
-      }
-      builtLibs.push(libPath)
+    const sources = collectArm64EmuSources(srcRoot)
+    if (sources.length === 0) {
+      throw new Error(`No C sources found in extracted arm64emu-system tree at ${srcRoot}`)
+    }
+    const headerSrc = join(srcRoot, "include/arm64emu_embed.h")
+    if (!existsSync(headerSrc)) {
+      throw new Error(`Missing patched public header ${headerSrc}`)
     }
 
-    const headersDir = prepareLibrvvmHeaders(srcRoot, join(workDir, "headers"))
-    const xcframeworkDir = join(frameworksDir, "Librvvm.xcframework")
+    const sliceConfigs = [
+      {
+        target: "aarch64-apple-ios" as const,
+        name: "iphoneos",
+        sdk: "iphoneos",
+        clangTarget: "arm64-apple-ios16.0",
+        platform: "iPhoneOS" as const,
+      },
+      {
+        target: "aarch64-apple-ios-sim" as const,
+        name: "iphonesimulator",
+        sdk: "iphonesimulator",
+        clangTarget: "arm64-apple-ios16.0-simulator",
+        platform: "iPhoneSimulator" as const,
+      },
+    ].filter(slice => targets.includes(slice.target))
+
+    const frameworkArgs: string[] = []
+    for (const slice of sliceConfigs) {
+      const sdkRoot = execFileSync("xcrun", ["--sdk", slice.sdk, "--show-sdk-path"], {
+        encoding: "utf8",
+      }).trim()
+      const clang = execFileSync("xcrun", ["--sdk", slice.sdk, "--find", "clang"], {
+        encoding: "utf8",
+      }).trim()
+      const objDir = join(workDir, `obj-${slice.name}`)
+      mkdirSync(objDir, { recursive: true })
+
+      const objs: string[] = []
+      for (const src of sources) {
+        const base = src.split(/[\\/]/).pop()!
+        const opt = base === "predecode.c" ? "-O2" : "-O3"
+        const obj = join(objDir, `${base.slice(0, -2)}.o`)
+        execFileSync(
+          clang,
+          [
+            "-std=c11",
+            opt,
+            "-Wall",
+            "-Wextra",
+            "-Wno-unused-parameter",
+            "-D_DARWIN_C_SOURCE",
+            `-I${join(srcRoot, "src")}`,
+            `-I${join(srcRoot, "include")}`,
+            "-fno-math-errno",
+            "-isysroot",
+            sdkRoot,
+            "-target",
+            slice.clangTarget,
+            "-c",
+            src,
+            "-o",
+            obj,
+          ],
+          { cwd: repoRoot, stdio: "inherit" },
+        )
+        objs.push(obj)
+      }
+
+      const staticLib = join(objDir, "libarm64emu.a")
+      execFileSync("ar", ["rcs", staticLib, ...objs], { cwd: repoRoot, stdio: "inherit" })
+
+      const fwDir = buildStaticFrameworkBundle({
+        outputDir: join(workDir, `fw-${slice.name}`),
+        frameworkName: "Arm64Emu",
+        bundleId: "moe.remon.deskfleet.plus.Arm64Emu",
+        staticLibPath: staticLib,
+        headerSourcePath: headerSrc,
+        headerFileName: "arm64emu_embed.h",
+        platform: slice.platform,
+      })
+      frameworkArgs.push("-framework", fwDir)
+    }
+
+    const xcframeworkDir = join(frameworksDir, "Arm64Emu.xcframework")
     mkdirSync(frameworksDir, { recursive: true })
     rmSync(xcframeworkDir, { recursive: true, force: true })
-
-    const args = ["-create-xcframework"]
-    for (const lib of builtLibs) {
-      args.push("-library", lib, "-headers", headersDir)
-    }
-    args.push("-output", xcframeworkDir)
-
-    execFileSync("xcodebuild", args, { cwd: repoRoot, stdio: "inherit" })
+    execFileSync("xcodebuild", ["-create-xcframework", ...frameworkArgs, "-output", xcframeworkDir], {
+      cwd: repoRoot,
+      stdio: "inherit",
+    })
     return xcframeworkDir
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }
-}
-
-export function stageRvvmGuestFirmware(
-  firmwareFiles: readonly { readonly sourcePath: string; readonly filename: string }[],
-  frameworksDir: string,
-): string[] {
-  mkdirSync(frameworksDir, { recursive: true })
-  for (const forbidden of FORBIDDEN_STAGED_ARTIFACTS) {
-    rmSync(join(frameworksDir, forbidden), { recursive: true, force: true })
-  }
-  const guestDir = join(frameworksDir, "Guest")
-  mkdirSync(guestDir, { recursive: true })
-  const staged: string[] = []
-  for (const item of firmwareFiles) {
-    const targetPath = join(guestDir, item.filename)
-    copyFileSync(item.sourcePath, targetPath)
-    chmodSync(targetPath, 0o644)
-    staged.push(targetPath)
-  }
-  return staged
 }
 
 function ensureRustTargetsInstalled(repoRoot: string, targets: readonly IosViewerTarget[]): void {
@@ -863,7 +815,9 @@ if (import.meta.main) {
   const repoRoot = resolve(import.meta.dirname, "..")
   const release = process.argv.includes("--release") || process.env.DESKFLEET_IOS_RELEASE === "1"
   const frameworksDir = join(repoRoot, "packages/capacitor-bridge/ios/Frameworks")
-  const cacheDir = process.env.DESKFLEET_IOS_CACHE_DIR || join(repoRoot, "target/ios-rvvm-cache")
+  const cacheDir = process.env.DESKFLEET_IOS_CACHE_DIR || join(repoRoot, "target/ios-arm64emu-cache")
+
+  purgeForbiddenStagedArtifacts(frameworksDir)
 
   const targets = iosViewerTargets(process.env, process.argv.slice(2))
   const viewerXcframework = buildViewerXcframework(repoRoot, frameworksDir, release, targets)
@@ -872,22 +826,11 @@ if (import.meta.main) {
   const rppairingXcframework = buildRppairingXcframework(repoRoot, frameworksDir, targets)
   console.log(`Staged ${rppairingXcframework} (${targets.join(", ")})`)
 
-  const rvvmTarball = await downloadCachedArtifact(RVVM_SOURCE_SPEC, cacheDir)
-  const librvvmXcframework = buildLibrvvmXcframework(repoRoot, rvvmTarball, frameworksDir)
-  console.log(`Staged ${librvvmXcframework}`)
+  const arm64EmuTarball = await downloadCachedArtifact(ARM64EMU_SOURCE_SPEC, cacheDir)
+  const arm64EmuXcframework = buildArm64EmuXcframework(repoRoot, arm64EmuTarball, frameworksDir, targets)
+  console.log(`Staged ${arm64EmuXcframework} (${targets.join(", ")})`)
 
   const stikJitZip = await downloadCachedArtifact(STIKJIT_SPEC, cacheDir)
   const stikJitXcframework = stageStikJitFramework(stikJitZip, frameworksDir)
   console.log(`Staged ${stikJitXcframework}`)
-
-  const fwPayload = await downloadCachedArtifact(RVVM_FW_PAYLOAD_SPEC, cacheDir)
-  const fwJump = await downloadCachedArtifact(RVVM_FW_JUMP_SPEC, cacheDir)
-  const stagedFirmware = stageRvvmGuestFirmware(
-    [
-      { sourcePath: fwPayload, filename: RVVM_FW_PAYLOAD_SPEC.filename },
-      { sourcePath: fwJump, filename: RVVM_FW_JUMP_SPEC.filename },
-    ],
-    frameworksDir,
-  )
-  console.log(`Staged ${stagedFirmware.length} RISC-V guest firmware images into ${frameworksDir}/Guest`)
 }

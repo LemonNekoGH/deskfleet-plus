@@ -1,8 +1,8 @@
 // Copyright (c) DeskFleet contributors. Licensed under the Apache License, Version 2.0.
 import Foundation
 
-/// Pure Foundation command builders and framed UART-exec helpers for the embedded
-/// riscv64 Linux guest running under librvvm.
+/// Pure Foundation command builders and framed virtio-console exec helpers for the embedded
+/// ARM64 Linux guest running under arm64emu.
 internal enum RvvmDaemonCommands {
     struct ProxyConfig: Equatable {
         let httpProxy: String?
@@ -25,20 +25,10 @@ internal enum RvvmDaemonCommands {
     static let daemonServiceName = "deskfleet-daemon.service"
     static let daemonLogFile = "/var/log/deskfleet-daemon.log"
     static let daemonDiscoveryPath = "/root/.deskfleet/daemon.json"
-    static let daemonReleaseAsset = "deskfleet-linux-riscv64.tar.gz"
-    static let guestDiskArchiveAsset = "deskfleet-riscv64.img.gz"
-    static let box64BinfmtRegistration = ":box64:M::\\x7fELF\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00:\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\x00\\x00\\x00\\x00\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff:/usr/local/bin/box64:"
-    // Box64 calls GatherEnv() before per-binary ApplyEnvFileEntry(), so BOX64_ENV must live in [*].
-    static let box64RcContent = [
-        "[*]",
-        "BOX64_NOBANNER=1",
-        "BOX64_DYNAREC_NOHOSTEXT=zicond,zbc,zicbop",
-        "BOX64_ENV=GODEBUG=asyncpreemptoff=1",
-        "",
-        "[agy]",
-        "BOX64_DYNAREC_CALLRET=0",
-        "BOX64_DYNACACHE=1",
-    ].joined(separator: "\n")
+    static let daemonReleaseAsset = "deskfleet-linux-arm64.tar.gz"
+    static let guestDiskArchiveAsset = "deskfleet-arm64.img.gz"
+    static let guestKernelArchiveAsset = "deskfleet-arm64-kernel.img.gz"
+    static let guestInitrdAsset = "deskfleet-arm64-initrd.img"
 
     static func recommendedMemoryBytes(physicalMemoryBytes: UInt64) -> Int {
         let giB: UInt64 = 1024 * 1024 * 1024
@@ -62,15 +52,11 @@ internal enum RvvmDaemonCommands {
         return 32 * 1024 * 1024
     }
 
-    /// Disables V8 Sparkplug/Maglev/TurboFan/Wasm tier-up (which segfault under RVVM on riscv64)
-    /// while keeping `WebAssembly` enabled so Node 24's undici `fetch`/`WebSocket` llhttp WASM works.
-    static let nodeRuntimeFlags = "--no-sparkplug --no-maglev --no-opt --no-regexp-tier-up --liftoff-only --no-wasm-tier-up"
-
     static func daemonWrapperScript() -> String {
         [
             "#!/bin/sh",
             #"DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)""#,
-            #"exec "$DIR/node" \#(nodeRuntimeFlags) "$DIR/daemon.cjs" "$@""#,
+            #"exec "$DIR/node" "$DIR/daemon.cjs" "$@""#,
             "",
         ].joined(separator: "\n")
     }
@@ -148,7 +134,7 @@ internal enum RvvmDaemonCommands {
 
     static func configureGuestNetworkAndClockCommand(unixSeconds: Int64, dnsServers: [String]) -> String {
         var resolvedDns: [String] = []
-        for candidate in dnsServers + ["1.1.1.1", "8.8.8.8"] {
+        for candidate in ["10.0.2.3"] + dnsServers + ["1.1.1.1", "8.8.8.8"] {
             let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
             guard isValidIpv4(trimmed), !resolvedDns.contains(trimmed) else { continue }
             resolvedDns.append(trimmed)
@@ -160,34 +146,24 @@ internal enum RvvmDaemonCommands {
         cat <<'EOF' >/etc/resolv.conf
         \(resolvLines)
         EOF
-        if [ -x /usr/local/bin/box64 ] && [ ! -e /proc/sys/fs/binfmt_misc/box64 ]; then
-          mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc >/dev/null 2>&1 || true
-          if [ -w /proc/sys/fs/binfmt_misc/register ]; then
-            printf '%s\\n' \(shellQuote(box64BinfmtRegistration)) >/proc/sys/fs/binfmt_misc/register 2>/dev/null || true
-          fi
-        fi
-        if [ -x /usr/local/bin/box64 ]; then
-          cat <<'DESKFLEET_BOX64RC_EOF' >/etc/box64.box64rc
-        \(box64RcContent)
-        DESKFLEET_BOX64RC_EOF
-          chmod 0644 /etc/box64.box64rc 2>/dev/null || true
-        fi
         if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         \(killModeLines)
           systemctl daemon-reload >/dev/null 2>&1 || true
         fi
+        iface=$(ip -o link show 2>/dev/null | awk -F': ' '$2 != "lo" {print $2; exit}' | cut -d@ -f1 || true)
+        iface=${iface:-eth0}
         i=1
         while [ "$i" -le 15 ]; do
           if ip -4 route show default 2>/dev/null | grep -q default; then
             break
           fi
           if [ "$i" -eq 5 ]; then
-            (command -v networkctl >/dev/null 2>&1 && networkctl reconfigure enp0s1) >/dev/null 2>&1 || ip link set enp0s1 up >/dev/null 2>&1 || true
+            (command -v networkctl >/dev/null 2>&1 && networkctl reconfigure "$iface") >/dev/null 2>&1 || ip link set "$iface" up >/dev/null 2>&1 || true
           fi
           i=$((i + 1))
           sleep 1
         done
-        ip_summary=$(ip -4 -o addr show dev enp0s1 2>/dev/null | awk '{print $4}' | tr '\\n' ' ' | sed 's/ *$//' || true)
+        ip_summary=$(ip -4 -o addr show dev "$iface" 2>/dev/null | awk '{print $4}' | tr '\\n' ' ' | sed 's/ *$//' || true)
         gw_summary=$(ip -4 route show default 2>/dev/null | awk '{print $3}' | head -n 1 || true)
         printf 'IP=%s GW=%s\\n' "${ip_summary:-none}" "${gw_summary:-none}"
         """
@@ -203,7 +179,6 @@ internal enum RvvmDaemonCommands {
         var envLines = [
             "export HOME=/root",
             "export PATH='/root/.local/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'",
-            "export GODEBUG='asyncpreemptoff=1'",
             "export NODE_OPTIONS=\(shellQuote(nodeOptions(proxy: proxy)))",
         ]
         if let screenBridge, screenBridge.port > 0, !screenBridge.host.isEmpty {
@@ -299,7 +274,7 @@ internal enum RvvmDaemonCommands {
         echo '--- resolv.conf ---'
         cat /etc/resolv.conf 2>/dev/null || true
         echo '--- node fetch probe ---'
-        \(proxyPrefix)timeout 12 /opt/deskfleet/node \(nodeRuntimeFlags) \(opts) -e \(shellQuote(probeScript)) \(shellQuote(probeUrl)) 2>&1 || true
+        \(proxyPrefix)timeout 12 /opt/deskfleet/node \(opts) -e \(shellQuote(probeScript)) \(shellQuote(probeUrl)) 2>&1 || true
         echo '--- daemon log tail ---'
         tail -n 20 \(shellQuote(daemonLogFile)) 2>/dev/null || true
         """
@@ -402,7 +377,7 @@ internal enum RvvmDaemonCommands {
         return String(format: "%.1f MiB", kib / 1024.0)
     }
 
-    /// Ensures /opt/deskfleet/deskfleet-daemon (riscv64) exists inside the Linux guest and
+    /// Ensures /opt/deskfleet/deskfleet-daemon (arm64) exists inside the Linux guest and
     /// keeps the launcher wrapper in sync on cached guest disk images.
     static func provisionDaemonCommand(releaseUrl: String, versionName: String) -> String {
         let versionFile = "/opt/deskfleet/.version"
@@ -427,7 +402,7 @@ internal enum RvvmDaemonCommands {
         ] + versionCheckLines + [
             "fi",
             "if [ \"$need_download\" -eq 1 ]; then",
-            "  tmp_archive=\"/tmp/deskfleet-daemon-riscv64.tar.gz\"",
+            "  tmp_archive=\"/tmp/deskfleet-daemon-arm64.tar.gz\"",
             "  if command -v curl >/dev/null 2>&1; then",
             "    curl -fsSL \(shellQuote(releaseUrl)) -o \"$tmp_archive\"",
             "  elif command -v wget >/dev/null 2>&1; then",
@@ -477,7 +452,7 @@ internal enum RvvmDaemonCommands {
         return lines.joined(separator: "\n")
     }
 
-    /// Formats a framed host -> guest exec request sent over UART 1 (/dev/ttyS1):
+    /// Formats a framed host -> guest exec request sent over virtio-console (/dev/hvc0):
     /// `<id> <utf8_byte_length>\n<command_utf8>`
     static func formatExecRequest(id: UInt64, command: String) -> Data {
         let body = Data(command.utf8)
@@ -531,13 +506,13 @@ internal enum RvvmDaemonCommands {
         )
     }
 
-    /// Default Linux kernel command line when booting OpenSBI (`fw_jump.bin`) + kernel `Image`.
-    static func guestBootCmdline(rootDevice: String = "/dev/nvme0n1p1") -> String {
-        "console=ttyS0,115200 root=\(rootDevice) rw rootwait quiet"
+    /// Default Linux kernel command line when booting an ARM64 Linux kernel `Image` directly.
+    static func guestBootCmdline(rootDevice: String = "/dev/vda") -> String {
+        "console=ttyAMA0 root=\(rootDevice) rw rootwait quiet"
     }
 
-    /// Generates cloud-init NoCloud `user-data` configuring the framed `/dev/ttyS1` exec agent
-    /// inside a standard riscv64 Linux guest image.
+    /// Generates cloud-init NoCloud `user-data` configuring the framed `/dev/hvc0` exec agent
+    /// inside an ARM64 Linux guest image.
     static func guestExecAgentCloudInit() -> String {
         """
         #cloud-config
@@ -547,9 +522,9 @@ internal enum RvvmDaemonCommands {
             content: |
               #!/bin/sh
               set -u
-              DEV="/dev/ttyS1"
+              DEV="/dev/hvc0"
               while true; do
-                stty -F "$DEV" raw -echo -icrnl -onlcr clocal -hupcl 115200 2>/dev/null || true
+                stty -F "$DEV" raw -echo -icrnl -onlcr clocal -hupcl 2>/dev/null || true
                 if exec 3<>"$DEV"; then
                   printf '\\n' >&3 2>/dev/null || true
                   while IFS=' ' read -r req_id req_len <&3; do
@@ -559,7 +534,7 @@ internal enum RvvmDaemonCommands {
                     esac
                     cmd_file="/tmp/df-cmd-${req_id}.sh"
                     out_file="/tmp/df-out-${req_id}.txt"
-                    dd bs=1 count="$req_len" of="$cmd_file" <&3 2>/dev/null || true
+                    head -c "$req_len" <&3 >"$cmd_file" 2>/dev/null || true
                     sh "$cmd_file" >"$out_file" 2>&1
                     rc=$?
                     out_len=$(wc -c <"$out_file" | tr -d ' ')
@@ -575,7 +550,7 @@ internal enum RvvmDaemonCommands {
             permissions: '0644'
             content: |
               [Unit]
-              Description=DeskFleet UART1 Framed Exec Agent
+              Description=DeskFleet Virtio-Console Framed Exec Agent
               After=local-fs.target network-online.target
               [Service]
               ExecStart=/usr/local/bin/deskfleet-exec-agent.sh

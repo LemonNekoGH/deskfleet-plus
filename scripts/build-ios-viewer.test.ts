@@ -6,19 +6,16 @@ import { join, resolve } from "node:path"
 import test from "node:test"
 import {
   ALL_IOS_VIEWER_TARGETS,
+  ARM64EMU_EXCLUDED_SOURCES,
+  ARM64EMU_SOURCE_SPEC,
   buildStaticFrameworkBundle,
   buildStikJitInfoPlist,
   buildStikJitXcframeworkPlist,
+  collectArm64EmuSources,
   downloadCachedArtifact,
   FORBIDDEN_STAGED_ARTIFACTS,
   iosViewerTargets,
-  prepareLibrvvmHeaders,
-  purgeGplRvvmSources,
-  RVVM_EXCLUDED_GPL_SOURCES,
-  RVVM_FW_JUMP_SPEC,
-  RVVM_FW_PAYLOAD_SPEC,
-  RVVM_SOURCE_SPEC,
-  stageRvvmGuestFirmware,
+  purgeForbiddenStagedArtifacts,
   stageStikJitFramework,
   STIKJIT_SPEC,
   type BinaryArtifactSpec,
@@ -170,114 +167,80 @@ test("buildStaticFrameworkBundle produces a framework module that avoids include
   }
 })
 
-test("purgeGplRvvmSources deletes upstream GPL CLI entry points while preserving MPL library sources", () => {
-  const workDir = mkdtempSync(join(tmpdir(), "deskfleet-rvvm-gpl-test-"))
+test("collectArm64EmuSources excludes CLI main.c while keeping library and JIT sources", () => {
+  const workDir = mkdtempSync(join(tmpdir(), "deskfleet-arm64emu-src-test-"))
   try {
-    mkdirSync(join(workDir, "src/core"), { recursive: true })
-    writeFileSync(join(workDir, "src/main.c"), "// GPL-3.0")
-    writeFileSync(join(workDir, "src/rvvm_user_main.c"), "// GPL-3.0")
-    writeFileSync(join(workDir, "src/core/rvvm.c"), "// MPL-2.0")
+    mkdirSync(join(workDir, "src/jit"), { recursive: true })
+    mkdirSync(join(workDir, "src/net"), { recursive: true })
+    writeFileSync(join(workDir, "src/main.c"), "// CLI entry")
+    writeFileSync(join(workDir, "src/embed.c"), "// embed entry")
+    writeFileSync(join(workDir, "src/jit/jit.c"), "// jit")
+    writeFileSync(join(workDir, "src/net/usernet_core.c"), "// net")
 
-    const removed = purgeGplRvvmSources(workDir)
-    assert.deepEqual(removed, [...RVVM_EXCLUDED_GPL_SOURCES])
-    assert.equal(existsSync(join(workDir, "src/main.c")), false)
-    assert.equal(existsSync(join(workDir, "src/rvvm_user_main.c")), false)
-    assert.equal(existsSync(join(workDir, "src/core/rvvm.c")), true)
+    const sources = collectArm64EmuSources(workDir)
+    assert.deepEqual(ARM64EMU_EXCLUDED_SOURCES, ["src/main.c"])
+    assert.equal(sources.some(p => p.endsWith("src/main.c")), false)
+    assert.equal(sources.some(p => p.endsWith("src/embed.c")), true)
+    assert.equal(sources.some(p => p.endsWith("src/jit/jit.c")), true)
+    assert.equal(sources.some(p => p.endsWith("src/net/usernet_core.c")), true)
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }
 })
 
-test("prepareLibrvvmHeaders stages public MPL-2.0 headers and modulemap", () => {
-  const workDir = mkdtempSync(join(tmpdir(), "deskfleet-rvvm-hdr-test-"))
+test("purgeForbiddenStagedArtifacts removes legacy GPL QEMU/iSH+ and retired RISC-V artifacts", () => {
+  const workDir = mkdtempSync(join(tmpdir(), "deskfleet-arm64emu-purge-test-"))
   try {
-    mkdirSync(join(workDir, "src/include/rvvm"), { recursive: true })
-    mkdirSync(join(workDir, "src/src/util"), { recursive: true })
-    mkdirSync(join(workDir, "src/src/devices"), { recursive: true })
-    writeFileSync(join(workDir, "src/include/rvvm/rvvm.h"), "// rvvm")
-    writeFileSync(join(workDir, "src/include/rvvm/rvvm_board.h"), "// board")
-    writeFileSync(join(workDir, "src/src/util/rvvmlib.h"), "#include <rvvm/rvvm.h>\n")
-    writeFileSync(join(workDir, "src/src/devices/chardev.h"), "// chardev")
-    writeFileSync(join(workDir, "src/src/devices/ns16550a.h"), "// uart")
-    writeFileSync(join(workDir, "src/src/devices/rtl8169.h"), "// nic")
-    writeFileSync(join(workDir, "src/src/devices/tap_api.h"), "// tap")
-
-    const headersDir = prepareLibrvvmHeaders(join(workDir, "src"), join(workDir, "out-headers"))
-    assert.equal(existsSync(join(headersDir, "rvvm/rvvm.h")), true)
-    assert.equal(existsSync(join(headersDir, "rvvm/rvvm_board.h")), true)
-    assert.equal(existsSync(join(headersDir, "ns16550a.h")), true)
-    assert.equal(existsSync(join(headersDir, "rtl8169.h")), true)
-    assert.equal(existsSync(join(headersDir, "rvvmlib.h")), true)
-    const modulemap = readFileSync(join(headersDir, "module.modulemap"), "utf8")
-    assert.match(modulemap, /module Librvvm/)
-  } finally {
-    rmSync(workDir, { recursive: true, force: true })
-  }
-})
-
-test("stageRvvmGuestFirmware stages OpenSBI firmware and removes legacy GPL artifacts", () => {
-  const workDir = mkdtempSync(join(tmpdir(), "deskfleet-rvvm-fw-test-"))
-  try {
-    const fwPayloadSrc = join(workDir, "fw_payload.bin")
-    const fwJumpSrc = join(workDir, "fw_jump.bin")
-    writeFileSync(fwPayloadSrc, Buffer.from("payload-bytes"))
-    writeFileSync(fwJumpSrc, Buffer.from("jump-bytes"))
-
     const frameworksDir = join(workDir, "Frameworks")
     mkdirSync(join(frameworksDir, "Guest"), { recursive: true })
+    mkdirSync(join(frameworksDir, "Librvvm.xcframework"), { recursive: true })
     writeFileSync(join(frameworksDir, "libqemu-aarch64-softmmu.dylib"), "stale-gpl")
     writeFileSync(join(frameworksDir, "Guest/vmlinuz"), "stale-ishplus")
+    writeFileSync(join(frameworksDir, "Guest/fw_payload.bin"), "stale-opensbi")
+    writeFileSync(join(frameworksDir, "Guest/Image"), "valid-arm64-kernel")
 
-    const staged = stageRvvmGuestFirmware(
-      [
-        { sourcePath: fwPayloadSrc, filename: RVVM_FW_PAYLOAD_SPEC.filename },
-        { sourcePath: fwJumpSrc, filename: RVVM_FW_JUMP_SPEC.filename },
-      ],
-      frameworksDir,
-    )
-    assert.equal(staged.length, 2)
-    assert.deepEqual(readFileSync(join(frameworksDir, "Guest/fw_payload.bin")), Buffer.from("payload-bytes"))
-    assert.deepEqual(readFileSync(join(frameworksDir, "Guest/fw_jump.bin")), Buffer.from("jump-bytes"))
+    purgeForbiddenStagedArtifacts(frameworksDir)
     for (const forbidden of FORBIDDEN_STAGED_ARTIFACTS) {
       assert.equal(existsSync(join(frameworksDir, forbidden)), false, `Expected ${forbidden} to be purged`)
     }
+    assert.equal(existsSync(join(frameworksDir, "Guest/Image")), true)
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }
 })
 
-test("pinned iOS librvvm artifacts, patch, Xcode wiring, and notices exclude GPL QEMU/iSH+", () => {
-  assert.match(RVVM_SOURCE_SPEC.sha256, /^[0-9a-f]{64}$/)
-  assert.match(RVVM_FW_PAYLOAD_SPEC.sha256, /^[0-9a-f]{64}$/)
-  assert.match(RVVM_FW_JUMP_SPEC.sha256, /^[0-9a-f]{64}$/)
+test("pinned iOS arm64emu artifacts, patch, Xcode wiring, and notices exclude GPL QEMU/iSH+ and librvvm", () => {
+  assert.match(ARM64EMU_SOURCE_SPEC.sha256, /^[0-9a-f]{64}$/)
   assert.match(STIKJIT_SPEC.sha256, /^[0-9a-f]{64}$/)
 
-  const patchPath = join(repoRoot, "packages/capacitor-bridge/ios/rvvm/ios-jit.patch")
+  const patchPath = join(repoRoot, "packages/capacitor-bridge/ios/arm64emu/ios-embed.patch")
   assert.equal(existsSync(patchPath), true)
   const patchText = readFileSync(patchPath, "utf8")
-  assert.match(patchText, /rvvm_set_ram_allocator/)
-  assert.match(patchText, /rvvm_ios_jit_detach/)
-  assert.match(patchText, /vma_ios_jit26_prepare_region/)
+  assert.match(patchText, /arm64emu_set_ram_allocator/)
+  assert.match(patchText, /arm64emu_ios_jit_detach/)
+  assert.match(patchText, /arm64emu_vm_start/)
+  assert.match(patchText, /fdt_patch_chosen/)
 
   const packageSwift = readFileSync(join(repoRoot, "packages/capacitor-bridge/Package.swift"), "utf8")
-  assert.match(packageSwift, /Librvvm\.xcframework/)
+  assert.match(packageSwift, /Arm64Emu\.xcframework/)
   assert.match(packageSwift, /name: "RvvmRuntime"/)
-  assert.doesNotMatch(packageSwift, /IshPlusRuntime|libqemu/i)
+  assert.doesNotMatch(packageSwift, /IshPlusRuntime|libqemu|Librvvm/i)
 
   const pbxproj = readFileSync(join(repoRoot, "apps/web/ios/App/App.xcodeproj/project.pbxproj"), "utf8")
   assert.match(pbxproj, /DeskFleetJITHelper/)
   assert.match(pbxproj, /moe\.remon\.deskfleet\.plus\.jit-helper/)
   assert.match(pbxproj, /StikJIT\.xcframework.*platformFilter = ios;/)
-  assert.match(pbxproj, /fw_payload\.bin fw_jump\.bin/)
-  assert.doesNotMatch(pbxproj, /libqemu|iSHJITHelper/i)
+  assert.match(pbxproj, /Image initrd\.img/)
+  assert.doesNotMatch(pbxproj, /libqemu|iSHJITHelper|fw_payload\.bin|fw_jump\.bin/i)
   const provMatches = pbxproj.match(/PROVISIONING_PROFILE_SPECIFIER/g) ?? []
   assert.equal(provMatches.length, 2)
 
   const notices = readFileSync(join(repoRoot, "THIRD_PARTY_NOTICES.md"), "utf8")
+  assert.match(notices, /Apache-2\.0/)
+  assert.match(notices, /arm64emu-system/i)
   assert.match(notices, /MPL-2\.0/)
-  assert.match(notices, /librvvm/i)
   assert.match(notices, /StikJIT/)
-  assert.match(notices, /OpenSBI/)
+  assert.doesNotMatch(notices, /librvvm/i)
 })
 
 test("iosViewerTargets defaults to both device and simulator slices", () => {

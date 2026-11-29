@@ -778,28 +778,3 @@ test("metadata runner closes stdin and preserves nonzero status for auth probes"
   assert.equal(value.code, 1)
   assert.equal(value.stdout, "not logged in")
 })
-
-test("Antigravity on linux/riscv64 requires Box64, patches install.sh to amd64, sets GODEBUG, and tracks amd64 manifest", async () => {
-  const withoutBox64 = fixture({ platform: "linux", arch: "riscv64", files: ["/bin/bash"] })
-  const missingBox64Probe = await withoutBox64.setup.probe(input("antigravity"))
-  assert.equal(missingBox64Probe.installable, false)
-  assert.match(missingBox64Probe.installMessage!, /Box64 is required/u)
-  await assert.rejects(withoutBox64.setup.install(input("antigravity")), /Box64 is required/u)
-
-  const withBox64 = fixture({
-    platform: "linux",
-    arch: "riscv64",
-    files: ["/usr/local/bin/box64", "/bin/bash", "/home/someone/.local/bin/agy"],
-    answer: async () => result("Antigravity CLI 1.5.14"),
-  })
-  await withBox64.setup.install(input("antigravity"))
-  assert.equal(withBox64.runs[0]!.command, "/bin/bash")
-  assert.match(withBox64.runs[0]!.args!.at(-1)!, /GODEBUG="\$\{GODEBUG:-asyncpreemptoff=1\}"/u)
-  assert.match(withBox64.runs[0]!.args!.at(-1)!, /sed 's\/x86_64\|amd64\)\/x86_64\|amd64\|riscv64\)\/'/u)
-
-  await withBox64.setup.login(input("antigravity"))
-  assert.equal(withBox64.runs[1]!.env?.GODEBUG, "asyncpreemptoff=1")
-
-  const plugin = getAgentPlugin("antigravity")!
-  assert.match(plugin.update!.versionSource("linux", "riscv64").url, /manifests\/linux_amd64\.json$/u)
-})

@@ -96,17 +96,15 @@ Full build scripts and ELF string patching code are provided in `scripts/build-a
 
 When building and distributing the iOS application (IPA), the following third-party components are included or referenced under licenses compatible with Apache-2.0:
 
-### 1. librvvm (RVVM Library)
+### 1. arm64emu-system
 
-- **Upstream**: https://github.com/LekKit/RVVM (pinned commit `abb3ace2cd5a8ed7be00394212551abd630745e1`)
-- **License**: Mozilla Public License, Version 2.0 (MPL-2.0)
-- **Scope**: Only the MPL-2.0 library sources (`rvvm_static`) are compiled into `Librvvm.xcframework`.
-  The upstream GPL-3.0 CLI entry points (`src/main.c` and `src/rvvm_user_main.c`) are deleted prior to
-  configuration and are not compiled or linked.
-- **Modifications**: Our MPL-2.0 modifications to `librvvm` for iOS W^X RVJIT dual-mapping, iOS 26+
-  JIT debugger detach, and custom RAM donor hooks are published in source form at
-  `packages/capacitor-bridge/ios/rvvm/ios-jit.patch`.
-- **License text**: https://www.mozilla.org/en-US/MPL/2.0/
+- **Upstream**: https://github.com/sylirre/arm64emu-system (pinned commit `55c8128cb02d8ba3809f6579f7c6d316537e0546`)
+- **License**: Apache License, Version 2.0 (Apache-2.0)
+- **Scope**: Compiled from source into `Arm64Emu.xcframework` (excluding the CLI entrypoint `src/main.c`).
+- **Modifications**: Our Apache-2.0 modifications for in-process iOS embedding, iOS W^X / TXM dual-mapped
+  AArch64 JIT, custom RAM donor hooks, direct Linux kernel + initrd boot, Apple DNS resolver (`<resolv.h>`),
+  and Darwin `virtio-9p` portability are maintained in `packages/capacitor-bridge/ios/arm64emu/ios-embed.patch`.
+- **License text**: https://www.apache.org/licenses/LICENSE-2.0
 
 ### 2. StikJIT
 
@@ -130,10 +128,3 @@ When building and distributing the iOS application (IPA), the following third-pa
 - **Reference**: MeloNX (MIT License)
 - **Scope**: `RvvmRamDonor.m` and `DeskFleetJITHelper/HelperPrincipal.m` are clean-room Apache-2.0
   implementations of the `xpc_shmem` auxiliary-extension RAM donation technique pioneered by MeloNX.
-
-### 5. RISC-V Guest Firmware (Mere Aggregation)
-
-- **OpenSBI (`fw_jump.bin`)**: BSD-2-Clause License (https://github.com/riscv-software-src/opensbi)
-- **OpenSBI + U-Boot (`fw_payload.bin`)**: Bundled from `LekKit/RVVM` `v0.5` release as standalone
-  RISC-V guest firmware booted inside the emulated RISC-V machine (mere aggregation, not linked into
-  the iOS host binary). U-Boot source is available at https://source.denx.de/u-boot/u-boot.

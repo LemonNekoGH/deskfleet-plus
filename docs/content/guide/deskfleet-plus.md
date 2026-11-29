@@ -14,9 +14,9 @@ DeskFleet Plus uses the same wire protocol, backend API, and UI as upstream Desk
 | **App / Bundle ID** | `ai.yetanother.deskfleet` | `moe.remon.deskfleet.plus` (can be installed alongside upstream) |
 | **Android local daemon** | Manual installation in external Termux (`proot-distro`) | Built-in unprivileged `proot` + Debian `arm64` sandbox, bundled `deskfleet-daemon` & `scrcpy-server`, foreground wake-lock service, auto-upgrade |
 | **Android Wireless ADB** | Manual `adb pair` / `adb connect` in shell | Built-in Wireless ADB auto-discovery, notification pairing-code input, TLS reconnect, optional `tcpip 5555` keep-alive, and Settings UI |
-| **iOS local daemon** | Not supported (client only) | Embedded pure-JIT `librvvm` RISC-V 64 Linux VM with pre-baked Ubuntu 24.04 `riscv64` guest, `StikJIT` helper, iOS 27+ on-device RemotePairing, RAM donation, background audio keep-alive, and Box64 (`x86_64` Antigravity CLI) |
+| **iOS local daemon** | Not supported (client only) | Embedded pure-JIT `arm64emu-system` ARM64 Linux VM with pre-baked Ubuntu 24.04 `arm64` guest, full V8 JIT, native ARM64 ACP agents, `StikJIT` helper, iOS 27+ on-device RemotePairing, RAM donation, and background audio keep-alive |
 | **Mobile enrollment & host settings** | Enrollment UI on desktop; mobile hides host settings | Embedded streaming setup terminal in **Add machine → This computer**, plus **Remote Agents** and **Worktrees** host settings on mobile |
-| **Distribution** | Desktop installers, DEB/RPM, Nix, AUR, Docker, Google Play, App Store / TestFlight | GitHub Releases for Android APK (and iOS IPA for sideloading) + `ios-guest-riscv64` guest image releases |
+| **Distribution** | Desktop installers, DEB/RPM, Nix, AUR, Docker, Google Play, App Store / TestFlight | GitHub Releases for Android APK (and iOS IPA for sideloading) + `ios-guest-arm64` guest image releases |
 
 ## When to Use DeskFleet Plus vs Upstream
 
@@ -57,18 +57,18 @@ Both apps connect to `https://deskfleet.yetanother.ai` by default (or your own s
 2. **Sign in and start local enrollment**:
    - Open DeskFleet Plus, sign in to your Team, and open **Add machine → This computer**.
 3. **Activate JIT & pairing**:
-   - The embedded `librvvm` virtual machine requires JIT. Follow the in-app JIT setup guide:
+   - The embedded `arm64emu-system` virtual machine requires JIT. Follow the in-app JIT setup guide:
      - On **iOS 27+**, you can complete **on-device RemotePairing** directly inside the app.
      - On earlier supported versions, import your pairing file for the embedded `DeskFleetJITHelper` (`StikJIT`) or attach via StikDebug.
-     - On **iOS 26+ TXM devices**, debugger attachment (`P_TRACED`) is required before cold-starting RVVM JIT.
+     - On **iOS 26+ TXM devices**, debugger attachment (`P_TRACED`) is required before cold-starting the AArch64 JIT.
 4. **Automatic guest image provisioning**:
-   - On first setup, the app downloads the pre-baked Ubuntu 24.04 `riscv64` disk image (containing `deskfleet-daemon`, Node.js, systemd, and Box64) from this fork's `ios-guest-riscv64` release, boots the VM, syncs host DNS/proxy/clock, and enrolls the guest daemon.
+   - On first setup, the app downloads the pre-baked Ubuntu 24.04 `arm64` kernel, initrd, and disk image (containing `deskfleet-daemon`, Node.js, and systemd) from this fork's `ios-guest-arm64` release, boots the VM, syncs host DNS/proxy/clock, and enrolls the guest daemon.
    - Setup progress streams live in the enrollment terminal.
 5. **Run agents & manage settings**:
-   - Install and authenticate ACP agents in **Settings → Agents** (including `x86_64` Antigravity CLI, which runs automatically through Box64 inside the `riscv64` guest).
+   - Install and authenticate native `linux-arm64` ACP agents in **Settings → Agents** (including Antigravity CLI).
    - Adjust **Remote Agents** and **Worktrees** in **Settings** while the VM is running.
    - Keep background audio permission available so the silent-audio keep-alive can prevent iOS from suspending the VM when backgrounded.
 
 ## Third-Party Components & Licenses
 
-All bundled Android and iOS runtime components (`proot`, `libtalloc`, `libandroid-shmem`, `scrcpy-server`, `librvvm`, `StikJIT`, `rppairing`/`idevice`, and RISC-V guest firmware) are documented with source URLs and licenses in [`THIRD_PARTY_NOTICES.md`](https://github.com/LemonNekoGH/deskfleet-plus/blob/main/THIRD_PARTY_NOTICES.md).
+All bundled Android and iOS runtime components (`proot`, `libtalloc`, `libandroid-shmem`, `scrcpy-server`, `arm64emu-system`, `StikJIT`, and `rppairing`/`idevice`) are documented with source URLs and licenses in [`THIRD_PARTY_NOTICES.md`](https://github.com/LemonNekoGH/deskfleet-plus/blob/main/THIRD_PARTY_NOTICES.md).

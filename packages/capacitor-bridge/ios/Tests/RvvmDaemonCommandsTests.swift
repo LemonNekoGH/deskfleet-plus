@@ -66,24 +66,28 @@ final class RvvmDaemonCommandsTests: XCTestCase {
         XCTAssertEqual(parsed["machineName"] as? String, "iPhone")
     }
 
-    func testProvisionScriptTargetsRiscv64Asset() {
-        XCTAssertEqual(RvvmDaemonCommands.daemonReleaseAsset, "deskfleet-linux-riscv64.tar.gz")
+    func testProvisionScriptTargetsArm64Asset() {
+        XCTAssertEqual(RvvmDaemonCommands.daemonReleaseAsset, "deskfleet-linux-arm64.tar.gz")
+        XCTAssertEqual(RvvmDaemonCommands.guestDiskArchiveAsset, "deskfleet-arm64.img.gz")
+        XCTAssertEqual(RvvmDaemonCommands.guestKernelArchiveAsset, "deskfleet-arm64-kernel.img.gz")
+        XCTAssertEqual(RvvmDaemonCommands.guestInitrdAsset, "deskfleet-arm64-initrd.img")
         let script = RvvmDaemonCommands.provisionDaemonCommand(
-            releaseUrl: "https://example.invalid/deskfleet-linux-riscv64.tar.gz",
+            releaseUrl: "https://example.invalid/deskfleet-linux-arm64.tar.gz",
             versionName: "1.2.3"
         )
-        XCTAssertTrue(script.contains("deskfleet-linux-riscv64.tar.gz"))
+        XCTAssertTrue(script.contains("deskfleet-linux-arm64.tar.gz"))
         XCTAssertTrue(script.contains("/opt/deskfleet/deskfleet-daemon"))
     }
 
     func testGuestBootAndCloudInitHelpers() {
         let cmdline = RvvmDaemonCommands.guestBootCmdline()
-        XCTAssertTrue(cmdline.contains("console=ttyS0,115200"))
-        XCTAssertTrue(cmdline.contains("root=/dev/nvme0n1p1"))
+        XCTAssertTrue(cmdline.contains("console=ttyAMA0"))
+        XCTAssertTrue(cmdline.contains("root=/dev/vda"))
 
         let cloudInit = RvvmDaemonCommands.guestExecAgentCloudInit()
         XCTAssertTrue(cloudInit.hasPrefix("#cloud-config"))
-        XCTAssertTrue(cloudInit.contains("/dev/ttyS1"))
+        XCTAssertTrue(cloudInit.contains("/dev/hvc0"))
+        XCTAssertTrue(cloudInit.contains("head -c \"$req_len\""))
         XCTAssertTrue(cloudInit.contains("deskfleet-exec-agent.service"))
         XCTAssertTrue(cloudInit.contains("KillMode=process"))
         XCTAssertTrue(cloudInit.contains("clocal -hupcl"))
@@ -106,13 +110,14 @@ final class RvvmDaemonCommandsTests: XCTestCase {
 
     func testProvisionScriptSkipsRedownloadOnDevVersionWhileKeepingAssetUrl() {
         let script = RvvmDaemonCommands.provisionDaemonCommand(
-            releaseUrl: "https://example.invalid/deskfleet-linux-riscv64.tar.gz",
+            releaseUrl: "https://example.invalid/deskfleet-linux-arm64.tar.gz",
             versionName: "1.0"
         )
-        XCTAssertTrue(script.contains("deskfleet-linux-riscv64.tar.gz"))
+        XCTAssertTrue(script.contains("deskfleet-linux-arm64.tar.gz"))
         XCTAssertTrue(script.contains("need_download=0"))
         XCTAssertFalse(script.contains("--jitless"))
-        XCTAssertTrue(script.contains(RvvmDaemonCommands.nodeRuntimeFlags))
+        XCTAssertFalse(script.contains("--no-sparkplug"))
+        XCTAssertTrue(script.contains(#"exec "$DIR/node" "$DIR/daemon.cjs" "$@""#))
         XCTAssertTrue(script.contains("cmp -s"))
         XCTAssertTrue(script.contains("\nDESKFLEET_WRAPPER_EOF\n"))
     }
@@ -157,24 +162,13 @@ final class RvvmDaemonCommandsTests: XCTestCase {
             dnsServers: ["198.18.0.2", "1.1.1.1", "198.18.0.2", "bad-ip", "10.0.0.1"]
         )
         XCTAssertTrue(cmd.contains("date -u -s '@1763700000'"))
-        XCTAssertTrue(cmd.contains("nameserver 198.18.0.2\nnameserver 1.1.1.1\nnameserver 10.0.0.1\nnameserver 8.8.8.8"))
-        XCTAssertTrue(cmd.contains("mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc"))
-        XCTAssertTrue(cmd.contains(RvvmDaemonCommands.box64BinfmtRegistration))
-        XCTAssertFalse(cmd.contains(":POC"))
+        XCTAssertTrue(cmd.contains("nameserver 10.0.2.3\nnameserver 198.18.0.2\nnameserver 1.1.1.1\nnameserver 10.0.0.1\nnameserver 8.8.8.8"))
+        XCTAssertFalse(cmd.contains("box64"))
         XCTAssertTrue(cmd.contains("mkdir -p /run/systemd/system/deskfleet-exec-agent.service.d"))
         XCTAssertTrue(cmd.contains("deskfleet-exec-agent.service.d/killmode.conf"))
         XCTAssertTrue(cmd.contains("KillMode=process"))
-        XCTAssertTrue(cmd.contains("/etc/box64.box64rc"))
-        XCTAssertTrue(cmd.contains("BOX64_ENV=GODEBUG=asyncpreemptoff=1"))
-        let envRange = RvvmDaemonCommands.box64RcContent.range(of: "BOX64_ENV=GODEBUG=asyncpreemptoff=1")
-        let agyRange = RvvmDaemonCommands.box64RcContent.range(of: "[agy]")
-        XCTAssertNotNil(envRange)
-        XCTAssertNotNil(agyRange)
-        if let envRange, let agyRange {
-            XCTAssertLessThan(envRange.lowerBound, agyRange.lowerBound)
-        }
         XCTAssertTrue(cmd.contains("ip -4 route show default"))
-        XCTAssertTrue(cmd.contains("networkctl reconfigure enp0s1"))
+        XCTAssertTrue(cmd.contains("networkctl reconfigure \"$iface\""))
     }
 
     func testRecommendedMemoryAndJitCacheScaleWithPhysicalMemory() {
@@ -193,7 +187,7 @@ final class RvvmDaemonCommandsTests: XCTestCase {
         XCTAssertFalse(plain.contains("After=network-online.target"))
         XCTAssertTrue(plain.contains("systemctl start --no-block 'deskfleet-daemon.service'"))
         XCTAssertTrue(plain.contains("rm -f '/root/.deskfleet/daemon.json'"))
-        XCTAssertTrue(plain.contains("export GODEBUG='asyncpreemptoff=1'"))
+        XCTAssertFalse(plain.contains("GODEBUG"))
         XCTAssertTrue(plain.contains("NODE_OPTIONS='--dns-result-order=ipv4first'"))
         XCTAssertFalse(plain.contains("--jitless"))
         XCTAssertFalse(plain.contains("--no-sparkplug"))
@@ -223,7 +217,7 @@ final class RvvmDaemonCommandsTests: XCTestCase {
             )
         )
         XCTAssertTrue(diag.contains("https://deskfleet.yetanother.ai/api/site"))
-        XCTAssertTrue(diag.contains(RvvmDaemonCommands.nodeRuntimeFlags))
+        XCTAssertFalse(diag.contains("--no-sparkplug"))
         XCTAssertFalse(diag.contains("--jitless"))
         XCTAssertTrue(diag.contains("export NODE_USE_ENV_PROXY=1"))
         XCTAssertTrue(diag.contains("/etc/resolv.conf"))
@@ -257,12 +251,12 @@ final class RvvmDaemonCommandsTests: XCTestCase {
 
         let withBridge = RvvmDaemonCommands.ensureDaemonRunningCommand(
             screenBridge: RvvmDaemonCommands.ScreenBridgeConfig(
-                host: "192.168.0.254",
+                host: "10.0.2.2",
                 port: 49152,
                 token: "deadbeef0123"
             )
         )
-        XCTAssertTrue(withBridge.contains("export DESKFLEET_IOS_SCREEN_ADDR='192.168.0.254:49152'"))
+        XCTAssertTrue(withBridge.contains("export DESKFLEET_IOS_SCREEN_ADDR='10.0.2.2:49152'"))
         XCTAssertTrue(withBridge.contains("export DESKFLEET_IOS_SCREEN_TOKEN='deadbeef0123'"))
     }
 }

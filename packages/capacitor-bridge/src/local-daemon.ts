@@ -177,7 +177,7 @@ export function createLocalDaemonHostSettings(
 /**
  * Attach local-machine enrollment to a mobile CentralApi using the embedded
  * Linux runtime managed by the native Capacitor bridge (proot on Android,
- * librvvm on iOS).
+ * arm64emu on iOS).
  */
 export function attachLocalEnrollment(
   central: CentralApi,

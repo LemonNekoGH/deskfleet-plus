@@ -6,7 +6,7 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// Clean-room native modal sheet guiding the user through Pure-JIT activation via
-/// DeskFleetJITHelper (StikJIT) before booting the embedded librvvm Linux runtime.
+/// DeskFleetJITHelper (StikJIT) before booting the embedded arm64emu Linux runtime.
 /// Never offers an interpreter fallback.
 internal final class RvvmJitSetupViewController: UIViewController, UIDocumentPickerDelegate {
     private let pairingFileURL: URL
@@ -123,12 +123,12 @@ internal final class RvvmJitSetupViewController: UIViewController, UIDocumentPic
         )
 
         let titleLabel = UILabel()
-        titleLabel.text = "Pure-JIT Linux Runtime (librvvm)"
+        titleLabel.text = "Pure-JIT Linux Runtime (arm64emu)"
         titleLabel.font = .preferredFont(forTextStyle: .headline)
         titleLabel.numberOfLines = 0
 
         let descriptionLabel = UILabel()
-        descriptionLabel.text = "DeskFleet runs an embedded RISC-V 64-bit Linux daemon using librvvm with RVJIT. Import or pair your RemotePairing file and enable LocalDevVPN (or CalicoMeow) on 10.7.0.1 to activate JIT."
+        descriptionLabel.text = "DeskFleet runs an embedded ARM64 Linux daemon using arm64emu with AArch64 JIT. Import or pair your RemotePairing file and enable LocalDevVPN (or CalicoMeow) on 10.7.0.1 to activate JIT."
         descriptionLabel.font = .preferredFont(forTextStyle: .subheadline)
         descriptionLabel.textColor = .secondaryLabel
         descriptionLabel.numberOfLines = 0
@@ -572,8 +572,8 @@ internal final class RvvmJitSetupViewController: UIViewController, UIDocumentPic
             }
         }
 
-        // On iOS 26+, StikJIT's universal script keeps the helper request open until librvvm
-        // allocates JIT caches and invokes rvvm_ios_jit_detach(), so poll P_TRACED (or CS_DEBUGGED
+        // On iOS 26+, StikJIT's universal script keeps the helper request open until arm64emu
+        // allocates JIT caches and invokes arm64emu_ios_jit_detach(), so poll P_TRACED (or CS_DEBUGGED
         // on iOS 17.4-18). First run may take 30-90s to download and mount the Developer Disk Image.
         let deadline = Date().addingTimeInterval(120.0)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in

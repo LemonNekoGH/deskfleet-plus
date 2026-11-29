@@ -4,12 +4,12 @@ import Foundation
 import RvvmRuntime
 import UIKit
 
-/// Manages the embedded pure-JIT librvvm (RISC-V 64-bit) Linux guest and DeskFleet daemon
+/// Manages the embedded pure-JIT arm64emu (ARM64) Linux guest and DeskFleet daemon
 /// on iOS, mirroring Android's ProotDaemonManager contract.
 internal final class RvvmDaemonManager {
     private static let appGroupId = "group.moe.remon.deskfleet.plus"
-    private static let defaultForkReleaseBase = "https://github.com/LemonNekoGH/deskfleet-plus/releases/download/ios-guest-riscv64"
-    private static let defaultVcpuCount: Int = 2
+    private static let defaultForkReleaseBase = "https://github.com/LemonNekoGH/deskfleet-plus/releases/download/ios-guest-arm64"
+    private static let defaultVcpuCount: Int = 1
 
     private let versionName: String
     private let fallbackMachineName: String
@@ -55,7 +55,7 @@ internal final class RvvmDaemonManager {
         if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
             let vmDir = docs.appendingPathComponent("VM", isDirectory: true)
             if fm.fileExists(atPath: vmDir.appendingPathComponent("pairingFile.plist").path)
-                || fm.fileExists(atPath: vmDir.appendingPathComponent("deskfleet-riscv64.img").path) {
+                || fm.fileExists(atPath: vmDir.appendingPathComponent("deskfleet-arm64.img").path) {
                 return true
             }
         }
@@ -340,8 +340,8 @@ internal final class RvvmDaemonManager {
 
     private func isJitReadyForColdStart() -> Bool {
         // On iOS 26+ (TXM devices like iPhone 17 Pro), CS_DEBUGGED alone (e.g. from devicectl
-        // --console) is NOT enough for vma_multi_mmap: an attached TXM brk #0xf00d debugger
-        // (P_TRACED == true) is required before librvvm prepares its RX JIT caches.
+        // --console) is NOT enough for dual-mapped JIT: an attached TXM brk #0xf00d debugger
+        // (P_TRACED == true) is required before arm64emu prepares its RX JIT caches.
         if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26 {
             return rvvm_host_is_traced()
         }
@@ -477,36 +477,43 @@ internal final class RvvmDaemonManager {
         }
         stateLock.unlock()
 
-        let firmwareURL = try resolveGuestFirmwareURL()
+        keepAlive.start()
+        var vmStarted = false
+        defer {
+            if !vmStarted {
+                keepAlive.stop()
+            }
+        }
+
+        let kernelURL = try resolveGuestKernelURL()
+        let initrdURL = try resolveGuestInitrdURL()
         let rootDiskURL = try resolveGuestRootDiskURL()
-        let kernelURL = resolveOptionalGuestKernelURL()
         let seedDiskURL = resolveOptionalSeedDiskURL()
         let consoleLogURL = vmDirectoryURL().appendingPathComponent("console.log")
         let initialConsoleOffset = fileSize(consoleLogURL)
 
-        keepAlive.start()
-        emitStep("Booting embedded RISC-V 64-bit Linux VM (librvvm + RVJIT)...")
+        emitStep("Booting embedded ARM64 Linux VM (arm64emu + AArch64 JIT)...")
         let physicalMemory = ProcessInfo.processInfo.physicalMemory
         let memoryBytes = RvvmDaemonCommands.recommendedMemoryBytes(physicalMemoryBytes: physicalMemory)
         let jitCacheBytes = RvvmDaemonCommands.recommendedJitCacheBytes(physicalMemoryBytes: physicalMemory)
-        emitInfo("Guest RAM: \(memoryBytes / (1024 * 1024)) MiB, RVJIT cache: \(jitCacheBytes / (1024 * 1024)) MiB")
+        emitInfo("Guest RAM: \(memoryBytes / (1024 * 1024)) MiB, JIT cache: \(jitCacheBytes / (1024 * 1024)) MiB")
 
         let cmdline = RvvmDaemonCommands.guestBootCmdline()
         var errorBuffer = [CChar](repeating: 0, count: 512)
-        let startedHandle: OpaquePointer? = firmwareURL.path.withCString { fwCStr in
+        let startedHandle: OpaquePointer? = kernelURL.path.withCString { kernelCStr in
             rootDiskURL.path.withCString { diskCStr in
                 consoleLogURL.path.withCString { logCStr in
-                    withOptionalCString(kernelURL?.path) { kernelCStr in
-                        withOptionalCString(seedDiskURL?.path) { seedCStr in
-                            withOptionalCString(kernelURL != nil ? cmdline : nil) { cmdlineCStr in
+                    cmdline.withCString { cmdlineCStr in
+                        withOptionalCString(initrdURL?.path) { initrdCStr in
+                            withOptionalCString(seedDiskURL?.path) { seedCStr in
                                 var cfg = rvvm_host_config_t(
                                     memory_bytes: memoryBytes,
                                     vcpu_count: Self.defaultVcpuCount,
                                     jit_cache_bytes: jitCacheBytes,
                                     enable_jit: true,
                                     enable_network: true,
-                                    firmware_path: fwCStr,
                                     kernel_path: kernelCStr,
+                                    initrd_path: initrdCStr,
                                     cmdline: cmdlineCStr,
                                     root_disk_path: diskCStr,
                                     seed_disk_path: seedCStr,
@@ -521,9 +528,8 @@ internal final class RvvmDaemonManager {
         }
 
         guard let startedHandle else {
-            keepAlive.stop()
             let errText = String(cString: errorBuffer)
-            let msg = "Failed to start librvvm guest: \(errText)"
+            let msg = "Failed to start arm64emu guest: \(errText)"
             emitError(msg)
             throw NSError(
                 domain: "RvvmDaemonManager",
@@ -532,6 +538,7 @@ internal final class RvvmDaemonManager {
             )
         }
 
+        vmStarted = true
         stateLock.lock()
         vmHandle = startedHandle
         guestReady = false
@@ -606,7 +613,7 @@ internal final class RvvmDaemonManager {
                 emitInfo(clean)
             }
         }
-        emitInfo("DNS: \(dnsServers.isEmpty ? "fallback 1.1.1.1, 8.8.8.8" : dnsServers.joined(separator: ", "))")
+        emitInfo("DNS: 10.0.2.3\(dnsServers.isEmpty ? ", fallback 1.1.1.1, 8.8.8.8" : ", \(dnsServers.joined(separator: ", "))")")
         if let proxy, proxy.hasAny {
             let desc = [proxy.httpProxy.map { "http=\($0)" }, proxy.httpsProxy.map { "https=\($0)" }]
                 .compactMap { $0 }
@@ -631,8 +638,8 @@ internal final class RvvmDaemonManager {
     }
 
     private func isGuestDaemonReady() -> Bool {
-        // Fast pure-shell preflight before spawning Node 24 (`deskfleet-daemon status`), which can
-        // take 15-25s under RVVM cold boot and otherwise clogs the single-threaded UART 1 exec loop.
+        // Fast pure-shell preflight before spawning Node (`deskfleet-daemon status`) over
+        // the single-threaded virtio-console exec loop.
         guard let probeOut = try? execInGuest(RvvmDaemonCommands.daemonProbeCommand(logOffset: 0), timeoutSeconds: 10),
               let probe = RvvmDaemonCommands.parseDaemonProbeOutput(probeOut),
               probe.alive,
@@ -719,7 +726,7 @@ internal final class RvvmDaemonManager {
         )
     }
 
-    // MARK: - Framed UART 1 exec protocol
+    // MARK: - Framed virtio-console exec protocol
 
     private func fileSize(_ url: URL) -> UInt64 {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
@@ -801,7 +808,7 @@ internal final class RvvmDaemonManager {
         let err = lastError ?? NSError(
             domain: "RvvmDaemonManager",
             code: 13,
-            userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for Linux guest exec agent on /dev/ttyS1"]
+            userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for Linux guest exec agent on /dev/hvc0"]
         )
         emitError(err.localizedDescription)
         throw err
@@ -819,7 +826,7 @@ internal final class RvvmDaemonManager {
             throw NSError(
                 domain: "RvvmDaemonManager",
                 code: 14,
-                userInfo: [NSLocalizedDescriptionKey: "Embedded librvvm guest is not running"]
+                userInfo: [NSLocalizedDescriptionKey: "Embedded arm64emu guest is not running"]
             )
         }
 
@@ -866,7 +873,7 @@ internal final class RvvmDaemonManager {
                     throw NSError(
                         domain: "RvvmDaemonManager",
                         code: 16,
-                        userInfo: [NSLocalizedDescriptionKey: "Timed out writing command to UART 1"]
+                        userInfo: [NSLocalizedDescriptionKey: "Timed out writing command to virtio-console"]
                     )
                 }
                 let written = rvvm_host_channel_write(handle, base.advanced(by: offset), data.count - offset)
@@ -905,7 +912,7 @@ internal final class RvvmDaemonManager {
             throw NSError(
                 domain: "RvvmDaemonManager",
                 code: 17,
-                userInfo: [NSLocalizedDescriptionKey: "Timed out reading from UART 1"]
+                userInfo: [NSLocalizedDescriptionKey: "Timed out reading from virtio-console"]
             )
         }
         let waitMs = UInt32(min(max(remainingMs, 10), 250))
@@ -915,7 +922,7 @@ internal final class RvvmDaemonManager {
             throw NSError(
                 domain: "RvvmDaemonManager",
                 code: 18,
-                userInfo: [NSLocalizedDescriptionKey: "UART 1 channel closed"]
+                userInfo: [NSLocalizedDescriptionKey: "virtio-console channel closed"]
             )
         }
         if n > 0 {
@@ -940,31 +947,36 @@ internal final class RvvmDaemonManager {
         return vmDirectoryURL().appendingPathComponent("pairingFile.plist")
     }
 
-    private func resolveGuestFirmwareURL() throws -> URL {
-        let hasKernel = resolveOptionalGuestKernelURL() != nil
-        let preferred = hasKernel ? ["fw_jump.bin", "fw_payload.bin"] : ["fw_payload.bin", "fw_jump.bin"]
-        for name in preferred {
-            let userPath = vmDirectoryURL().appendingPathComponent(name)
-            if FileManager.default.fileExists(atPath: userPath.path) {
-                return userPath
-            }
-            if let bundled = Bundle.main.url(forResource: (name as NSString).deletingPathExtension, withExtension: "bin", subdirectory: "Guest") {
-                return bundled
-            }
-        }
-        throw NSError(
-            domain: "RvvmDaemonManager",
-            code: 20,
-            userInfo: [NSLocalizedDescriptionKey: "Missing RISC-V OpenSBI firmware (fw_payload.bin / fw_jump.bin) in Guest bundle"]
-        )
-    }
-
-    private func resolveOptionalGuestKernelURL() -> URL? {
+    private func resolveGuestKernelURL() throws -> URL {
         let userKernel = vmDirectoryURL().appendingPathComponent("Image")
         if FileManager.default.fileExists(atPath: userKernel.path) {
             return userKernel
         }
-        return Bundle.main.url(forResource: "Image", withExtension: nil, subdirectory: "Guest")
+        if let bundled = Bundle.main.url(forResource: "Image", withExtension: nil, subdirectory: "Guest") {
+            return bundled
+        }
+        return try downloadGuestAsset(
+            assetName: RvvmDaemonCommands.guestKernelArchiveAsset,
+            targetFileName: "Image",
+            displayLabel: "Linux ARM64 kernel",
+            gunzip: true
+        )
+    }
+
+    private func resolveGuestInitrdURL() throws -> URL? {
+        let userInitrd = vmDirectoryURL().appendingPathComponent("initrd.img")
+        if FileManager.default.fileExists(atPath: userInitrd.path) {
+            return userInitrd
+        }
+        if let bundled = Bundle.main.url(forResource: "initrd", withExtension: "img", subdirectory: "Guest") {
+            return bundled
+        }
+        return try downloadGuestAsset(
+            assetName: RvvmDaemonCommands.guestInitrdAsset,
+            targetFileName: "initrd.img",
+            displayLabel: "Linux ARM64 initrd",
+            gunzip: false
+        )
     }
 
     private func resolveOptionalSeedDiskURL() -> URL? {
@@ -976,7 +988,7 @@ internal final class RvvmDaemonManager {
     }
 
     private func resolveGuestRootDiskURL() throws -> URL {
-        let candidates = ["deskfleet-riscv64.img", "rootfs.img", "linux-riscv64.img"]
+        let candidates = ["deskfleet-arm64.img", "rootfs.img", "linux-arm64.img"]
         for name in candidates {
             let path = vmDirectoryURL().appendingPathComponent(name)
             if FileManager.default.fileExists(atPath: path.path) {
@@ -984,32 +996,34 @@ internal final class RvvmDaemonManager {
                 return path
             }
         }
-        return try downloadPrebakedGuestDiskImage()
+        return try downloadGuestAsset(
+            assetName: RvvmDaemonCommands.guestDiskArchiveAsset,
+            targetFileName: "deskfleet-arm64.img",
+            displayLabel: "Linux guest image",
+            gunzip: true
+        )
     }
 
-    private func downloadPrebakedGuestDiskImage() throws -> URL {
-        let targetURL = vmDirectoryURL().appendingPathComponent("deskfleet-riscv64.img")
-        let partURL = vmDirectoryURL().appendingPathComponent("deskfleet-riscv64.img.part")
-        let stagingGz = vmDirectoryURL().appendingPathComponent("deskfleet-riscv64.img.gz.download")
-        let downloadURLString = "\(guestReleaseBaseURL())/\(RvvmDaemonCommands.guestDiskArchiveAsset)"
+    private func downloadGuestAsset(
+        assetName: String,
+        targetFileName: String,
+        displayLabel: String,
+        gunzip: Bool
+    ) throws -> URL {
+        let targetURL = vmDirectoryURL().appendingPathComponent(targetFileName)
+        let partURL = vmDirectoryURL().appendingPathComponent("\(targetFileName).part")
+        let stagingURL = vmDirectoryURL().appendingPathComponent("\(assetName).download")
+        let downloadURLString = "\(guestReleaseBaseURL())/\(assetName)"
         guard let remoteURL = URL(string: downloadURLString) else {
             throw NSError(
                 domain: "RvvmDaemonManager",
                 code: 21,
-                userInfo: [NSLocalizedDescriptionKey: "Invalid guest image download URL: \(downloadURLString)"]
+                userInfo: [NSLocalizedDescriptionKey: "Invalid \(displayLabel) download URL: \(downloadURLString)"]
             )
         }
 
-        keepAlive.start()
-        var handedOffToVM = false
-        defer {
-            if !handedOffToVM {
-                keepAlive.stop()
-            }
-        }
-
-        emitStep("Downloading Linux guest image (\(RvvmDaemonCommands.guestDiskArchiveAsset))...")
-        let delegate = RvvmAssetDownloadDelegate(stagingURL: stagingGz) { [onLog] downloaded, total in
+        emitStep("Downloading \(displayLabel) (\(assetName))...")
+        let delegate = RvvmAssetDownloadDelegate(assetName: assetName, stagingURL: stagingURL) { [onLog] downloaded, total in
             let line: String
             if total > 0 {
                 let pct = min(max((downloaded * 100) / total, 0), 100)
@@ -1021,14 +1035,14 @@ internal final class RvvmDaemonManager {
         }
 
         let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
-        let gzURL: URL
+        let downloadedURL: URL
         var emittedDownloadProgress = false
         do {
             defer { session.finishTasksAndInvalidate() }
             let task = session.downloadTask(with: remoteURL)
             task.resume()
             let outcome = try delegate.waitForResult()
-            gzURL = outcome.url
+            downloadedURL = outcome.url
             emittedDownloadProgress = outcome.emittedProgress
             if emittedDownloadProgress {
                 onLog("\n")
@@ -1041,60 +1055,65 @@ internal final class RvvmDaemonManager {
             throw error
         }
 
-        defer { try? FileManager.default.removeItem(at: gzURL) }
         try? FileManager.default.removeItem(at: partURL)
 
-        emitStep("Decompressing guest disk image (\(RvvmDaemonCommands.guestDiskArchiveAsset))...")
-        final class GunzipProgressBox {
-            let onLog: (String) -> Void
-            var sawProgress = false
-            init(onLog: @escaping (String) -> Void) {
-                self.onLog = onLog
-            }
-        }
-        let progressBox = GunzipProgressBox(onLog: onLog)
-        let gunzipCallback: rvvm_host_progress_cb_t = { doneBytes, totalBytes, ctx in
-            guard let ctx else { return }
-            let box = Unmanaged<GunzipProgressBox>.fromOpaque(ctx).takeUnretainedValue()
-            box.sawProgress = true
-            let line: String
-            if totalBytes > 0 {
-                let pct = min((doneBytes * 100) / totalBytes, 100)
-                line = "Decompressed \(RvvmDaemonCommands.formatByteCount(Int64(doneBytes))) / \(RvvmDaemonCommands.formatByteCount(Int64(totalBytes))) (\(pct)%)"
-            } else {
-                line = "Decompressed \(RvvmDaemonCommands.formatByteCount(Int64(doneBytes)))"
-            }
-            box.onLog("\r\u{1B}[2K  \(line)")
-        }
-
-        var errBuf = [CChar](repeating: 0, count: 512)
-        let ok = withExtendedLifetime(progressBox) {
-            let rawCtx = Unmanaged.passUnretained(progressBox).toOpaque()
-            return gzURL.path.withCString { srcCStr in
-                partURL.path.withCString { dstCStr in
-                    rvvm_host_gunzip_file_with_progress(srcCStr, dstCStr, gunzipCallback, rawCtx, &errBuf, errBuf.count)
+        if gunzip {
+            defer { try? FileManager.default.removeItem(at: downloadedURL) }
+            emitStep("Decompressing \(displayLabel) (\(assetName))...")
+            final class GunzipProgressBox {
+                let onLog: (String) -> Void
+                var sawProgress = false
+                init(onLog: @escaping (String) -> Void) {
+                    self.onLog = onLog
                 }
             }
-        }
-        if progressBox.sawProgress {
-            onLog("\n")
-        }
-        guard ok else {
-            try? FileManager.default.removeItem(at: partURL)
-            let errText = String(cString: errBuf)
-            let msg = "Failed to decompress guest disk image: \(errText)"
-            emitError(msg)
-            throw NSError(
-                domain: "RvvmDaemonManager",
-                code: 24,
-                userInfo: [NSLocalizedDescriptionKey: msg]
-            )
+            let progressBox = GunzipProgressBox(onLog: onLog)
+            let gunzipCallback: rvvm_host_progress_cb_t = { doneBytes, totalBytes, ctx in
+                guard let ctx else { return }
+                let box = Unmanaged<GunzipProgressBox>.fromOpaque(ctx).takeUnretainedValue()
+                box.sawProgress = true
+                let line: String
+                if totalBytes > 0 {
+                    let pct = min((doneBytes * 100) / totalBytes, 100)
+                    line = "Decompressed \(RvvmDaemonCommands.formatByteCount(Int64(doneBytes))) / \(RvvmDaemonCommands.formatByteCount(Int64(totalBytes))) (\(pct)%)"
+                } else {
+                    line = "Decompressed \(RvvmDaemonCommands.formatByteCount(Int64(doneBytes)))"
+                }
+                box.onLog("\r\u{1B}[2K  \(line)")
+            }
+
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let ok = withExtendedLifetime(progressBox) {
+                let rawCtx = Unmanaged.passUnretained(progressBox).toOpaque()
+                return downloadedURL.path.withCString { srcCStr in
+                    partURL.path.withCString { dstCStr in
+                        rvvm_host_gunzip_file_with_progress(srcCStr, dstCStr, gunzipCallback, rawCtx, &errBuf, errBuf.count)
+                    }
+                }
+            }
+            if progressBox.sawProgress {
+                onLog("\n")
+            }
+            guard ok else {
+                try? FileManager.default.removeItem(at: partURL)
+                let errText = String(cString: errBuf)
+                let msg = "Failed to decompress \(displayLabel): \(errText)"
+                emitError(msg)
+                throw NSError(
+                    domain: "RvvmDaemonManager",
+                    code: 24,
+                    userInfo: [NSLocalizedDescriptionKey: msg]
+                )
+            }
+
+            try? FileManager.default.removeItem(at: targetURL)
+            try FileManager.default.moveItem(at: partURL, to: targetURL)
+        } else {
+            try? FileManager.default.removeItem(at: targetURL)
+            try FileManager.default.moveItem(at: downloadedURL, to: targetURL)
         }
 
-        try? FileManager.default.removeItem(at: targetURL)
-        try FileManager.default.moveItem(at: partURL, to: targetURL)
-        handedOffToVM = true
-        emitSuccess("Guest disk image ready.")
+        emitSuccess("\(displayLabel) ready.")
         return targetURL
     }
 
@@ -1107,6 +1126,7 @@ internal final class RvvmDaemonManager {
 }
 
 private final class RvvmAssetDownloadDelegate: NSObject, URLSessionDownloadDelegate {
+    private let assetName: String
     private let stagingURL: URL
     private let onProgress: (Int64, Int64) -> Void
     private let lock = NSLock()
@@ -1116,7 +1136,8 @@ private final class RvvmAssetDownloadDelegate: NSObject, URLSessionDownloadDeleg
     private var sawProgress = false
     private var result: Result<URL, Error>?
 
-    init(stagingURL: URL, onProgress: @escaping (Int64, Int64) -> Void) {
+    init(assetName: String, stagingURL: URL, onProgress: @escaping (Int64, Int64) -> Void) {
+        self.assetName = assetName
         self.stagingURL = stagingURL
         self.onProgress = onProgress
     }
@@ -1142,7 +1163,7 @@ private final class RvvmAssetDownloadDelegate: NSObject, URLSessionDownloadDeleg
             throw NSError(
                 domain: "RvvmDaemonManager",
                 code: 23,
-                userInfo: [NSLocalizedDescriptionKey: "Unable to stage downloaded guest disk image"]
+                userInfo: [NSLocalizedDescriptionKey: "Unable to stage downloaded \(assetName)"]
             )
         }
     }
@@ -1194,7 +1215,7 @@ private final class RvvmAssetDownloadDelegate: NSObject, URLSessionDownloadDeleg
             complete(with: .failure(NSError(
                 domain: "RvvmDaemonManager",
                 code: http.statusCode,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to download \(RvvmDaemonCommands.guestDiskArchiveAsset): HTTP \(http.statusCode)"]
+                userInfo: [NSLocalizedDescriptionKey: "Failed to download \(assetName): HTTP \(http.statusCode)"]
             )))
             return
         }
@@ -1218,13 +1239,13 @@ private final class RvvmAssetDownloadDelegate: NSObject, URLSessionDownloadDeleg
             complete(with: .failure(NSError(
                 domain: "RvvmDaemonManager",
                 code: http.statusCode,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to download \(RvvmDaemonCommands.guestDiskArchiveAsset): HTTP \(http.statusCode)"]
+                userInfo: [NSLocalizedDescriptionKey: "Failed to download \(assetName): HTTP \(http.statusCode)"]
             )))
         } else {
             complete(with: .failure(NSError(
                 domain: "RvvmDaemonManager",
                 code: 22,
-                userInfo: [NSLocalizedDescriptionKey: "Empty download location for \(RvvmDaemonCommands.guestDiskArchiveAsset)"]
+                userInfo: [NSLocalizedDescriptionKey: "Empty download location for \(assetName)"]
             )))
         }
     }

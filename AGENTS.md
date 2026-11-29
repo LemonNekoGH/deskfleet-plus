@@ -23,22 +23,21 @@ changing mobile daemon runtimes, mobile CI/release workflows, or syncing upstrea
     `scripts/build-android-viewer.ts` bundle unprivileged Termux `proot`, `scrcpy-server`,
     and upstream's `deskfleet-daemon` `linux-arm64` binary.
   - **iOS**: `packages/capacitor-bridge/ios/` (`RvvmDaemonManager.swift`, `RvvmHostBridge.c`,
-    `RvvmOnDevicePairing.swift`, `RvvmRamDonor.m`, `rppairing/`, `rvvm/ios-jit.patch`),
+    `RvvmOnDevicePairing.swift`, `RvvmRamDonor.m`, `rppairing/`, `arm64emu/ios-embed.patch`),
     `apps/web/ios/App/DeskFleetJITHelper/`, `scripts/build-ios-viewer.ts`, and
-    `scripts/build-ios-riscv64-guest.ts` run a pure-JIT `librvvm` RISC-V 64 Linux guest
-    with Box64 (`packages/agents/antigravity` & `packages/agents/core` include `linux/riscv64`
-    Box64 and timeout adaptations).
+    `scripts/build-ios-arm64-guest.ts` run a pure-JIT `arm64emu-system` ARM64 Linux guest
+    directly with native `linux-arm64` Node.js / ACP agents and full V8 JIT.
 - **Mobile-only CI & releases**: `.github/workflows/ci.yml`, `test.yml`, `build.yml`, and
   `publish.yml` are intentionally pruned to `preflight` + Android/iOS tests, mobile builds,
   and GitHub Draft Releases (Android APK + optional signed iOS IPA). Desktop installers,
   Linux DEB/RPM/Nix/AUR, Docker images, Google Play, and TestFlight publishing belong to
-  upstream. `.github/workflows/ios-guest-riscv64.yml` builds and publishes the pre-baked
-  iOS `riscv64` guest image, and is automatically invoked by `publish.yml` on stable tags.
+  upstream. `.github/workflows/ios-guest-arm64.yml` builds and publishes the pre-baked
+  iOS `arm64` guest kernel/initrd/rootfs, and is automatically invoked by `publish.yml` on stable tags.
 - **Upstream-aligned release cadence**: Cut a DeskFleet Plus stable release `vX.Y.Z`
   whenever upstream `yet-another-ai/deskfleet` publishes a formal stable release `vX.Y.Z`
   with its `deskfleet-linux-arm64.tar.gz` daemon archive available. Agents and scheduled
   sync tasks can check readiness with `node scripts/check-upstream-release.ts --check-latest`;
-  `publish.yml` enforces `--require-tag` before building, refreshes `ios-guest-riscv64` on
+  `publish.yml` enforces `--require-tag` before building, refreshes `ios-guest-arm64` on
   stable tags, and creates a Draft Release. When editing or publishing the GitHub Release
   changelog, always separate the notes under two top-level headings: `# DeskFleet Plus`
   (fork-only mobile changes) and `# Upstream` (upstream changes included in `vX.Y.Z`).
@@ -56,7 +55,7 @@ changing mobile daemon runtimes, mobile CI/release workflows, or syncing upstrea
   - **Always preserve during conflicts**: `moe.remon.deskfleet.plus` /
     `group.moe.remon.deskfleet.plus` / `DeskFleet Plus` branding, default mobile server URL
     (`https://deskfleet.yetanother.ai`), `Cargo.toml` `exclude` for `rppairing`,
-    `linux/riscv64` Box64 agent adaptations, embedded Android/iOS daemon & Wireless ADB code,
+    embedded Android/iOS daemon & Wireless ADB code,
     mobile local-daemon UI hooks, `THIRD_PARTY_NOTICES.md`, and DeskFleet Plus docs.
   - **Keep diffs outside fork-owned files minimal**: accept upstream changes directly for
     `apps/server`, `apps/desktop`, `crates`, `packages/protocol`, `packages/mcp`, `specs`,

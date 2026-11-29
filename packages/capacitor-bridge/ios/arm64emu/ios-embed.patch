@@ -1,0 +1,1475 @@
+diff --git a/include/arm64emu_embed.h b/include/arm64emu_embed.h
+new file mode 100644
+index 0000000..0c3a39a
+--- /dev/null
++++ b/include/arm64emu_embed.h
+@@ -0,0 +1,50 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++/* Embeddable library API for arm64emu-system (in-process iOS/macOS host). */
++#ifndef ARM64EMU_EMBED_H
++#define ARM64EMU_EMBED_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct arm64emu_vm arm64emu_vm_t;
++
++typedef void *(*arm64emu_ram_alloc_cb_t)(size_t size);
++typedef bool  (*arm64emu_ram_free_cb_t)(void *ptr, size_t size);
++
++void arm64emu_set_ram_allocator(arm64emu_ram_alloc_cb_t alloc_cb,
++                                arm64emu_ram_free_cb_t free_cb);
++
++void arm64emu_ios_jit_detach(void);
++
++typedef struct {
++    size_t      memory_bytes;
++    size_t      jit_cache_bytes;
++    bool        enable_jit;
++    bool        enable_network;
++    const char *kernel_path;      /* Uncompressed ARM64 Linux Image (required) */
++    const char *initrd_path;      /* Optional initramfs image */
++    const char *cmdline;          /* Linux kernel command line */
++    const char *root_disk_path;   /* virtio-blk slot 1 (/dev/vda) */
++    const char *seed_disk_path;   /* Optional virtio-blk slot 2 (/dev/vdb) */
++    const char *console_log_path; /* Optional PL011 (/dev/ttyAMA0) log file */
++    int         exec_channel_fd;  /* Optional virtio-console (hvc0) bidirectional fd; ownership transferred */
++} arm64emu_vm_config_t;
++
++arm64emu_vm_t *arm64emu_vm_start(const arm64emu_vm_config_t *config,
++                                 char *error_buf,
++                                 size_t error_buf_len);
++
++bool arm64emu_vm_is_running(arm64emu_vm_t *vm);
++
++void arm64emu_vm_stop(arm64emu_vm_t *vm);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* ARM64EMU_EMBED_H */
+diff --git a/src/devices.h b/src/devices.h
+index 3e4c24a..27e8efd 100644
+--- a/src/devices.h
++++ b/src/devices.h
+@@ -87,12 +87,14 @@ void fwcfg_set_legacy_kernel(FwCfg *f, const void *kernel, u32 ksize,
+  * ro opens the image O_RDONLY and advertises VIRTIO_BLK_F_RO (guest mounts read-only). */
+ struct VirtIOBlk;
+ struct VirtIOBlk *virtio_blk_create(Machine *m, GIC *gic, const char *path, bool ro, int slot);
++void              virtio_blk_destroy(struct VirtIOBlk *v);
+ 
+ /* ---- virtio-net (virtio-mmio slot 0) ---- */
+ struct VirtIONet;
+ struct VirtIONet *virtio_net_create(Machine *m, GIC *gic);
+ void              virtio_net_poll(struct VirtIONet *v);
+ void              virtio_net_reset(struct VirtIONet *v);  /* system reset: quiesce queues */
++void              virtio_net_destroy(struct VirtIONet *v);
+ 
+ /* ---- virtio-9p host directory share (virtio-mmio slot N) ---- */
+ /* Exports host directory `root` to the guest as a 9P2000.L filesystem named by
+diff --git a/src/devices/virtio_9p.c b/src/devices/virtio_9p.c
+index 6cd633c..3a566ee 100644
+--- a/src/devices/virtio_9p.c
++++ b/src/devices/virtio_9p.c
+@@ -35,8 +35,19 @@
+ #include <dirent.h>
+ #include <limits.h>
+ #include <sys/stat.h>
++#ifdef __APPLE__
++#include <sys/param.h>
++#include <sys/mount.h>
++#ifndef st_atim
++#define st_atim st_atimespec
++#define st_mtim st_mtimespec
++#define st_ctim st_ctimespec
++#endif
++#define fdatasync fsync
++#else
+ #include <sys/vfs.h>
+ #include <sys/sysmacros.h>
++#endif
+ #include <time.h>
+ 
+ /* ---- virtio-mmio transport constants (shared with blk/net) ---- */
+@@ -179,8 +190,32 @@ static void patch_size(u8 *buf, u32 sz) {
+     buf[0] = (u8)sz; buf[1] = (u8)(sz >> 8); buf[2] = (u8)(sz >> 16); buf[3] = (u8)(sz >> 24);
+ }
+ 
+-/* Rlerror(ecode) — the 9P2000.L error reply. errno passes straight through. */
++/* Rlerror(ecode) — the 9P2000.L error reply (Linux errno values). */
++#ifdef __APPLE__
++static int host_to_linux_errno(int ec) {
++    switch (ec) {
++        case EAGAIN:       return 11;
++        case EDEADLK:      return 35;
++        case ENAMETOOLONG: return 36;
++        case ENOLCK:       return 37;
++        case ENOSYS:       return 38;
++        case ENOTEMPTY:    return 39;
++        case ELOOP:        return 40;
++        case ENODATA:      return 61;
++        case EOVERFLOW:    return 75;
++        case EILSEQ:       return 84;
++        case EMSGSIZE:     return 90;
++        case EOPNOTSUPP:   return 95;
++        case ENOTSUP:      return 95;
++        case ETIMEDOUT:    return 110;
++        default:           return ec;
++    }
++}
++#endif
+ static u32 mk_lerror(VirtIO9P *v, u16 tag, int ec, u32 cap) {
++#ifdef __APPLE__
++    ec = host_to_linux_errno(ec);
++#endif
+     Cur c = { v->resp, cap < 11 ? 11 : cap, 0, false };
+     p_u32(&c, 0); p_u8(&c, P9_RLERROR); p_u16(&c, tag); p_u32(&c, (u32)ec);
+     patch_size(v->resp, c.pos);
+@@ -753,7 +788,11 @@ static u32 h_statfs(VirtIO9P *v, Cur *in, u16 tag, u32 cap) {
+     p_u64(&o, (u64)sf.f_files);
+     p_u64(&o, (u64)sf.f_ffree);
+     p_u64(&o, fsid);
++#ifdef __APPLE__
++    p_u32(&o, (u32)NAME_MAX);
++#else
+     p_u32(&o, (u32)sf.f_namelen);
++#endif
+     return resp_finish(&o, v, tag, cap);
+ }
+ 
+diff --git a/src/devices/virtio_blk.c b/src/devices/virtio_blk.c
+index 331bdee..3d4d316 100644
+--- a/src/devices/virtio_blk.c
++++ b/src/devices/virtio_blk.c
+@@ -267,3 +267,13 @@ struct VirtIOBlk *virtio_blk_create(Machine *m, GIC *gic, const char *path, bool
+             ro ? " [ro]" : "");
+     return v;
+ }
++
++void virtio_blk_destroy(struct VirtIOBlk *v) {
++    if (!v) return;
++    if (v->fd >= 0) {
++        fsync(v->fd);
++        close(v->fd);
++        v->fd = -1;
++    }
++    free(v);
++}
+diff --git a/src/devices/virtio_net.c b/src/devices/virtio_net.c
+index f0e3f72..0367c6f 100644
+--- a/src/devices/virtio_net.c
++++ b/src/devices/virtio_net.c
+@@ -348,3 +348,13 @@ VirtIONet *virtio_net_create(Machine *m, GIC *gic) {
+             v->mac[0], v->mac[1], v->mac[2], v->mac[3], v->mac[4], v->mac[5]);
+     return v;
+ }
++
++void virtio_net_destroy(struct VirtIONet *v) {
++    if (!v) return;
++    if (v->un) {
++        usernet_guest_reset(v->un);
++        free(v->un);
++        v->un = NULL;
++    }
++    free(v);
++}
+diff --git a/src/embed.c b/src/embed.c
+new file mode 100644
+index 0000000..1214a36
+--- /dev/null
++++ b/src/embed.c
+@@ -0,0 +1,490 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++/* Embeddable in-process VM runner for arm64emu-system (iOS/macOS host). */
++#include "../include/arm64emu_embed.h"
++
++#include "console.h"
++#include "cpu.h"
++#include "devices.h"
++#include "fdt/fdt.h"
++#include "jit/jit.h"
++#include "jit/predecode.h"
++#include "machine.h"
++#include "mmu.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++extern void platform_build(Machine *m);
++extern void machine_tick(Machine *m);
++extern void machine_wait_for_event(Machine *m);
++
++static pthread_mutex_t g_active_vm_lock = PTHREAD_MUTEX_INITIALIZER;
++static bool            g_active_vm      = false;
++
++void arm64emu_set_ram_allocator(arm64emu_ram_alloc_cb_t alloc_cb,
++                                arm64emu_ram_free_cb_t free_cb) {
++    machine_set_ram_allocator(alloc_cb, free_cb);
++}
++
++struct arm64emu_vm {
++    pthread_t       thread;
++    bool            thread_started;
++    pthread_mutex_t lock;
++    pthread_cond_t  start_cond;
++    bool            start_done;
++    bool            start_ok;
++    char            start_error[512];
++
++    atomic_bool     running;
++    atomic_bool     stop_requested;
++    int             stop_pipe[2];
++
++    size_t          memory_bytes;
++    size_t          jit_cache_bytes;
++    bool            enable_jit;
++    bool            enable_network;
++    char           *kernel_path;
++    char           *initrd_path;
++    char           *cmdline;
++    char           *root_disk_path;
++    char           *seed_disk_path;
++    char           *console_log_path;
++    int             exec_channel_fd;
++};
++
++static char *dup_str(const char *s) {
++    if (!s || s[0] == '\0') return NULL;
++    size_t n = strlen(s) + 1;
++    char *copy = (char *)malloc(n);
++    if (copy) memcpy(copy, s, n);
++    return copy;
++}
++
++static u8 *load_file_checked(const char *path, size_t *len_out,
++                             char *err_buf, size_t err_len) {
++    FILE *f = fopen(path, "rb");
++    if (!f) {
++        snprintf(err_buf, err_len, "Cannot open %s: %s", path, strerror(errno));
++        return NULL;
++    }
++    if (fseek(f, 0, SEEK_END) != 0) {
++        fclose(f);
++        snprintf(err_buf, err_len, "Failed seeking %s", path);
++        return NULL;
++    }
++    long n = ftell(f);
++    if (n <= 0 || fseek(f, 0, SEEK_SET) != 0) {
++        fclose(f);
++        snprintf(err_buf, err_len, "Empty or unreadable file %s", path);
++        return NULL;
++    }
++    u8 *buf = (u8 *)malloc((size_t)n);
++    if (!buf) {
++        fclose(f);
++        snprintf(err_buf, err_len, "Out of memory reading %s (%ld bytes)", path, n);
++        return NULL;
++    }
++    if (fread(buf, 1, (size_t)n, f) != (size_t)n) {
++        free(buf);
++        fclose(f);
++        snprintf(err_buf, err_len, "Short read on %s", path);
++        return NULL;
++    }
++    fclose(f);
++    *len_out = (size_t)n;
++    return buf;
++}
++
++static void destroy_machine_devices(Machine *m) {
++    for (int i = 0; i < m->n_blk; i++) {
++        virtio_blk_destroy(m->blk[i]);
++        m->blk[i] = NULL;
++    }
++    m->n_blk = 0;
++
++    if (m->net) {
++        virtio_net_destroy(m->net);
++        m->net = NULL;
++    }
++    for (int i = 0; i < m->n_vcon; i++) {
++        free(m->vcon[i]);
++        m->vcon[i] = NULL;
++    }
++    m->n_vcon = 0;
++
++    if (m->uart_ep) {
++        console_close(m->uart_ep);
++        m->uart_ep = NULL;
++    }
++    for (int i = 0; i < MAX_CONSOLES; i++) {
++        if (m->vcon_ep[i]) {
++            console_close(m->vcon_ep[i]);
++            m->vcon_ep[i] = NULL;
++        }
++    }
++
++    free(m->gic);   m->gic = NULL;
++    free(m->timer); m->timer = NULL;
++    free(m->uart);  m->uart = NULL;
++    free(m->rtc);   m->rtc = NULL;
++    free(m->fwcfg); m->fwcfg = NULL;
++}
++
++static void signal_start_result(arm64emu_vm_t *vm, bool ok, const char *err) {
++    pthread_mutex_lock(&vm->lock);
++    vm->start_ok = ok;
++    if (!ok && err) {
++        snprintf(vm->start_error, sizeof(vm->start_error), "%s", err);
++    }
++    vm->start_done = true;
++    pthread_cond_signal(&vm->start_cond);
++    pthread_mutex_unlock(&vm->lock);
++}
++
++static void *vm_thread_main(void *arg) {
++    arm64emu_vm_t *vm = (arm64emu_vm_t *)arg;
++    char err[512];
++    err[0] = '\0';
++
++    Machine m;
++    memset(&m, 0, sizeof(m));
++    m.stop_fd = -1;
++
++    /* Reset all global CPU/MMU/JIT flags cleanly before boot. */
++    mmu_reset_all();
++    g_trace = 0;
++    g_singlestep = 0;
++    g_dbg = 0;
++    g_rtrace = 0;
++    g_prof = 0;
++    g_tpc = 0;
++    g_ring = 0;
++    g_watch = 0;
++    g_iabort_log = 0;
++    g_rtclock = 1;
++    g_vawatch = 0;
++    g_systrace = 0;
++    g_heaptrack = 0;
++    g_debug_hooks = 0;
++    g_jit = vm->enable_jit ? 1 : 0;
++    g_pd  = vm->enable_jit ? 0 : 1;
++
++    if (g_jit && !jit_backend_available()) {
++        signal_start_result(vm, false, "arm64emu JIT backend is unavailable on this host");
++        return NULL;
++    }
++
++    /* Validate backing disk files before platform_build so virtio_blk_create cannot exit(). */
++    if (vm->root_disk_path && access(vm->root_disk_path, R_OK | W_OK) != 0) {
++        snprintf(err, sizeof(err), "Root disk not accessible (%s): %s",
++                 vm->root_disk_path, strerror(errno));
++        signal_start_result(vm, false, err);
++        return NULL;
++    }
++    if (vm->seed_disk_path && access(vm->seed_disk_path, R_OK) != 0) {
++        snprintf(err, sizeof(err), "Seed disk not accessible (%s): %s",
++                 vm->seed_disk_path, strerror(errno));
++        signal_start_result(vm, false, err);
++        return NULL;
++    }
++
++    size_t klen = 0, ilen = 0;
++    u8 *kdata = load_file_checked(vm->kernel_path, &klen, err, sizeof(err));
++    if (!kdata) {
++        signal_start_result(vm, false, err);
++        return NULL;
++    }
++    u8 *idata = NULL;
++    if (vm->initrd_path) {
++        idata = load_file_checked(vm->initrd_path, &ilen, err, sizeof(err));
++        if (!idata) {
++            free(kdata);
++            signal_start_result(vm, false, err);
++            return NULL;
++        }
++    }
++
++    size_t mem_bytes = vm->memory_bytes ? vm->memory_bytes : (512ULL << 20);
++    if (machine_init_checked(&m, (u64)mem_bytes, /*skip_flash=*/true) != 0) {
++        free(kdata);
++        free(idata);
++        signal_start_result(vm, false, "Out of memory allocating guest RAM");
++        return NULL;
++    }
++    m.stop_fd = vm->stop_pipe[0];
++    m.net_enabled = vm->enable_network;
++
++    if (vm->root_disk_path) {
++        m.drives[m.n_drives].path = vm->root_disk_path;
++        m.drives[m.n_drives].ro = false;
++        m.n_drives++;
++    }
++    if (vm->seed_disk_path) {
++        m.drives[m.n_drives].path = vm->seed_disk_path;
++        m.drives[m.n_drives].ro = true;
++        m.n_drives++;
++    }
++
++    /* Bind PL011 (/dev/ttyAMA0) to console log file (or /dev/null) so process stdio is untouched. */
++    int log_fd = -1;
++    if (vm->console_log_path) {
++        log_fd = open(vm->console_log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
++    }
++    if (log_fd < 0) {
++        log_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
++    }
++    if (log_fd >= 0) {
++        m.uart_ep = console_open_fd(-1, log_fd);
++        if (!m.uart_ep) {
++            close(log_fd);
++        }
++    }
++
++    /* Bind virtio-console hvc0 to the host<->guest exec socketpair if provided. */
++    if (vm->exec_channel_fd >= 0) {
++        m.n_consoles_req = 1;
++        m.console_virtio = false; /* Keep boot logs on ttyAMA0; keep hvc0 clean for framed exec. */
++        m.vcon_ep[0] = console_open_fd(vm->exec_channel_fd, vm->exec_channel_fd);
++        if (m.vcon_ep[0]) {
++            vm->exec_channel_fd = -1; /* Owned by ConsoleEP now */
++        }
++    }
++
++    platform_build(&m);
++
++    /* Direct ARM64 Linux kernel boot (no UEFI firmware required). */
++    u64 text_off = 0;
++    if (klen >= 16) memcpy(&text_off, kdata + 8, 8);
++    u64 kaddr = RAM_BASE + 0x200000ULL + text_off;
++    if ((kaddr - RAM_BASE) + klen > m.ram_size) {
++        free(kdata);
++        free(idata);
++        destroy_machine_devices(&m);
++        machine_free(&m);
++        signal_start_result(vm, false, "Linux kernel Image exceeds guest RAM");
++        return NULL;
++    }
++    phys_write_blk(&m, kaddr, kdata, klen);
++    free(kdata);
++
++    u64 istart = 0, iend = 0;
++    if (idata && ilen > 0) {
++        u64 initrd_off = (m.ram_size >= (256ULL << 20)) ? 0x08000000ULL : 0x05000000ULL;
++        if (initrd_off + ilen > m.ram_size) {
++            free(idata);
++            destroy_machine_devices(&m);
++            machine_free(&m);
++            signal_start_result(vm, false, "Linux initrd exceeds guest RAM");
++            return NULL;
++        }
++        istart = RAM_BASE + initrd_off;
++        iend   = istart + ilen;
++        phys_write_blk(&m, istart, idata, ilen);
++        free(idata);
++    }
++
++    u8 hdr[8];
++    memcpy(hdr, m.ram, 8);
++    u32 orig_dtb_len = ((u32)hdr[4] << 24) | ((u32)hdr[5] << 16) |
++                       ((u32)hdr[6] << 8)  | (u32)hdr[7];
++    u8 *new_dtb = NULL;
++    size_t new_dtb_len = 0;
++    const char *cmdline = vm->cmdline ? vm->cmdline : "console=ttyAMA0 root=/dev/vda rw rootwait quiet";
++    if (fdt_patch_chosen(m.ram, orig_dtb_len, &new_dtb, &new_dtb_len,
++                         cmdline, istart, iend) != 0) {
++        destroy_machine_devices(&m);
++        machine_free(&m);
++        signal_start_result(vm, false, "Failed patching /chosen in ARM64 device tree");
++        return NULL;
++    }
++    phys_write_blk(&m, RAM_BASE, new_dtb, new_dtb_len);
++    free(new_dtb);
++
++    cpu_reset(&m.cpu, kaddr, 1);
++    m.cpu.x[0] = RAM_BASE;
++
++    if (g_jit) {
++        if (jit_preinit(&m.cpu, vm->jit_cache_bytes) != 0) {
++            jit_shutdown();
++            mmu_reset_all();
++            destroy_machine_devices(&m);
++            machine_free(&m);
++            signal_start_result(vm, false, "Failed allocating ARM64 JIT code cache");
++            return NULL;
++        }
++    }
++
++    atomic_store(&vm->running, true);
++    signal_start_result(vm, true, NULL);
++
++    const unsigned long tick_mask = 0x3ff;
++    while (!atomic_load(&vm->stop_requested)) {
++        machine_tick(&m);
++        StepResult r = g_jit ? jit_step(&m.cpu, tick_mask + 1, 0)
++                             : pd_step(&m.cpu, tick_mask + 1, 0);
++        if (atomic_load(&vm->stop_requested)) {
++            break;
++        }
++        if (r == STEP_HALT) {
++            break;
++        }
++        if (m.cpu.halted) {
++            machine_wait_for_event(&m);
++            if (m.deadlock) {
++                break;
++            }
++        }
++    }
++
++    atomic_store(&vm->running, false);
++    jit_shutdown();
++    mmu_reset_all();
++    destroy_machine_devices(&m);
++    machine_free(&m);
++    return NULL;
++}
++
++arm64emu_vm_t *arm64emu_vm_start(const arm64emu_vm_config_t *config,
++                                 char *error_buf,
++                                 size_t error_buf_len) {
++    if (!config || !config->kernel_path || config->kernel_path[0] == '\0') {
++        if (error_buf && error_buf_len) {
++            snprintf(error_buf, error_buf_len, "arm64emu kernel_path is required");
++        }
++        return NULL;
++    }
++
++    pthread_mutex_lock(&g_active_vm_lock);
++    if (g_active_vm) {
++        pthread_mutex_unlock(&g_active_vm_lock);
++        if (error_buf && error_buf_len) {
++            snprintf(error_buf, error_buf_len, "An arm64emu VM instance is already running");
++        }
++        return NULL;
++    }
++    g_active_vm = true;
++    pthread_mutex_unlock(&g_active_vm_lock);
++
++    arm64emu_vm_t *vm = (arm64emu_vm_t *)calloc(1, sizeof(*vm));
++    if (!vm) {
++        pthread_mutex_lock(&g_active_vm_lock);
++        g_active_vm = false;
++        pthread_mutex_unlock(&g_active_vm_lock);
++        if (error_buf && error_buf_len) {
++            snprintf(error_buf, error_buf_len, "Out of memory");
++        }
++        return NULL;
++    }
++
++    vm->stop_pipe[0] = -1;
++    vm->stop_pipe[1] = -1;
++    vm->exec_channel_fd = config->exec_channel_fd;
++    if (pipe(vm->stop_pipe) == 0) {
++        int fl0 = fcntl(vm->stop_pipe[0], F_GETFL, 0);
++        if (fl0 >= 0) fcntl(vm->stop_pipe[0], F_SETFL, fl0 | O_NONBLOCK);
++        int fl1 = fcntl(vm->stop_pipe[1], F_GETFL, 0);
++        if (fl1 >= 0) fcntl(vm->stop_pipe[1], F_SETFL, fl1 | O_NONBLOCK);
++        fcntl(vm->stop_pipe[0], F_SETFD, FD_CLOEXEC);
++        fcntl(vm->stop_pipe[1], F_SETFD, FD_CLOEXEC);
++    }
++
++    pthread_mutex_init(&vm->lock, NULL);
++    pthread_cond_init(&vm->start_cond, NULL);
++    atomic_init(&vm->running, false);
++    atomic_init(&vm->stop_requested, false);
++
++    vm->memory_bytes     = config->memory_bytes;
++    vm->jit_cache_bytes  = config->jit_cache_bytes;
++    vm->enable_jit       = config->enable_jit;
++    vm->enable_network   = config->enable_network;
++    vm->kernel_path      = dup_str(config->kernel_path);
++    vm->initrd_path      = dup_str(config->initrd_path);
++    vm->cmdline          = dup_str(config->cmdline);
++    vm->root_disk_path   = dup_str(config->root_disk_path);
++    vm->seed_disk_path   = dup_str(config->seed_disk_path);
++    vm->console_log_path = dup_str(config->console_log_path);
++
++    pthread_attr_t attr;
++    pthread_attr_init(&attr);
++    pthread_attr_setstacksize(&attr, 4ULL << 20);
++    int rc = pthread_create(&vm->thread, &attr, vm_thread_main, vm);
++    pthread_attr_destroy(&attr);
++    if (rc != 0) {
++        if (error_buf && error_buf_len) {
++            snprintf(error_buf, error_buf_len, "Failed to spawn arm64emu thread: %s", strerror(rc));
++        }
++        arm64emu_vm_stop(vm);
++        return NULL;
++    }
++    vm->thread_started = true;
++
++    pthread_mutex_lock(&vm->lock);
++    while (!vm->start_done) {
++        pthread_cond_wait(&vm->start_cond, &vm->lock);
++    }
++    bool ok = vm->start_ok;
++    if (!ok && error_buf && error_buf_len) {
++        snprintf(error_buf, error_buf_len, "%s",
++                 vm->start_error[0] ? vm->start_error : "arm64emu startup failed");
++    }
++    pthread_mutex_unlock(&vm->lock);
++
++    if (!ok) {
++        arm64emu_vm_stop(vm);
++        return NULL;
++    }
++    return vm;
++}
++
++bool arm64emu_vm_is_running(arm64emu_vm_t *vm) {
++    if (!vm) return false;
++    return atomic_load(&vm->running);
++}
++
++void arm64emu_vm_stop(arm64emu_vm_t *vm) {
++    if (!vm) return;
++
++    atomic_store(&vm->stop_requested, true);
++    jit_request_exit();
++    if (vm->stop_pipe[1] >= 0) {
++        uint8_t byte = 1;
++        (void)!write(vm->stop_pipe[1], &byte, 1);
++    }
++    if (vm->thread_started) {
++        pthread_join(vm->thread, NULL);
++        vm->thread_started = false;
++    }
++
++    if (vm->exec_channel_fd >= 0) {
++        close(vm->exec_channel_fd);
++        vm->exec_channel_fd = -1;
++    }
++    if (vm->stop_pipe[0] >= 0) {
++        close(vm->stop_pipe[0]);
++        vm->stop_pipe[0] = -1;
++    }
++    if (vm->stop_pipe[1] >= 0) {
++        close(vm->stop_pipe[1]);
++        vm->stop_pipe[1] = -1;
++    }
++
++    free(vm->kernel_path);
++    free(vm->initrd_path);
++    free(vm->cmdline);
++    free(vm->root_disk_path);
++    free(vm->seed_disk_path);
++    free(vm->console_log_path);
++    pthread_cond_destroy(&vm->start_cond);
++    pthread_mutex_destroy(&vm->lock);
++    free(vm);
++
++    pthread_mutex_lock(&g_active_vm_lock);
++    g_active_vm = false;
++    pthread_mutex_unlock(&g_active_vm_lock);
++}
+diff --git a/src/fdt/fdt.c b/src/fdt/fdt.c
+index cb970aa..e95831d 100644
+--- a/src/fdt/fdt.c
++++ b/src/fdt/fdt.c
+@@ -13,6 +13,7 @@
+  * the input: a --dtb override is an arbitrary file, so every walk step is bounded
+  * by the header's own block sizes and by `len`. */
+ #include "fdt.h"
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #define FDT_MAGIC       0xd00dfeedu
+@@ -121,3 +122,103 @@ int fdt_set_memory(void *blob, size_t len, u64 base, u64 size) {
+     }
+     return -1;                                        /* no /memory node found */
+ }
++
++static void put_be32(u8 *p, u32 v) {
++    p[0] = (u8)(v >> 24); p[1] = (u8)(v >> 16);
++    p[2] = (u8)(v >> 8);  p[3] = (u8)v;
++}
++
++static size_t append_prop(u8 *dst, u32 nameoff, const void *val, u32 vlen) {
++    put_be32(dst, FDT_PROP);
++    put_be32(dst + 4, vlen);
++    put_be32(dst + 8, nameoff);
++    if (vlen) memcpy(dst + 12, val, vlen);
++    size_t pad = ((size_t)vlen + 3u) & ~3u;
++    if (pad > vlen) memset(dst + 12 + vlen, 0, pad - vlen);
++    return 12 + pad;
++}
++
++int fdt_patch_chosen(const void *src_v, size_t src_len, u8 **out, size_t *out_len,
++                     const char *bootargs, u64 initrd_start, u64 initrd_end) {
++    const u8 *fdt = src_v;
++    if (!fdt || src_len < FDT_HDR_SIZE || be32(fdt) != FDT_MAGIC) return -1;
++    u32 off_struct  = be32(fdt + 8);
++    u32 off_strings = be32(fdt + 12);
++    u32 len_strings = be32(fdt + 32);
++    u32 len_struct  = be32(fdt + 36);
++    if ((u64)off_struct + len_struct > src_len) return -1;
++    if ((u64)off_strings + len_strings > src_len) return -1;
++
++    const u8 *p = fdt + off_struct, *end = p + len_struct;
++    int depth = 0, in_chosen = 0;
++    size_t insert_off = 0;
++    while (p + 4 <= end) {
++        u32 tok = be32(p);
++        if (tok == FDT_END_NODE && in_chosen && depth == 2) {
++            insert_off = (size_t)(p - (fdt + off_struct));
++            break;
++        }
++        p += 4;
++        if (tok == FDT_NOP) continue;
++        if (tok == FDT_END) break;
++        if (tok == FDT_BEGIN_NODE) {
++            const char *name = (const char *)p;
++            size_t n = strnlen(name, (size_t)(end - p));
++            p += (n + 4) & ~(size_t)3;
++            depth++;
++            if (depth == 2 && strcmp(name, "chosen") == 0) in_chosen = 1;
++        } else if (tok == FDT_END_NODE) {
++            depth--;
++        } else if (tok == FDT_PROP) {
++            if (p + 8 > end) return -1;
++            u32 plen = be32(p);
++            p += 8 + (((size_t)plen + 3u) & ~3u);
++        } else {
++            return -1;
++        }
++    }
++    if (!insert_off) return -1;
++
++    const char *s_bootargs = "bootargs";
++    const char *s_istart   = "linux,initrd-start";
++    const char *s_iend     = "linux,initrd-end";
++    u32 noff_bootargs = len_strings;
++    u32 noff_istart   = noff_bootargs + (u32)strlen(s_bootargs) + 1;
++    u32 noff_iend     = noff_istart   + (u32)strlen(s_istart) + 1;
++    size_t add_str    = (noff_iend + strlen(s_iend) + 1) - len_strings;
++
++    u32 ba_len = (bootargs && bootargs[0]) ? (u32)strlen(bootargs) + 1 : 0;
++    int has_initrd = initrd_end > initrd_start;
++    size_t add_struct = (ba_len ? 12 + ((ba_len + 3u) & ~3u) : 0)
++                      + (has_initrd ? (12 + 8) * 2 : 0);
++
++    size_t new_struct_len = len_struct + add_struct;
++    size_t new_off_strings = (off_struct + new_struct_len + 3u) & ~3u;
++    size_t new_total = (new_off_strings + len_strings + add_str + 7u) & ~7u;
++
++    u8 *buf = calloc(1, new_total);
++    if (!buf) return -1;
++    memcpy(buf, fdt, off_struct + insert_off);
++    u8 *w = buf + off_struct + insert_off;
++    if (ba_len) w += append_prop(w, noff_bootargs, bootargs, ba_len);
++    if (has_initrd) {
++        u8 b64[8];
++        put_be64(b64, initrd_start);
++        w += append_prop(w, noff_istart, b64, 8);
++        put_be64(b64, initrd_end);
++        w += append_prop(w, noff_iend, b64, 8);
++    }
++    memcpy(w, fdt + off_struct + insert_off, len_struct - insert_off);
++    memcpy(buf + new_off_strings, fdt + off_strings, len_strings);
++    memcpy(buf + new_off_strings + noff_bootargs, s_bootargs, strlen(s_bootargs) + 1);
++    memcpy(buf + new_off_strings + noff_istart,   s_istart,   strlen(s_istart) + 1);
++    memcpy(buf + new_off_strings + noff_iend,     s_iend,     strlen(s_iend) + 1);
++
++    put_be32(buf + 4,  (u32)new_total);
++    put_be32(buf + 12, (u32)new_off_strings);
++    put_be32(buf + 32, (u32)(len_strings + add_str));
++    put_be32(buf + 36, (u32)new_struct_len);
++    *out = buf;
++    *out_len = new_total;
++    return 0;
++}
+diff --git a/src/fdt/fdt.h b/src/fdt/fdt.h
+index 1c5c3b4..6c94587 100644
+--- a/src/fdt/fdt.h
++++ b/src/fdt/fdt.h
+@@ -13,4 +13,9 @@
+  * address/size `reg` to patch — in which case `blob` is left untouched. */
+ int fdt_set_memory(void *blob, size_t len, u64 base, u64 size);
+ 
++/* Return a newly malloc'd FDT with /chosen populated with bootargs and optional
++ * linux,initrd-start / linux,initrd-end (when initrd_end > initrd_start). */
++int fdt_patch_chosen(const void *src, size_t src_len, u8 **out, size_t *out_len,
++                     const char *bootargs, u64 initrd_start, u64 initrd_end);
++
+ #endif /* A64_FDT_H */
+diff --git a/src/jit/backend_a64.c b/src/jit/backend_a64.c
+index fcab31c..91591c1 100644
+--- a/src/jit/backend_a64.c
++++ b/src/jit/backend_a64.c
+@@ -17,7 +17,11 @@
+ 
+ #include <stdlib.h>
+ #include <string.h>
++#ifdef __APPLE__
++#include <libkern/OSCacheControl.h>
++#else
+ #include <sys/auxv.h>
++#endif
+ 
+ /* AT_HWCAP bits for FEAT_FP16 (half-precision arithmetic). Not all libc
+  * headers predefine these, so provide the architectural values. */
+@@ -827,9 +831,13 @@ fast:
+ static int cpu_has_fp16(void) {
+     static int v = -1;
+     if (v < 0) {
++#ifdef __APPLE__
++        v = getenv("AEJIT_NOFP16") == NULL;
++#else
+         unsigned long hw = getauxval(AT_HWCAP);
+         v = ((hw & (HWCAP_FPHP | HWCAP_ASIMDHP)) == (HWCAP_FPHP | HWCAP_ASIMDHP))
+             && getenv("AEJIT_NOFP16") == NULL;
++#endif
+     }
+     return v;
+ }
+@@ -2177,10 +2185,17 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
+ }
+ 
+ void be_flush_icache(const u8 *rx, const u8 *rw, size_t len) {
++#ifdef __APPLE__
++    if (rx != rw) {
++        sys_dcache_flush((void *)(uintptr_t)rw, len);
++    }
++    sys_icache_invalidate((void *)(uintptr_t)rx, len);
++#else
+     __builtin___clear_cache((char *)(uintptr_t)rw, (char *)(uintptr_t)(rw + len));
+     if (rx != rw)
+         __builtin___clear_cache((char *)(uintptr_t)rx,
+                                 (char *)(uintptr_t)(rx + len));
++#endif
+ }
+ 
+ #endif /* __aarch64__ */
+diff --git a/src/jit/jit.c b/src/jit/jit.c
+index 826abcd..84ef77f 100644
+--- a/src/jit/jit.c
++++ b/src/jit/jit.c
+@@ -44,6 +44,24 @@
+ #include <sys/mman.h>
+ #include <sys/syscall.h>
+ #include <unistd.h>
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#include <mach/mach.h>
++#include <mach/vm_map.h>
++#include <pthread.h>
++#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
++#define ARM64EMU_IOS_DEVICE 1
++#include <sys/sysctl.h>
++#endif
++#endif
++
++#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
++static inline void jit_write_begin(void) { pthread_jit_write_protect_np(0); }
++static inline void jit_write_end(void)   { pthread_jit_write_protect_np(1); }
++#else
++static inline void jit_write_begin(void) {}
++static inline void jit_write_end(void)   {}
++#endif
+ 
+ #include "machine.h"
+ #include "esr.h"
+@@ -237,7 +255,15 @@ static int bitmap_test(Machine *m, u64 pa_page) {
+ 
+ /* ---- code cache ---- */
+ 
++static size_t g_jit_cache_override_bytes = 0;
++
+ static size_t jit_cache_size(void) {
++    if (g_jit_cache_override_bytes > 0) {
++        size_t sz = g_jit_cache_override_bytes;
++        if (sz < (1ULL << 20)) sz = (1ULL << 20);
++        if (sz > (128ULL << 20)) sz = (128ULL << 20);
++        return sz;
++    }
+     const char *s = getenv("AEJIT_MB");
+     long mb = s ? atol(s) : 32;
+     if (mb < 1) mb = 1;
+@@ -245,10 +271,153 @@ static size_t jit_cache_size(void) {
+     return (size_t)mb << 20;
+ }
+ 
+-/* RWX if the host allows it; else a dual-mapped memfd (RW + RX views of the
+- * same pages) for W^X hosts; else the JIT degrades to the interpreter. */
++#ifdef ARM64EMU_IOS_DEVICE
++static bool ios_is_traced(void) {
++    struct kinfo_proc info;
++    size_t info_size = sizeof(info);
++    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
++    memset(&info, 0, sizeof(info));
++    if (sysctl(mib, 4, &info, &info_size, NULL, 0) != 0) return false;
++    return (info.kp_proc.p_flag & P_TRACED) != 0;
++}
++
++__attribute__((noinline, optnone, naked)) static void ios_jit26_detach(void) {
++    __asm__ __volatile__("mov x16, #0\n"
++                         "brk #0xf00d\n"
++                         "ret\n");
++}
++
++__attribute__((noinline, optnone, naked)) static void *ios_jit26_prepare_region(
++    void *addr __attribute__((unused)),
++    size_t len __attribute__((unused))) {
++    __asm__ __volatile__("mov x16, #1\n"
++                         "brk #0xf00d\n"
++                         "ret\n");
++}
++
++static bool ios_remap_rw(void *rx, size_t size, void **out_rw) {
++    vm_address_t rw_addr = 0;
++    vm_prot_t cur_prot = VM_PROT_NONE;
++    vm_prot_t max_prot = VM_PROT_NONE;
++    kern_return_t kr = vm_remap(mach_task_self(), &rw_addr, (vm_size_t)size, 0,
++                                VM_FLAGS_ANYWHERE, mach_task_self(),
++                                (vm_address_t)rx, FALSE, &cur_prot, &max_prot,
++                                VM_INHERIT_NONE);
++    if (kr != KERN_SUCCESS) return false;
++    kr = vm_protect(mach_task_self(), rw_addr, (vm_size_t)size, FALSE,
++                    VM_PROT_READ | VM_PROT_WRITE);
++    if (kr != KERN_SUCCESS) {
++        vm_deallocate(mach_task_self(), rw_addr, (vm_size_t)size);
++        return false;
++    }
++    *out_rw = (void *)rw_addr;
++    return true;
++}
++#endif
++
++void arm64emu_ios_jit_detach(void) {
++#ifdef ARM64EMU_IOS_DEVICE
++    if (ios_is_traced()) {
++        ios_jit26_detach();
++    }
++#endif
++}
++
++/* RWX if the host allows it; on iOS devices dual-mapped RX + RW via TXM/vm_remap;
++ * on macOS / iOS Simulator MAP_JIT + pthread_jit_write_protect_np; else memfd. */
+ static int cache_alloc(JitEnv *env) {
+     size_t size = jit_cache_size();
++#ifdef ARM64EMU_IOS_DEVICE
++    size_t page_sz = (size_t)sysconf(_SC_PAGESIZE);
++    if (page_sz > 0) size = (size + page_sz - 1) & ~(page_sz - 1);
++    void *rw = NULL;
++    void *rx = NULL;
++    if (ios_is_traced()) {
++        rx = ios_jit26_prepare_region(NULL, size);
++        if (rx && rx != MAP_FAILED && ios_remap_rw(rx, size, &rw)) {
++            env->cache_rw = rw;
++            env->cache_rx = rx;
++            env->memfd = -1;
++            env->cache_size = size;
++            return 0;
++        }
++        if (rx && rx != MAP_FAILED) munmap(rx, size);
++        vm_address_t rw_addr = 0;
++        if (vm_allocate(mach_task_self(), &rw_addr, (vm_size_t)size, VM_FLAGS_ANYWHERE) == KERN_SUCCESS) {
++            vm_address_t rx_addr = 0;
++            vm_prot_t cur_prot = VM_PROT_NONE, max_prot = VM_PROT_NONE;
++            if (vm_remap(mach_task_self(), &rx_addr, (vm_size_t)size, 0, VM_FLAGS_ANYWHERE,
++                         mach_task_self(), rw_addr, FALSE, &cur_prot, &max_prot,
++                         VM_INHERIT_NONE) == KERN_SUCCESS) {
++                if (vm_protect(mach_task_self(), rx_addr, (vm_size_t)size, FALSE,
++                               VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS) {
++                    void *prepared = ios_jit26_prepare_region((void *)rx_addr, size);
++                    if (prepared && prepared != MAP_FAILED) {
++                        env->cache_rw = (u8 *)rw_addr;
++                        env->cache_rx = (u8 *)prepared;
++                        env->memfd = -1;
++                        env->cache_size = size;
++                        return 0;
++                    }
++                }
++                vm_deallocate(mach_task_self(), rx_addr, (vm_size_t)size);
++            }
++            vm_deallocate(mach_task_self(), rw_addr, (vm_size_t)size);
++        }
++        return -1;
++    }
++    rx = mmap(NULL, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
++    if (rx != MAP_FAILED) {
++        if (ios_remap_rw(rx, size, &rw)) {
++            env->cache_rw = rw;
++            env->cache_rx = rx;
++            env->memfd = -1;
++            env->cache_size = size;
++            return 0;
++        }
++        munmap(rx, size);
++    }
++    return -1;
++#elif defined(__APPLE__) && defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
++    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,
++                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (p != MAP_FAILED) {
++        env->cache_rw = env->cache_rx = p;
++        env->memfd = -1;
++        env->cache_size = size;
++        return 0;
++    }
++    void *rx = mmap(NULL, size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
++    if (rx != MAP_FAILED) {
++        vm_address_t rw_addr = 0;
++        vm_prot_t cur_prot = VM_PROT_NONE, max_prot = VM_PROT_NONE;
++        if (vm_remap(mach_task_self(), &rw_addr, (vm_size_t)size, 0, VM_FLAGS_ANYWHERE,
++                     mach_task_self(), (vm_address_t)rx, FALSE, &cur_prot, &max_prot,
++                     VM_INHERIT_NONE) == KERN_SUCCESS) {
++            if (vm_protect(mach_task_self(), rw_addr, (vm_size_t)size, FALSE,
++                           VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS) {
++                env->cache_rw = (u8 *)rw_addr;
++                env->cache_rx = (u8 *)rx;
++                env->memfd = -1;
++                env->cache_size = size;
++                return 0;
++            }
++            vm_deallocate(mach_task_self(), rw_addr, (vm_size_t)size);
++        }
++        munmap(rx, size);
++    }
++    return -1;
++#elif defined(__APPLE__)
++    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,
++                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
++    if (p != MAP_FAILED) {
++        env->cache_rw = env->cache_rx = p;
++        env->memfd = -1;
++        env->cache_size = size;
++        return 0;
++    }
++    return -1;
++#else
+     void *p = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+     if (p != MAP_FAILED) {
+@@ -275,6 +444,7 @@ static int cache_alloc(JitEnv *env) {
+     if (fd >= 0) close(fd);
+ #endif
+     return -1;
++#endif
+ }
+ 
+ static const u8 *rx_of(JitEnv *env, const u8 *rw) {
+@@ -372,7 +542,9 @@ static int jit_env_init(JitEnv *env, CPU *c) {
+     g_jit_code_bitmap = g_code_bitmap;       /* mmu.c starts honoring it */
+     Emit e = { env->cache_rw, env->cache_rx,
+                env->cache_rw + 4096, 0 };
++    jit_write_begin();
+     be_emit_thunks(&e, env);
++    jit_write_end();
+     if (e.overflow) { jit_env_destroy(env); return -1; }
+     be_flush_icache(env->cache_rx, env->cache_rw,
+                     (size_t)(e.rw - env->cache_rw));
+@@ -423,7 +595,9 @@ static void jit_unlink_block(JitEnv *env, JBlock *b) {
+         JEdge *ed = &env->edges[ei];
+         JBlock *from = &env->arena[ed->from];
+         if (from->patched[ed->slot]) {
++            jit_write_begin();
+             be_unpatch_chain(env, from, ed->slot);
++            jit_write_end();
+             be_flush_icache(from->code + from->exit_off[ed->slot],
+                             env->cache_rw + (from->code - env->cache_rx) +
+                                 from->exit_off[ed->slot], 16);
+@@ -590,7 +764,10 @@ retry:
+     b->ninsns = n;
+     b->code = e.rx;
+ 
+-    if (be_emit_block(&e, env, b, g_ir) < 0) {
++    jit_write_begin();
++    int emit_rc = be_emit_block(&e, env, b, g_ir);
++    jit_write_end();
++    if (emit_rc < 0) {
+         if (max_insns > 1 && n > 1) {   /* pathological block: shrink, retry */
+             max_insns = n / 2;
+             goto retry;
+@@ -660,6 +837,35 @@ void jit_reset(void) {
+     env->pending_flush = 0;
+ }
+ 
++int jit_preinit(CPU *c, size_t cache_bytes) {
++    g_jit_cache_override_bytes = cache_bytes;
++    if (g_jit_env.active) {
++        jit_shutdown();
++    }
++    int rc = jit_env_init(&g_jit_env, c);
++    if (rc == 0) {
++        arm64emu_ios_jit_detach();
++    }
++    return rc;
++}
++
++void jit_shutdown(void) {
++    g_jit_code_bitmap = NULL;
++    if (g_code_bitmap) {
++        free(g_code_bitmap);
++        g_code_bitmap = NULL;
++        g_code_bitmap_bits = 0;
++    }
++    if (g_jit_env.active || g_jit_env.cache_rw || g_jit_env.hash) {
++        jit_env_destroy(&g_jit_env);
++    }
++    if (g_ir) {
++        free(g_ir);
++        g_ir = NULL;
++    }
++    g_jit_cache_override_bytes = 0;
++}
++
+ /* ---- dispatch ---- */
+ 
+ /* Block context: EL0 flag, MMU enable, the active SP bank (sp_el[] is
+@@ -831,7 +1037,9 @@ StepResult jit_step(CPU *c, u64 slice, u64 max_insn) {
+             ((prev->pc ^ b->pc) & ~0xfffULL) == 0 &&
+             jit_lookup(env, prev->tag, prev->host_page) == prev &&
+             env->nedges < 2 * JIT_MAX_BLOCKS) {
++            jit_write_begin();
+             be_patch_chain(env, prev, prev_slot, b->code);
++            jit_write_end();
+             be_flush_icache(prev->code + prev->exit_off[prev_slot],
+                             env->cache_rw + (prev->code - env->cache_rx) +
+                                 prev->exit_off[prev_slot], 16);
+diff --git a/src/jit/jit.h b/src/jit/jit.h
+index d219a07..afddd37 100644
+--- a/src/jit/jit.h
++++ b/src/jit/jit.h
+@@ -50,4 +50,10 @@ void jit_request_exit(void);
+ /* Flush the AEJIT_STATS report if enabled. No-op otherwise. */
+ void jit_stats_flush(void);
+ 
++/* Embedded lifecycle helpers: pre-initialize the JIT cache (and detach iOS 26+
++ * TXM debugger once mapped), and tear down all global JIT resources on VM stop. */
++int  jit_preinit(CPU *c, size_t cache_bytes);
++void jit_shutdown(void);
++void arm64emu_ios_jit_detach(void);
++
+ #endif /* A64_JIT_H */
+diff --git a/src/machine.h b/src/machine.h
+index 9c8205f..25cc082 100644
+--- a/src/machine.h
++++ b/src/machine.h
+@@ -150,9 +150,16 @@ typedef struct Machine {
+                                    * --max-insn cannot fire because a halted CPU
+                                    * retires nothing, so the loop stops and
+                                    * dumps instead. */
++    bool skip_flash;              /* skip 128 MB NOR flash alloc (direct kernel boot) */
++    int  stop_fd;                 /* optional host wakeup pipe fd (-1 if unused) */
+ } Machine;
+ 
++typedef void *(*arm64emu_ram_alloc_fn)(size_t size);
++typedef bool  (*arm64emu_ram_free_fn)(void *ptr, size_t size);
++void machine_set_ram_allocator(arm64emu_ram_alloc_fn alloc_fn, arm64emu_ram_free_fn free_fn);
++
+ void machine_init(Machine *m, u64 ram_size);
++int  machine_init_checked(Machine *m, u64 ram_size, bool skip_flash);
+ void machine_free(Machine *m);
+ 
+ /* Return the NOR flash CFI command state machine to read-array/ready (reset). */
+diff --git a/src/memory.c b/src/memory.c
+index df2a03e..f3ae2c7 100644
+--- a/src/memory.c
++++ b/src/memory.c
+@@ -8,32 +8,69 @@
+ #include <stdio.h>
+ #include <sys/mman.h>
+ 
+-void machine_init(Machine *m, u64 ram_size) {
++static arm64emu_ram_alloc_fn g_custom_ram_alloc = NULL;
++static arm64emu_ram_free_fn  g_custom_ram_free  = NULL;
++
++void machine_set_ram_allocator(arm64emu_ram_alloc_fn alloc_fn, arm64emu_ram_free_fn free_fn) {
++    g_custom_ram_alloc = alloc_fn;
++    g_custom_ram_free  = free_fn;
++}
++
++int machine_init_checked(Machine *m, u64 ram_size, bool skip_flash) {
+     memset(m, 0, sizeof(*m));
++    m->stop_fd = -1;
++    m->skip_flash = skip_flash;
+     m->ram_base = RAM_BASE;
+     m->ram_size = ram_size ? ram_size : RAM_SIZE_DEF;
+     /* mmap, not calloc: host page pointers to RAM must be 4 KB-aligned because
+      * the D-TLB packs permission bits into their low bits (see mmu.h), and the
+      * anonymous mapping gives lazily-zeroed pages for large guest RAM. */
+-    m->ram = mmap(NULL, m->ram_size, PROT_READ | PROT_WRITE,
+-                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+-    if (m->ram == MAP_FAILED) m->ram = NULL;
++    m->ram = NULL;
++    if (g_custom_ram_alloc) {
++        m->ram = g_custom_ram_alloc((size_t)m->ram_size);
++    }
++    if (!m->ram) {
++        m->ram = mmap(NULL, m->ram_size, PROT_READ | PROT_WRITE,
++                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++        if (m->ram == MAP_FAILED) m->ram = NULL;
++    }
+     m->flash_base = FLASH_BASE;
+-    m->flash_size = FLASH_SIZE;
+-    m->flash = calloc(1, m->flash_size);
+-    m->flash_writable = true;
++    if (skip_flash) {
++        m->flash_size = 0;
++        m->flash = NULL;
++    } else {
++        m->flash_size = FLASH_SIZE;
++        m->flash = calloc(1, m->flash_size);
++    }
++    m->flash_writable = !skip_flash;
+     m->flash_cfi[0].status = m->flash_cfi[1].status = 0x80;  /* CFI status: WSM ready */
+-    if (!m->ram || !m->flash) {
+-        fprintf(stderr, "fatal: out of memory allocating guest RAM/flash\n");
+-        exit(1);
++    if (!m->ram || (!skip_flash && !m->flash)) {
++        machine_free(m);
++        return -1;
+     }
+     m->ndev = 0;
+     m->cpu.m = m;
++    return 0;
++}
++
++void machine_init(Machine *m, u64 ram_size) {
++    if (machine_init_checked(m, ram_size, false) != 0) {
++        fprintf(stderr, "fatal: out of memory allocating guest RAM/flash\n");
++        exit(1);
++    }
+ }
+ 
+ void machine_free(Machine *m) {
+-    if (m->ram) munmap(m->ram, m->ram_size);
+-    free(m->flash);
++    if (m->ram) {
++        if (!g_custom_ram_free || !g_custom_ram_free(m->ram, (size_t)m->ram_size)) {
++            munmap(m->ram, m->ram_size);
++        }
++        m->ram = NULL;
++    }
++    if (m->flash) {
++        free(m->flash);
++        m->flash = NULL;
++    }
+ }
+ 
+ void machine_add_device(Machine *m, u64 base, u64 size, mmio_read_fn r,
+@@ -202,7 +239,7 @@ u64 phys_read(Machine *m, u64 pa, unsigned size) {
+     }
+     if (pa >= m->ram_base && pa + size <= m->ram_base + m->ram_size)
+         return ld_le(m->ram + (pa - m->ram_base), size);
+-    if (pa >= m->flash_base && pa + size <= m->flash_base + m->flash_size) {
++    if (m->flash && pa >= m->flash_base && pa + size <= m->flash_base + m->flash_size) {
+         u64 off = pa - m->flash_base, v = 0;
+         if (flash_cfi_read(m, off, size, &v)) return v;   /* status/id/cfi mode */
+         return ld_le(m->flash + off, size);               /* read-array mode */
+@@ -232,7 +269,7 @@ void phys_write(Machine *m, u64 pa, unsigned size, u64 value) {
+         st_le(m->ram + (pa - m->ram_base), size, value);
+         return;
+     }
+-    if (pa >= m->flash_base && pa + size <= m->flash_base + m->flash_size) {
++    if (m->flash && pa >= m->flash_base && pa + size <= m->flash_base + m->flash_size) {
+         flash_cfi_write(m, pa - m->flash_base, size, value);   /* Intel CFI commands */
+         return;
+     }
+diff --git a/src/mmu.c b/src/mmu.c
+index 7aeb25b..8558e3a 100644
+--- a/src/mmu.c
++++ b/src/mmu.c
+@@ -72,6 +72,16 @@ void tlb_flush_all(void) {
+     g_fcache[0].host = g_fcache[1].host = NULL;   /* force a re-translate */
+ }
+ 
++void mmu_reset_all(void) {
++    memset(tlb, 0, sizeof(tlb));
++    memset(g_fcache, 0, sizeof(g_fcache));
++    memset(g_dtlb, 0, sizeof(g_dtlb));
++    g_tlb_gen = 1;
++    g_tlbi_va_seq = 0;
++    g_jit_code_bitmap = NULL;
++    lp_base = lp_mask = ~0ULL;
++}
++
+ u32 g_tlbi_va_seq;
+ 
+ void tlb_flush_page(u64 va) {
+diff --git a/src/mmu.h b/src/mmu.h
+index 924281b..409ceb3 100644
+--- a/src/mmu.h
++++ b/src/mmu.h
+@@ -71,6 +71,7 @@ bool mem_write128(CPU *c, u64 va, const V128 *val);
+ 
+ /* Invalidate the software TLB (called on TLBI / TTBR / context changes). */
+ void tlb_flush_all(void);
++void mmu_reset_all(void);
+ 
+ /* Single-page invalidation for the VA-form TLBIs (VAE1/VAAE1/VALE1/VAALE1):
+  * clears the page's TLB/D-TLB slots and the fetch cache without bumping the
+diff --git a/src/net/usernet_core.c b/src/net/usernet_core.c
+index 93eb65e..4b4235b 100644
+--- a/src/net/usernet_core.c
++++ b/src/net/usernet_core.c
+@@ -6,6 +6,9 @@
+ #include "usernet_priv.h"
+ #include <errno.h>
+ #include <netinet/in.h>
++#ifdef __APPLE__
++#include <resolv.h>
++#endif
+ #include <stdlib.h>
+ #include <sys/socket.h>
+ #include <time.h>
+@@ -143,8 +146,7 @@ static void icmp_relay(UserNet *un, uint32_t dst,
+     if (!f) {
+         f = spare ? spare : oldest;
+         if (f->in_use) { close(f->fd); f->in_use = false; }
+-        int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+-                        IPPROTO_ICMP);
++        int fd = un_socket_nb(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+         if (fd < 0) {
+             if (errno == EACCES || errno == EPERM || errno == EAFNOSUPPORT ||
+                 errno == EPROTONOSUPPORT) {
+@@ -314,9 +316,7 @@ int usernet_add_hostfwd(UserNet *un, bool is_udp,
+                         uint16_t host_port, uint16_t guest_port) {
+     if (un->n_fwd >= UN_FWD_MAX) return -1;
+ 
+-    int fd = socket(AF_INET,
+-                    (is_udp ? SOCK_DGRAM : SOCK_STREAM) |
+-                    SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++    int fd = un_socket_nb(AF_INET, is_udp ? SOCK_DGRAM : SOCK_STREAM, 0);
+     if (fd < 0) return -1;
+     int one = 1;
+     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+@@ -351,6 +351,28 @@ uint32_t un_dns_server(UserNet *un) {
+     un->dns_check_ms = un->now_ms;
+ 
+     uint32_t ip = 0;
++#ifdef __APPLE__
++    struct __res_state state;
++    memset(&state, 0, sizeof(state));
++    if (res_ninit(&state) == 0) {
++        union res_sockaddr_union servers[10];
++        memset(servers, 0, sizeof(servers));
++        int count = res_getservers(&state, servers, 10);
++        for (int i = 0; i < count && i < 10; ++i) {
++            if (servers[i].sin.sin_family != AF_INET) continue;
++            uint32_t h = ntohl(servers[i].sin.sin_addr.s_addr);
++            uint8_t first = (uint8_t)((h >> 24) & 0xffu);
++            uint8_t second = (uint8_t)((h >> 16) & 0xffu);
++            if (first == 0 || first == 127 || (first == 169 && second == 254)) continue;
++            ip = h;
++            break;
++        }
++        res_ndestroy(&state);
++    }
++    if (!ip) {
++        ip = UN_IP(1, 1, 1, 1);
++    }
++#else
+     FILE *f = fopen("/etc/resolv.conf", "r");
+     if (f) {
+         char line[256];
+@@ -370,6 +392,7 @@ uint32_t un_dns_server(UserNet *un) {
+                     "trying 127.0.0.53\n");
+         }
+     }
++#endif
+     un->dns_ip = ip;
+     return ip;
+ }
+diff --git a/src/net/usernet_priv.h b/src/net/usernet_priv.h
+index 2312156..0d364f5 100644
+--- a/src/net/usernet_priv.h
++++ b/src/net/usernet_priv.h
+@@ -7,9 +7,33 @@
+ #define USERNET_PRIV_H
+ 
+ #include "usernet.h"
++#include <fcntl.h>
+ #include <poll.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#ifndef MSG_NOSIGNAL
++#define MSG_NOSIGNAL 0
++#endif
++
++static inline int un_socket_nb(int domain, int type, int proto) {
++#if defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
++    return socket(domain, type | SOCK_NONBLOCK | SOCK_CLOEXEC, proto);
++#else
++    int fd = socket(domain, type, proto);
++    if (fd < 0) return -1;
++    int fl = fcntl(fd, F_GETFL, 0);
++    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
++    fcntl(fd, F_SETFD, FD_CLOEXEC);
++#ifdef SO_NOSIGPIPE
++    int one = 1;
++    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
++#endif
++    return fd;
++#endif
++}
+ 
+ /* ---- fixed topology (host byte order) ---- */
+ #define UN_IP(a,b,c,d) (((uint32_t)(a) << 24) | ((uint32_t)(b) << 16) | \
+diff --git a/src/net/usernet_tcp.c b/src/net/usernet_tcp.c
+index 525604e..0498f6c 100644
+--- a/src/net/usernet_tcp.c
++++ b/src/net/usernet_tcp.c
+@@ -255,7 +255,7 @@ static void guest_open(UserNet *un, uint32_t dst, uint16_t g_port,
+     uint32_t t_ip = dst == UN_IP_HOST ? UN_IP(127,0,0,1) :
+                     dst == UN_IP_DNS  ? un_dns_server(un) : dst;
+ 
+-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++    int fd = un_socket_nb(AF_INET, SOCK_STREAM, 0);
+     if (fd < 0) {
+         tcp_rst_raw(un, dst, r_port, g_port, 0, seq + 1, true);
+         return;
+diff --git a/src/net/usernet_udp.c b/src/net/usernet_udp.c
+index 2214e1b..6d2a570 100644
+--- a/src/net/usernet_udp.c
++++ b/src/net/usernet_udp.c
+@@ -164,7 +164,7 @@ static UdpFlow *flow_create(UserNet *un, uint16_t g_port,
+                     r_ip == UN_IP_HOST  ? UN_IP(127,0,0,1) : r_ip;
+     if (!t_ip) return NULL;
+ 
+-    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
++    int fd = un_socket_nb(AF_INET, SOCK_DGRAM, 0);
+     if (fd < 0) return NULL;
+     struct sockaddr_in sa = {0};
+     sa.sin_family = AF_INET;
+diff --git a/src/platform.c b/src/platform.c
+index fc123c1..99c63ce 100644
+--- a/src/platform.c
++++ b/src/platform.c
+@@ -223,7 +223,9 @@ static void check_wake_source(Machine *m, bool timer_armed, bool has_input) {
+  * nothing, so a run with no reachable host input polls no descriptors at all,
+  * exactly as the single-stdin version did. */
+ static int host_wait_fds(Machine *m, struct pollfd *pfd, int max) {
+-    int cand[MAX_CONSOLES + 2], nc = 0;
++    int cand[MAX_CONSOLES + 3], nc = 0;
++    if (m->stop_fd >= 0)
++        cand[nc++] = m->stop_fd;
+     if (m->uart)
+         cand[nc++] = console_poll_fd(m->uart_ep ? m->uart_ep : console_stdio());
+     for (int i = 0; i < m->n_vcon; i++)
+@@ -247,7 +249,7 @@ static int host_wait_fds(Machine *m, struct pollfd *pfd, int max) {
+ 
+ void machine_wait_for_event(Machine *m) {
+     CPU *c = &m->cpu;
+-    struct pollfd pfd[MAX_CONSOLES + 2];
++    struct pollfd pfd[MAX_CONSOLES + 3];
+     int nfd = host_wait_fds(m, pfd, (int)(sizeof pfd / sizeof *pfd));
+ 
+     if (!g_rtclock) {

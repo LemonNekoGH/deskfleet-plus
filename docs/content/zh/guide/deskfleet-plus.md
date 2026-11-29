@@ -14,9 +14,9 @@ DeskFleet Plus 保持桌面端、中心服务端与通信协议和上游完全�
 | **定位与重点** | 桌面端（macOS / Windows / Linux）、无头服务器 Daemon、中心服务端、以及纯远程控制移动端 | 专注移动端（Android / iOS）内置本地 Linux Daemon |
 | **Android 本地 Daemon** | 需要自行安装 Termux（`proot-distro`）并手动部署启动 | 应用内直接嵌入无特权 `proot` + Debian `arm64` 沙箱，内置 `deskfleet-daemon` 与 `scrcpy-server`，带唤醒锁前台守护并随 App 自动升级 |
 | **Android 无线 ADB** | 需要在终端手动执行 `adb pair` / `adb connect` | 内置无线调试自动发现、通知栏直接输入配对码、TLS 自动重连、可选 `tcpip 5555` 保活与设置界面 |
-| **iOS 本地 Daemon** | 不支持（仅作远程客户端） | 进程内嵌入纯 JIT `librvvm` RISC-V 64 虚拟机，自动下载预烘焙 Ubuntu 24.04 `riscv64` 镜像，集成 `StikJIT` 辅助扩展、iOS 27+ 机内 RemotePairing、共享内存捐赠、静音后台保活与 Box64（支持运行 `x86_64` Antigravity CLI） |
+| **iOS 本地 Daemon** | 不支持（仅作远程客户端） | 进程内嵌入纯 JIT `arm64emu-system` ARM64 虚拟机，自动下载预烘焙 Ubuntu 24.04 `arm64` 内核与镜像，原生支持完整 V8 JIT 与 `linux-arm64` ACP Agent，集成 `StikJIT` 辅助扩展、iOS 27+ 机内 RemotePairing、共享内存捐赠与静音后台保活 |
 | **移动端注册与主机设置** | 仅桌面端支持本机注册，移动端隐藏主机设置 | **添加机器 → 此电脑** 内嵌实时终端流式显示部署日志，移动端开放 **远程 Agent** 与 **Worktree** 本机设置 |
-| **构建与发布渠道** | 桌面安装包、DEB/RPM、Nix、AUR、Docker 镜像、Google Play、App Store / TestFlight | 专注移动端 CI 与 GitHub Release（Android APK + 可选签名 iOS IPA）以及 `ios-guest-riscv64` 预烘焙镜像 |
+| **构建与发布渠道** | 桌面安装包、DEB/RPM、Nix、AUR、Docker 镜像、Google Play、App Store / TestFlight | 专注移动端 CI 与 GitHub Release（Android APK + 可选签名 iOS IPA）以及 `ios-guest-arm64` 预烘焙镜像 |
 
 ## 什么时候用 DeskFleet Plus，什么时候用上游？
 
@@ -56,17 +56,17 @@ DeskFleet Plus 保持桌面端、中心服务端与通信协议和上游完全�
 1. **侧载安装**：获取 `DeskFleet Plus` IPA（`moe.remon.deskfleet.plus`），通过支持 JIT 的侧载工具（如 SideStore / AltStore）安装到设备。
 2. **登录并开始本机注册**：打开应用并登录团队，进入 **添加机器 → 此电脑**。
 3. **完成 JIT 激活与配对**：
-   - 内置的 `librvvm` 虚拟机需要 JIT 权限，请按应用内向导完成激活：
+   - 内置的 `arm64emu-system` 虚拟机需要 JIT 权限，请按应用内向导完成激活：
      - **iOS 27+**：可直接在应用内完成**机内 RemotePairing** 配对。
      - **更早支持版本**：导入配对文件供内置 `DeskFleetJITHelper`（`StikJIT`）使用，或通过 StikDebug 附加。
-     - **iOS 26+ TXM 设备**：冷启动 RVVM JIT 前需确保进程已附加调试器（`P_TRACED`）。
+     - **iOS 26+ TXM 设备**：冷启动 AArch64 JIT 前需确保进程已附加调试器（`P_TRACED`）。
 4. **自动下载并启动预烘焙 Linux 镜像**：
-   - 首次注册时，应用会自动从本仓库的 `ios-guest-riscv64` Release 下载预烘焙 Ubuntu 24.04 `riscv64` 镜像（已预装 `deskfleet-daemon`、Node.js、systemd 与 Box64），启动虚拟机、同步宿主机 DNS/代理/时间并完成注册。
+   - 首次注册时，应用会自动从本仓库的 `ios-guest-arm64` Release 下载预烘焙 Ubuntu 24.04 `arm64` 内核、initrd 与根文件系统镜像（已预装 `deskfleet-daemon`、Node.js 与 systemd），启动虚拟机、同步宿主机 DNS/代理/时间并完成注册。
    - 全程日志会在注册弹窗的内嵌终端中实时滚动显示。
 5. **配置 Agent 与本机设置**：
-   - 在 **设置 → Agents** 安装和登录 ACP Agent（支持通过内置 Box64 在 `riscv64` 虚拟机中自动安装运行 `x86_64` 版 Antigravity CLI）。
+   - 在 **设置 → Agents** 安装和登录原生 `linux-arm64` ACP Agent（包括 Antigravity CLI）。
    - 虚拟机运行期间，可在 **设置** 中直接管理 **远程 Agent** 与 **Worktree** 设置；应用会通过静音音频会话维持后台存活。
 
 ## 第三方组件与许可证
 
-Android 与 iOS 内置的全部第三方组件（`proot`、`libtalloc`、`libandroid-shmem`、`scrcpy-server`、`librvvm`、`StikJIT`、`rppairing`/`idevice` 及 RISC-V 固件）的源码地址、修改记录与许可证详见 [`THIRD_PARTY_NOTICES.md`](https://github.com/LemonNekoGH/deskfleet-plus/blob/main/THIRD_PARTY_NOTICES.md)。
+Android 与 iOS 内置的全部第三方组件（`proot`、`libtalloc`、`libandroid-shmem`、`scrcpy-server`、`arm64emu-system`、`StikJIT` 及 `rppairing`/`idevice`）的源码地址、修改记录与许可证详见 [`THIRD_PARTY_NOTICES.md`](https://github.com/LemonNekoGH/deskfleet-plus/blob/main/THIRD_PARTY_NOTICES.md)。

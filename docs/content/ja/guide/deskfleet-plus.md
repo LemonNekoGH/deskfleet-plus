@@ -14,9 +14,9 @@ DeskFleet Plus は、**Android** と **iOS** アプリのサンドボックス�
 | **主な対象** | デスクトップ（macOS / Windows / Linux）、ヘッドレスサーバー、中央サーバー、リモート専用モバイルクライアント | ローカル Linux デーモンを内蔵したモバイルアプリ（Android / iOS） |
 | **Android ローカルデーモン** | 外部の Termux（`proot-distro`）へ手動インストール | 非特権 `proot` + Debian `arm64` サンドボックスを内蔵、`deskfleet-daemon` と `scrcpy-server` 同梱、Wake lock 付きフォアグラウンドサービス＆自動更新 |
 | **Android ワイヤレス ADB** | 手動で `adb pair` / `adb connect` を実行 | ワイヤレスデバッグ自動検出、通知からのペアリングコード入力、TLS 自動再接続、任意の `tcpip 5555` キープアライブ、設定 UI を内蔵 |
-| **iOS ローカルデーモン** | 非対応（クライアント専用） | 純 JIT の `librvvm` RISC-V 64 Linux VM を内蔵、事前構築済み Ubuntu 24.04 `riscv64` イメージ、`StikJIT` ヘルパー、iOS 27+ 端末内 RemotePairing、RAM ドネーション、無音バックグラウンド維持、Box64（`x86_64` Antigravity CLI 対応） |
+| **iOS ローカルデーモン** | 非対応（クライアント専用） | 純 JIT の `arm64emu-system` ARM64 Linux VM を内蔵、事前構築済み Ubuntu 24.04 `arm64` カーネル／イメージ、完全な V8 JIT とネイティブ ARM64 ACP エージェント、`StikJIT` ヘルパー、iOS 27+ 端末内 RemotePairing、RAM ドネーション、無音バックグラウンド維持 |
 | **モバイル登録・ホスト設定** | 端末登録 UI はデスクトップのみ、モバイルはホスト設定非表示 | **マシンを追加 → このコンピューター** 内にリアルタイムログ表示ターミナルを搭載、モバイルからも **リモートエージェント**・**ワークツリー** 設定を変更可能 |
-| **配布チャネル** | デスクトップインストーラー、DEB/RPM、Nix、AUR、Docker、Google Play、App Store / TestFlight | GitHub Releases の Android APK（およびサイドロード向け iOS IPA）と `ios-guest-riscv64` ゲストイメージ |
+| **配布チャネル** | デスクトップインストーラー、DEB/RPM、Nix、AUR、Docker、Google Play、App Store / TestFlight | GitHub Releases の Android APK（およびサイドロード向け iOS IPA）と `ios-guest-arm64` ゲストイメージ |
 
 ## DeskFleet Plus とアップストリームの使い分け
 
@@ -54,13 +54,13 @@ DeskFleet Plus は、**Android** と **iOS** アプリのサンドボックス�
 1. **サイドロード**：`DeskFleet Plus` IPA（`moe.remon.deskfleet.plus`）を SideStore / AltStore などの JIT 対応ツールで端末へインストールします。
 2. **サインインと登録開始**：チームにサインインし、**マシンを追加 → このコンピューター** を開きます。
 3. **JIT 有効化とペアリング**：
-   - 内蔵の `librvvm` VM は JIT を必要とします。画面のガイドに従い、**iOS 27+** ではアプリ内の **端末内 RemotePairing**、それ以前の対応バージョンではペアリングファイルの読み込み（内蔵 `DeskFleetJITHelper` / `StikJIT`）または StikDebug で JIT を有効化します（**iOS 26+ TXM 端末**は VM 起動前に `P_TRACED` 状態が必要です）。
+   - 内蔵の `arm64emu-system` VM は JIT を必要とします。画面のガイドに従い、**iOS 27+** ではアプリ内の **端末内 RemotePairing**、それ以前の対応バージョンではペアリングファイルの読み込み（内蔵 `DeskFleetJITHelper` / `StikJIT`）または StikDebug で JIT を有効化します（**iOS 26+ TXM 端末**は VM 起動前に `P_TRACED` 状態が必要です）。
 4. **ゲストイメージの自動準備**：
-   - 初回起動時にフォークの `ios-guest-riscv64` リリースから事前構築済み Ubuntu 24.04 `riscv64` イメージ（`deskfleet-daemon`・Node.js・systemd・Box64 同梱）を自動ダウンロードし、VM を起動して DNS・プロキシ・時刻を同期したうえでチーム登録を完了します。
+   - 初回起動時にフォークの `ios-guest-arm64` リリースから事前構築済み Ubuntu 24.04 `arm64` カーネル・initrd・イメージ（`deskfleet-daemon`・Node.js・systemd 同梱）を自動ダウンロードし、VM を起動して DNS・プロキシ・時刻を同期したうえでチーム登録を完了します。
 5. **エージェントと設定の管理**：
-   - **設定 → エージェント** から ACP エージェントを導入・認証できます（`x86_64` 版 Antigravity CLI も内蔵 Box64 経由で自動インストール・実行可能）。
+   - **設定 → エージェント** からネイティブ `linux-arm64` ACP エージェント（Antigravity CLI を含む）を導入・認証できます。
    - VM 稼働中は **設定** から **リモートエージェント**・**ワークツリー** 設定を直接変更でき、無音オーディオセッションによりバックグラウンド動作を維持します。
 
 ## サードパーティコンポーネントとライセンス
 
-Android / iOS に同梱・利用されるサードパーティコンポーネント（`proot`、`libtalloc`、`libandroid-shmem`、`scrcpy-server`、`librvvm`、`StikJIT`、`rppairing`/`idevice`、RISC-V ファームウェア）のソースおよびライセンスは [`THIRD_PARTY_NOTICES.md`](https://github.com/LemonNekoGH/deskfleet-plus/blob/main/THIRD_PARTY_NOTICES.md) を参照してください。
+Android / iOS に同梱・利用されるサードパーティコンポーネント（`proot`、`libtalloc`、`libandroid-shmem`、`scrcpy-server`、`arm64emu-system`、`StikJIT`、`rppairing`/`idevice`）のソースおよびライセンスは [`THIRD_PARTY_NOTICES.md`](https://github.com/LemonNekoGH/deskfleet-plus/blob/main/THIRD_PARTY_NOTICES.md) を参照してください。

@@ -2,28 +2,12 @@ import { mkdir, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
 import type { ForkSessionRequest, InitializeResponse, NewSessionRequest, PromptResponse, ResumeSessionRequest, Usage } from "@agentclientprotocol/sdk/unstable"
 import {
-  clampQuota, connectAcpProcess, findCommand, jsonVersionParser, launchProviderCommand, resolveBashScriptInstaller,
+  clampQuota, connectAcpProcess, jsonVersionParser, launchProviderCommand, resolveBashScriptInstaller,
   resolvePowerShellScriptInstaller, runUsageJsonCommand, supportsAutoInstallPlatform,
   UNSUPPORTED_INSTALL_PLATFORM_MESSAGE,
   type AgentConnection, type AgentProvider, type AgentProviderPlugin, type AgentQuotaItem,
 } from "@deskfleet/agent-core"
 import { LEGACY_ANTIGRAVITY_BINARY, normalizeAntigravityBinaryPath } from "@deskfleet/protocol/agents/antigravity"
-
-function withAntigravityEnv(
-  env: NodeJS.ProcessEnv | undefined,
-  platform: NodeJS.Platform = process.platform,
-  arch: string = process.arch,
-): Record<string, string> {
-  const base = Object.fromEntries(
-    Object.entries(env ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined),
-  )
-  if (platform !== "linux" || arch !== "riscv64") return base
-  return {
-    ...base,
-    // Box64's signal trampoline corrupts Go registers/stack on SIGURG async preemption.
-    GODEBUG: base.GODEBUG ?? process.env.GODEBUG ?? "asyncpreemptoff=1",
-  }
-}
 
 export { LEGACY_ANTIGRAVITY_BINARY, normalizeAntigravityBinaryPath }
 
@@ -222,7 +206,7 @@ export const antigravityProvider: AgentProvider = {
       ? ["acp", "--process-per-session", "--gemini-dir", geminiDir]
       : ["acp", "--process-per-session"]
     const connection = await connectAcpProcess(
-      launchProviderCommand(config.binaryPath || "agy", args, withAntigravityEnv(config.env)),
+      launchProviderCommand(config.binaryPath || "agy", args, config.env),
       client,
     )
     return wrapAntigravityConnection(connection, client.signal)
@@ -238,8 +222,6 @@ export const antigravityPlugin: AgentProviderPlugin<"antigravity"> = {
   provider: antigravityProvider,
   normalizeBinaryPath: normalizeAntigravityBinaryPath,
   setup: {
-    probeTimeoutMs: () => (process.arch === "riscv64" ? 120_000 : undefined),
-    identityCommandTimeoutMs: process.arch === "riscv64" ? 60_000 : undefined,
     searchDirectories(ctx) {
       if (ctx.platform !== "win32") return []
       const local = ctx.env.LOCALAPPDATA ?? ctx.path.join(ctx.home, "AppData", "Local")
@@ -247,15 +229,6 @@ export const antigravityPlugin: AgentProviderPlugin<"antigravity"> = {
     },
     identityPattern: /\bagy\b|Antigravity/iu,
     async resolveInstaller(ctx) {
-      if (ctx.platform === "linux" && ctx.arch === "riscv64") {
-        if (!await findCommand("box64", ctx, ["/usr/local/bin", "/usr/bin"])) {
-          return "Box64 is required to install and run Antigravity CLI on linux/riscv64."
-        }
-        return resolveBashScriptInstaller(
-          ctx,
-          "export GODEBUG=\"${GODEBUG:-asyncpreemptoff=1}\"; if [ -x \"$HOME/.local/bin/agy\" ]; then \"$HOME/.local/bin/agy\" update; else curl -fsSL 'https://antigravity.google/cli/install.sh' | sed 's/x86_64|amd64)/x86_64|amd64|riscv64)/' | bash; fi",
-        )
-      }
       if (!supportsAutoInstallPlatform(ctx)) return UNSUPPORTED_INSTALL_PLATFORM_MESSAGE
       if (ctx.platform === "win32") {
         return resolvePowerShellScriptInstaller(
@@ -271,12 +244,12 @@ export const antigravityPlugin: AgentProviderPlugin<"antigravity"> = {
     resolveLogin(binary, _input, _probeResult, ctx) {
       if (!binary) throw new Error("Install or select the provider executable before signing in.")
       const args = ["acp", ...(ctx.env.GEMINI_HOME ? ["--gemini-dir", ctx.env.GEMINI_HOME] : []), "--login"]
-      return launchProviderCommand(binary, args, withAntigravityEnv(ctx.env, ctx.platform, ctx.arch), ctx.platform)
+      return launchProviderCommand(binary, args, ctx.env, ctx.platform)
     },
   },
   update: {
     versionSource: (platform, arch) => ({
-      url: `https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/${platform === "win32" ? "windows" : platform}_${arch === "x64" || arch === "riscv64" ? "amd64" : "arm64"}.json`,
+      url: `https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/${platform === "win32" ? "windows" : platform}_${arch === "x64" ? "amd64" : "arm64"}.json`,
       parse: jsonVersionParser(),
     }),
   },

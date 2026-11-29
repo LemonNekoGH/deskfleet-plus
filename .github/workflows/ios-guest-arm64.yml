@@ -1,0 +1,106 @@
+name: iOS ARM64 Guest Image
+
+on:
+  push:
+    paths:
+      - scripts/build-ios-arm64-guest.ts
+      - .github/workflows/ios-guest-arm64.yml
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish deskfleet-arm64 guest artifacts to a GitHub Release on this fork
+        type: boolean
+        default: true
+      release_tag:
+        description: Release tag for pre-baked iOS ARM64 guest image
+        type: string
+        default: ios-guest-arm64
+  workflow_call:
+    inputs:
+      publish_release:
+        description: Publish deskfleet-arm64 guest artifacts to a GitHub Release on this fork
+        type: boolean
+        required: false
+        default: true
+      release_tag:
+        description: Release tag for pre-baked iOS ARM64 guest image
+        type: string
+        required: false
+        default: ios-guest-arm64
+
+permissions:
+  contents: write
+
+jobs:
+  build-arm64-guest:
+    name: Build pre-baked ARM64 guest image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install ARM64 cross-compiler and image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            e2fsprogs xz-utils
+
+      - name: Register ARM64 binfmt for Docker Buildx
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Set up build environment
+        uses: ./.github/actions/setup-build
+        with:
+          github-token: ${{ github.token }}
+          rust-cache: aarch64-release
+          rust-cache-save: "true"
+
+      - name: Build arm64 daemon and pre-baked Linux guest image
+        run: mise exec -- node scripts/build-ios-arm64-guest.ts dist/ios-guest-arm64
+
+      - name: Upload guest image artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: deskfleet-ios-guest-arm64
+          path: |
+            dist/ios-guest-arm64/deskfleet-arm64.img.gz
+            dist/ios-guest-arm64/deskfleet-arm64-kernel.img.gz
+            dist/ios-guest-arm64/deskfleet-arm64-initrd.img
+            dist/ios-guest-arm64/deskfleet-linux-arm64.tar.gz
+            dist/ios-guest-arm64/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish pre-baked guest image to fork GitHub Release
+        if: ${{ github.event_name == 'push' || inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'ios-guest-arm64' }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              dist/ios-guest-arm64/deskfleet-arm64.img.gz \
+              dist/ios-guest-arm64/deskfleet-arm64-kernel.img.gz \
+              dist/ios-guest-arm64/deskfleet-arm64-initrd.img \
+              dist/ios-guest-arm64/deskfleet-linux-arm64.tar.gz \
+              dist/ios-guest-arm64/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              dist/ios-guest-arm64/deskfleet-arm64.img.gz \
+              dist/ios-guest-arm64/deskfleet-arm64-kernel.img.gz \
+              dist/ios-guest-arm64/deskfleet-arm64-initrd.img \
+              dist/ios-guest-arm64/deskfleet-linux-arm64.tar.gz \
+              dist/ios-guest-arm64/SHA256SUMS.txt \
+              --title "iOS ARM64 Pre-baked Guest Image" \
+              --notes "Pre-baked Ubuntu 24.04 arm64 Linux kernel, initrd, and rootfs containing deskfleet-daemon and virtio-console exec agent for arm64emu on iOS."
+          fi

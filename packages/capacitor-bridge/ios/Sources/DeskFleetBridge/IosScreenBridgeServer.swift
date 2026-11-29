@@ -5,8 +5,8 @@ import IshPlusRPPairing
 import Security
 import UIKit
 
-/// Local TCP bridge (`127.0.0.1:<ephemeral>`) accessed from the embedded RVVM Linux guest
-/// via `192.168.0.254:<port>`. Routes guest screen streaming and input control requests to:
+/// Local TCP bridge (`127.0.0.1:<ephemeral>`) accessed from the embedded arm64emu Linux guest
+/// via `10.0.2.2:<port>`. Routes guest screen streaming and input control requests to:
 ///   1. Apple CoreDevice (`displayservice` HEVC + `universalhidservice`/`indigo` + `pasteboard`),
 ///      when LocalDevVPN (`10.7.0.1`) and a lockdown `pairingFile.plist` are active.
 ///   2. ReplayKit Broadcast Upload Extension (`BroadcastUpload.appex`, VideoToolbox H.264/H.265,

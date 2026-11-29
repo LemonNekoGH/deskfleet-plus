@@ -2,27 +2,22 @@
 #include "RvvmHostBridge.h"
 #include "RvvmRamDonor.h"
 
+#include <Arm64Emu/arm64emu_embed.h>
 #include <TargetConditionals.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
-#include <pthread.h>
+#include <poll.h>
 #include <resolv.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
-#include <sys/time.h>
 #include <unistd.h>
 #include <zlib.h>
-
-#define RVVM_STATIC 1
-#include <rvvm/rvvm.h>
-#include <rvvm/rvvm_board.h>
-#include <ns16550a.h>
-#include <rtl8169.h>
 
 // Darwin csops() status flags
 #define DESKFLEET_CS_OPS_STATUS 0
@@ -62,256 +57,41 @@ bool rvvm_host_is_traced(void) {
 }
 
 // ---------------------------------------------------------------------------
-// UART 0 console log chardev (guest -> log file)
-// ---------------------------------------------------------------------------
-
-typedef struct {
-    chardev_t       base;
-    int             fd;
-    pthread_mutex_t lock;
-} console_log_chardev_t;
-
-static uint32_t console_log_poll(chardev_t* dev) {
-    (void)dev;
-    return CHARDEV_TX;
-}
-
-static size_t console_log_read(chardev_t* dev, void* buf, size_t nbytes) {
-    (void)dev;
-    (void)buf;
-    (void)nbytes;
-    return 0;
-}
-
-static size_t console_log_write(chardev_t* dev, const void* buf, size_t nbytes) {
-    console_log_chardev_t* ctx = (console_log_chardev_t*)dev->data;
-    if (!ctx || ctx->fd < 0 || !buf || nbytes == 0) {
-        return nbytes;
-    }
-    pthread_mutex_lock(&ctx->lock);
-    const uint8_t* ptr = (const uint8_t*)buf;
-    size_t         rem = nbytes;
-    while (rem > 0) {
-        ssize_t written = write(ctx->fd, ptr, rem);
-        if (written <= 0) {
-            break;
-        }
-        ptr += (size_t)written;
-        rem -= (size_t)written;
-    }
-    pthread_mutex_unlock(&ctx->lock);
-    return nbytes;
-}
-
-static void console_log_remove(chardev_t* dev) {
-    console_log_chardev_t* ctx = (console_log_chardev_t*)dev->data;
-    if (!ctx) {
-        return;
-    }
-    pthread_mutex_lock(&ctx->lock);
-    if (ctx->fd >= 0) {
-        close(ctx->fd);
-        ctx->fd = -1;
-    }
-    pthread_mutex_unlock(&ctx->lock);
-    pthread_mutex_destroy(&ctx->lock);
-    free(ctx);
-}
-
-static chardev_t* console_log_chardev_create(const char* path) {
-    console_log_chardev_t* ctx = (console_log_chardev_t*)calloc(1, sizeof(console_log_chardev_t));
-    if (!ctx) {
-        return NULL;
-    }
-    ctx->fd = -1;
-    if (path && path[0] != '\0') {
-        ctx->fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-    }
-    pthread_mutex_init(&ctx->lock, NULL);
-    ctx->base.data   = ctx;
-    ctx->base.poll   = console_log_poll;
-    ctx->base.read   = console_log_read;
-    ctx->base.write  = console_log_write;
-    ctx->base.remove = console_log_remove;
-    return &ctx->base;
-}
-
-// ---------------------------------------------------------------------------
-// UART 1 bidirectional in-memory ring-buffer chardev (host <-> guest exec)
-// ---------------------------------------------------------------------------
-
-#define EXEC_RING_CAPACITY (256U * 1024U)
-
-typedef struct {
-    uint8_t* data;
-    size_t   cap;
-    size_t   head;
-    size_t   tail;
-    size_t   count;
-} byte_ring_t;
-
-static bool byte_ring_init(byte_ring_t* ring, size_t cap) {
-    ring->data = (uint8_t*)malloc(cap);
-    if (!ring->data) {
-        return false;
-    }
-    ring->cap   = cap;
-    ring->head  = 0;
-    ring->tail  = 0;
-    ring->count = 0;
-    return true;
-}
-
-static void byte_ring_free(byte_ring_t* ring) {
-    free(ring->data);
-    ring->data  = NULL;
-    ring->cap   = 0;
-    ring->head  = 0;
-    ring->tail  = 0;
-    ring->count = 0;
-}
-
-static size_t byte_ring_push(byte_ring_t* ring, const uint8_t* src, size_t len) {
-    size_t space = ring->cap - ring->count;
-    size_t n     = len < space ? len : space;
-    for (size_t i = 0; i < n; ++i) {
-        ring->data[ring->tail] = src[i];
-        ring->tail             = (ring->tail + 1) % ring->cap;
-    }
-    ring->count += n;
-    return n;
-}
-
-static size_t byte_ring_pop(byte_ring_t* ring, uint8_t* dst, size_t len) {
-    size_t n = len < ring->count ? len : ring->count;
-    for (size_t i = 0; i < n; ++i) {
-        dst[i]     = ring->data[ring->head];
-        ring->head = (ring->head + 1) % ring->cap;
-    }
-    ring->count -= n;
-    return n;
-}
-
-typedef struct {
-    chardev_t       base;
-    pthread_mutex_t lock;
-    pthread_cond_t  tx_cond; // Signaled when guest writes bytes for host to read
-    byte_ring_t     rx;      // Host -> guest
-    byte_ring_t     tx;      // Guest -> host
-    bool            closed;
-    int             refcount;
-} exec_channel_t;
-
-static void exec_channel_release(exec_channel_t* ch) {
-    bool should_free = false;
-    pthread_mutex_lock(&ch->lock);
-    ch->refcount -= 1;
-    if (ch->refcount <= 0) {
-        should_free = true;
-    }
-    pthread_mutex_unlock(&ch->lock);
-    if (should_free) {
-        byte_ring_free(&ch->rx);
-        byte_ring_free(&ch->tx);
-        pthread_cond_destroy(&ch->tx_cond);
-        pthread_mutex_destroy(&ch->lock);
-        free(ch);
-    }
-}
-
-static uint32_t exec_channel_poll(chardev_t* dev) {
-    exec_channel_t* ch    = (exec_channel_t*)dev->data;
-    uint32_t        flags = 0;
-    pthread_mutex_lock(&ch->lock);
-    if (ch->rx.count > 0) {
-        flags |= CHARDEV_RX;
-    }
-    if (ch->tx.count < ch->tx.cap) {
-        flags |= CHARDEV_TX;
-    }
-    pthread_mutex_unlock(&ch->lock);
-    return flags;
-}
-
-static size_t exec_channel_read(chardev_t* dev, void* buf, size_t nbytes) {
-    exec_channel_t* ch = (exec_channel_t*)dev->data;
-    pthread_mutex_lock(&ch->lock);
-    size_t n = byte_ring_pop(&ch->rx, (uint8_t*)buf, nbytes);
-    pthread_mutex_unlock(&ch->lock);
-    return n;
-}
-
-static size_t exec_channel_write(chardev_t* dev, const void* buf, size_t nbytes) {
-    exec_channel_t* ch = (exec_channel_t*)dev->data;
-    pthread_mutex_lock(&ch->lock);
-    size_t n = byte_ring_push(&ch->tx, (const uint8_t*)buf, nbytes);
-    if (n > 0) {
-        pthread_cond_broadcast(&ch->tx_cond);
-    }
-    pthread_mutex_unlock(&ch->lock);
-    return n;
-}
-
-static void exec_channel_remove(chardev_t* dev) {
-    exec_channel_t* ch = (exec_channel_t*)dev->data;
-    if (!ch) {
-        return;
-    }
-    pthread_mutex_lock(&ch->lock);
-    ch->closed       = true;
-    ch->base.io_dev  = NULL;
-    ch->base.notify  = NULL;
-    pthread_cond_broadcast(&ch->tx_cond);
-    pthread_mutex_unlock(&ch->lock);
-    exec_channel_release(ch);
-}
-
-static exec_channel_t* exec_channel_create(void) {
-    exec_channel_t* ch = (exec_channel_t*)calloc(1, sizeof(exec_channel_t));
-    if (!ch) {
-        return NULL;
-    }
-    if (!byte_ring_init(&ch->rx, EXEC_RING_CAPACITY) || !byte_ring_init(&ch->tx, EXEC_RING_CAPACITY)) {
-        byte_ring_free(&ch->rx);
-        byte_ring_free(&ch->tx);
-        free(ch);
-        return NULL;
-    }
-    pthread_mutex_init(&ch->lock, NULL);
-    pthread_cond_init(&ch->tx_cond, NULL);
-    ch->refcount    = 2; // One for UART device, one for rvvm_host_vm_t
-    ch->base.data   = ch;
-    ch->base.poll   = exec_channel_poll;
-    ch->base.read   = exec_channel_read;
-    ch->base.write  = exec_channel_write;
-    ch->base.remove = exec_channel_remove;
-    return ch;
-}
-
-// ---------------------------------------------------------------------------
-// VM wrapper
+// Embedded arm64emu-system VM wrapper
 // ---------------------------------------------------------------------------
 
 struct rvvm_host_vm {
-    rvvm_machine_t* machine;
-    exec_channel_t* channel;
+    arm64emu_vm_t* emu;
+    int            host_fd; // Host end of AF_UNIX socketpair connected to guest /dev/hvc0
 };
 
-static void* rvvm_donor_alloc_hook(size_t size) {
+static void* arm64emu_donor_alloc_hook(size_t size) {
     return rvvm_ram_donor_alloc(size);
 }
 
-static bool rvvm_donor_free_hook(void* ptr, size_t size) {
+static bool arm64emu_donor_free_hook(void* ptr, size_t size) {
     return rvvm_ram_donor_free(ptr, size);
+}
+
+static void configure_socket_flags(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) {
+        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
 }
 
 rvvm_host_vm_t* rvvm_host_start(const rvvm_host_config_t* config, char* error_buf, size_t error_buf_len) {
     if (!config) {
-        set_error(error_buf, error_buf_len, "RVVM config is NULL");
+        set_error(error_buf, error_buf_len, "VM config is NULL");
         return NULL;
     }
-    if (!config->firmware_path || config->firmware_path[0] == '\0') {
-        set_error(error_buf, error_buf_len, "RVVM firmware path is required");
+    if (!config->kernel_path || config->kernel_path[0] == '\0') {
+        set_error(error_buf, error_buf_len, "ARM64 Linux kernel Image path is required");
         return NULL;
     }
     if (config->enable_jit && !rvvm_host_check_jit_enabled()) {
@@ -319,199 +99,123 @@ rvvm_host_vm_t* rvvm_host_start(const rvvm_host_config_t* config, char* error_bu
         return NULL;
     }
 
-    rvvm_set_ram_allocator(rvvm_donor_alloc_hook, rvvm_donor_free_hook);
+    int sv[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        set_error(error_buf, error_buf_len, "Failed to create virtio-console exec socketpair");
+        return NULL;
+    }
+    configure_socket_flags(sv[0]);
+    configure_socket_flags(sv[1]);
 
-    size_t mem_bytes  = config->memory_bytes ? config->memory_bytes : (512ULL << 20);
-    size_t vcpu_count = config->vcpu_count ? config->vcpu_count : 2U;
-    size_t jit_cache  = config->jit_cache_bytes ? config->jit_cache_bytes : (32ULL << 20);
+    arm64emu_set_ram_allocator(arm64emu_donor_alloc_hook, arm64emu_donor_free_hook);
 
-    rvvm_machine_t* machine = rvvm_create_machine(mem_bytes, vcpu_count, "rv64");
-    if (!machine) {
-        set_error(error_buf, error_buf_len, "rvvm_create_machine() failed");
+    arm64emu_vm_config_t emu_cfg;
+    memset(&emu_cfg, 0, sizeof(emu_cfg));
+    emu_cfg.memory_bytes     = config->memory_bytes ? config->memory_bytes : (512ULL << 20);
+    emu_cfg.jit_cache_bytes  = config->jit_cache_bytes ? config->jit_cache_bytes : (32ULL << 20);
+    emu_cfg.enable_jit       = config->enable_jit;
+    emu_cfg.enable_network   = config->enable_network;
+    emu_cfg.kernel_path      = config->kernel_path;
+    emu_cfg.initrd_path      = config->initrd_path;
+    emu_cfg.cmdline          = config->cmdline;
+    emu_cfg.root_disk_path   = config->root_disk_path;
+    emu_cfg.seed_disk_path   = config->seed_disk_path;
+    emu_cfg.console_log_path = config->console_log_path;
+    emu_cfg.exec_channel_fd  = sv[1];
+
+    arm64emu_vm_t* emu = arm64emu_vm_start(&emu_cfg, error_buf, error_buf_len);
+    if (!emu) {
+        // arm64emu_vm_start closes exec_channel_fd on failure; close host end here.
+        close(sv[0]);
         return NULL;
     }
 
-    rvvm_set_opt(machine, RVVM_OPT_JIT, config->enable_jit ? 1 : 0);
-    rvvm_set_opt(machine, RVVM_OPT_JIT_CACHE, jit_cache);
-
-    if (!rvvm_board_riscv_virt_init(machine, false)) {
-        rvvm_free_machine(machine);
-        set_error(error_buf, error_buf_len, "rvvm_board_riscv_virt_init() failed");
-        return NULL;
-    }
-
-    // UART 0 (/dev/ttyS0): boot console log
-    chardev_t* console_dev = console_log_chardev_create(config->console_log_path);
-    if (!rvvm_ns16550a_init(machine, console_dev, 0x10000000UL, 0, NULL, 0)) {
-        rvvm_free_machine(machine);
-        set_error(error_buf, error_buf_len, "Failed to attach UART 0 console");
-        return NULL;
-    }
-
-    // UART 1 (/dev/ttyS1): DeskFleet host<->guest exec channel
-    exec_channel_t* channel = exec_channel_create();
-    if (!channel) {
-        rvvm_free_machine(machine);
-        set_error(error_buf, error_buf_len, "Failed to allocate exec channel");
-        return NULL;
-    }
-    if (!rvvm_ns16550a_init(machine, &channel->base, 0x10001000UL, 0, NULL, 0)) {
-        exec_channel_release(channel);
-        rvvm_free_machine(machine);
-        set_error(error_buf, error_buf_len, "Failed to attach UART 1 exec channel");
-        return NULL;
-    }
-
-    // Networking: RTL8169 + pure userland NAT TAP
-    if (config->enable_network) {
-        tap_dev_t* tap = tap_open();
-        if (!tap || !rvvm_rtl8169_init(machine, tap, RVVM_PCI_ADDR_ANY)) {
-            if (tap) {
-                tap_close(tap);
-            }
-            exec_channel_release(channel);
-            rvvm_free_machine(machine);
-            set_error(error_buf, error_buf_len, "Failed to initialize userland RTL8169 network");
-            return NULL;
-        }
-    }
-
-    // Root disk (/dev/nvme0n1)
-    if (config->root_disk_path && config->root_disk_path[0] != '\0') {
-        if (!rvvm_nvme_init_auto(machine, config->root_disk_path)) {
-            exec_channel_release(channel);
-            rvvm_free_machine(machine);
-            set_error(error_buf, error_buf_len, "Failed to attach root NVMe disk image");
-            return NULL;
-        }
-    }
-
-    // Optional seed disk (/dev/nvme1n1)
-    if (config->seed_disk_path && config->seed_disk_path[0] != '\0') {
-        if (!rvvm_nvme_init_auto(machine, config->seed_disk_path)) {
-            exec_channel_release(channel);
-            rvvm_free_machine(machine);
-            set_error(error_buf, error_buf_len, "Failed to attach seed NVMe disk image");
-            return NULL;
-        }
-    }
-
-    if (config->cmdline && config->cmdline[0] != '\0') {
-        rvvm_set_cmdline(machine, config->cmdline);
-    }
-
-    if (!rvvm_load_firmware(machine, config->firmware_path)) {
-        exec_channel_release(channel);
-        rvvm_free_machine(machine);
-        set_error(error_buf, error_buf_len, "Failed to load RISC-V firmware");
-        return NULL;
-    }
-
-    if (config->kernel_path && config->kernel_path[0] != '\0') {
-        if (!rvvm_load_kernel(machine, config->kernel_path)) {
-            exec_channel_release(channel);
-            rvvm_free_machine(machine);
-            set_error(error_buf, error_buf_len, "Failed to load Linux kernel payload");
-            return NULL;
-        }
-    }
-
-    if (!rvvm_start_machine(machine)) {
-        exec_channel_release(channel);
-        rvvm_free_machine(machine);
-        set_error(error_buf, error_buf_len, "rvvm_start_machine() failed");
-        return NULL;
-    }
-
-    rvvm_host_vm_t* vm = (rvvm_host_vm_t*)calloc(1, sizeof(rvvm_host_vm_t));
+    rvvm_host_vm_t* vm = (rvvm_host_vm_t*)calloc(1, sizeof(*vm));
     if (!vm) {
-        rvvm_free_machine(machine);
-        exec_channel_release(channel);
+        arm64emu_vm_stop(emu);
+        close(sv[0]);
         set_error(error_buf, error_buf_len, "Out of memory");
         return NULL;
     }
-    vm->machine = machine;
-    vm->channel = channel;
+    vm->emu     = emu;
+    vm->host_fd = sv[0];
     return vm;
 }
 
 bool rvvm_host_is_running(rvvm_host_vm_t* vm) {
-    if (!vm || !vm->machine) {
+    if (!vm || !vm->emu) {
         return false;
     }
-    return rvvm_machine_running(vm->machine);
+    return arm64emu_vm_is_running(vm->emu);
 }
 
 size_t rvvm_host_channel_write(rvvm_host_vm_t* vm, const uint8_t* data, size_t len) {
-    if (!vm || !vm->channel || !data || len == 0) {
+    if (!vm || vm->host_fd < 0 || !data || len == 0) {
         return 0;
     }
-    exec_channel_t* ch = vm->channel;
-    pthread_mutex_lock(&ch->lock);
-    if (ch->closed) {
-        pthread_mutex_unlock(&ch->lock);
+    ssize_t n;
+    do {
+        n = write(vm->host_fd, data, len);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0) {
         return 0;
     }
-    size_t written = byte_ring_push(&ch->rx, data, len);
-    void (*notify)(void*, uint32_t) = ch->base.notify;
-    void* io_dev = ch->base.io_dev;
-    pthread_mutex_unlock(&ch->lock);
-    if (written > 0 && notify && io_dev) {
-        notify(io_dev, CHARDEV_RX);
-    }
-    return written;
+    return (size_t)n;
 }
 
 int64_t rvvm_host_channel_read(rvvm_host_vm_t* vm, uint8_t* buf, size_t max_len, uint32_t timeout_ms) {
-    if (!vm || !vm->channel || !buf || max_len == 0) {
+    if (!vm || vm->host_fd < 0 || !buf || max_len == 0) {
         return -1;
     }
-    exec_channel_t* ch = vm->channel;
-    pthread_mutex_lock(&ch->lock);
-    if (ch->tx.count == 0 && !ch->closed && timeout_ms > 0) {
-        struct timeval  tv;
-        struct timespec ts;
-        gettimeofday(&tv, NULL);
-        uint64_t ns = (uint64_t)tv.tv_usec * 1000ULL + (uint64_t)timeout_ms * 1000000ULL;
-        ts.tv_sec   = tv.tv_sec + (time_t)(ns / 1000000000ULL);
-        ts.tv_nsec  = (long)(ns % 1000000000ULL);
-        pthread_cond_timedwait(&ch->tx_cond, &ch->lock, &ts);
+    struct pollfd pfd;
+    pfd.fd      = vm->host_fd;
+    pfd.events  = POLLIN;
+    pfd.revents = 0;
+
+    int rc;
+    do {
+        rc = poll(&pfd, 1, (int)timeout_ms);
+    } while (rc < 0 && errno == EINTR);
+
+    if (rc < 0) {
+        return -1;
     }
-    if (ch->tx.count > 0) {
-        size_t n = byte_ring_pop(&ch->tx, buf, max_len);
-        void (*notify)(void*, uint32_t) = ch->base.notify;
-        void* io_dev = ch->base.io_dev;
-        pthread_mutex_unlock(&ch->lock);
-        if (notify && io_dev) {
-            notify(io_dev, CHARDEV_TX);
-        }
+    if (rc == 0) {
+        return arm64emu_vm_is_running(vm->emu) ? 0 : -1;
+    }
+
+    ssize_t n;
+    do {
+        n = read(vm->host_fd, buf, max_len);
+    } while (n < 0 && errno == EINTR);
+
+    if (n > 0) {
         return (int64_t)n;
     }
-    bool closed = ch->closed;
-    pthread_mutex_unlock(&ch->lock);
-    return closed ? -1 : 0;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        return arm64emu_vm_is_running(vm->emu) ? 0 : -1;
+    }
+    return -1;
 }
 
 void rvvm_host_stop(rvvm_host_vm_t* vm) {
     if (!vm) {
         return;
     }
-    if (vm->channel) {
-        pthread_mutex_lock(&vm->channel->lock);
-        vm->channel->closed = true;
-        pthread_cond_broadcast(&vm->channel->tx_cond);
-        pthread_mutex_unlock(&vm->channel->lock);
+    if (vm->emu) {
+        arm64emu_vm_stop(vm->emu);
+        vm->emu = NULL;
     }
-    if (vm->machine) {
-        rvvm_free_machine(vm->machine);
-        vm->machine = NULL;
-    }
-    if (vm->channel) {
-        exec_channel_release(vm->channel);
-        vm->channel = NULL;
+    if (vm->host_fd >= 0) {
+        close(vm->host_fd);
+        vm->host_fd = -1;
     }
     free(vm);
 }
+
+// ---------------------------------------------------------------------------
+// Sparse gzip decompression + host DNS helpers
+// ---------------------------------------------------------------------------
 
 static bool buffer_is_all_zero(const uint8_t* buf, size_t len) {
     for (size_t i = 0; i < len; ++i) {
@@ -564,10 +268,10 @@ bool rvvm_host_gunzip_file_with_progress(
         return false;
     }
 
-    off_t    total_written  = 0;
-    uint64_t last_reported  = 0;
-    uint64_t final_done     = 0;
-    bool     ok             = true;
+    off_t    total_written = 0;
+    uint64_t last_reported = 0;
+    uint64_t final_done    = 0;
+    bool     ok            = true;
     while (true) {
         int n = gzread(gz, buf, (unsigned int)chunk_size);
         if (n < 0) {

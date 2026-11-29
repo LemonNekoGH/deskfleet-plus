@@ -12,7 +12,7 @@ extern "C" {
 /// Attempts to allocate guest RAM backed by a shared-memory region donated by
 /// DeskFleetJITHelper.appex so Jetsam accounts the dirty pages to the extension.
 /// Returns NULL if unavailable (e.g. simulator or extension launch failure),
-/// allowing librvvm to fall back to standard anonymous mmap.
+/// allowing arm64emu to fall back to standard anonymous mmap.
 void* rvvm_ram_donor_alloc(size_t size);
 
 /// Releases a region previously returned by rvvm_ram_donor_alloc().

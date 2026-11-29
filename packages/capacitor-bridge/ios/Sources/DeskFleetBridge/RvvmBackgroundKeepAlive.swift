@@ -3,7 +3,7 @@ import AVFoundation
 import Foundation
 
 /// Maintains an active background audio session with a silent looping 8 kHz WAV clip
-/// so iOS does not suspend the embedded librvvm Linux daemon while the app is backgrounded.
+/// so iOS does not suspend the embedded arm64emu Linux daemon while the app is backgrounded.
 internal final class RvvmBackgroundKeepAlive {
     private let lock = NSLock()
     private var player: AVAudioPlayer?
