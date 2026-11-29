@@ -44,6 +44,7 @@ test("guest rootfs Dockerfile bakes virtio modules, hvc0 exec agent, and full-JI
   assert.match(dockerfile, /\/usr\/local\/bin\/npx/)
   assert.match(dockerfile, /\/dev\/vda \/ ext4 defaults,noatime 0 1/)
   assert.match(dockerfile, /20-virtio\.network/)
+  assert.match(dockerfile, /serial-getty@hvc0\.service/)
   assert.match(dockerfile, /deskfleet-exec-agent\.service/)
 
   const wrapper = buildDaemonWrapperScript()
@@ -55,8 +56,8 @@ test("guest rootfs Dockerfile bakes virtio modules, hvc0 exec agent, and full-JI
 
   const execScript = buildExecAgentScript()
   assert.match(execScript, /DEV="\/dev\/hvc0"/)
-  assert.match(execScript, /head -c "\$req_len"/)
-  assert.match(execScript, /clocal -hupcl/)
+  assert.match(execScript, /iflag=fullblock/)
+  assert.match(execScript, /stty raw -echo -icrnl -onlcr clocal -hupcl <&3/)
   assert.match(execScript, /while true; do/)
   assert.doesNotMatch(execScript, /set -e/)
   assert.match(execScript, /printf '\\n%s %s %s\\n'/)

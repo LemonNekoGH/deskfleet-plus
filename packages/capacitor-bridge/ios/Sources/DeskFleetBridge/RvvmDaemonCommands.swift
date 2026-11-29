@@ -508,7 +508,7 @@ internal enum RvvmDaemonCommands {
 
     /// Default Linux kernel command line when booting an ARM64 Linux kernel `Image` directly.
     static func guestBootCmdline(rootDevice: String = "/dev/vda") -> String {
-        "console=ttyAMA0 root=\(rootDevice) rw rootwait quiet"
+        "console=ttyAMA0 root=\(rootDevice) rw rootwait quiet systemd.mask=serial-getty@hvc0.service"
     }
 
     /// Generates cloud-init NoCloud `user-data` configuring the framed `/dev/hvc0` exec agent
@@ -524,8 +524,8 @@ internal enum RvvmDaemonCommands {
               set -u
               DEV="/dev/hvc0"
               while true; do
-                stty -F "$DEV" raw -echo -icrnl -onlcr clocal -hupcl 2>/dev/null || true
                 if exec 3<>"$DEV"; then
+                  stty raw -echo -icrnl -onlcr clocal -hupcl <&3 2>/dev/null || true
                   printf '\\n' >&3 2>/dev/null || true
                   while IFS=' ' read -r req_id req_len <&3; do
                     [ -z "$req_id" ] && continue
@@ -534,7 +534,11 @@ internal enum RvvmDaemonCommands {
                     esac
                     cmd_file="/tmp/df-cmd-${req_id}.sh"
                     out_file="/tmp/df-out-${req_id}.txt"
-                    head -c "$req_len" <&3 >"$cmd_file" 2>/dev/null || true
+                    if [ "$req_len" -gt 0 ]; then
+                      dd bs="$req_len" count=1 iflag=fullblock of="$cmd_file" <&3 2>/dev/null || true
+                    else
+                      : >"$cmd_file"
+                    fi
                     sh "$cmd_file" >"$out_file" 2>&1
                     rc=$?
                     out_len=$(wc -c <"$out_file" | tr -d ' ')

@@ -83,14 +83,15 @@ final class RvvmDaemonCommandsTests: XCTestCase {
         let cmdline = RvvmDaemonCommands.guestBootCmdline()
         XCTAssertTrue(cmdline.contains("console=ttyAMA0"))
         XCTAssertTrue(cmdline.contains("root=/dev/vda"))
+        XCTAssertTrue(cmdline.contains("systemd.mask=serial-getty@hvc0.service"))
 
         let cloudInit = RvvmDaemonCommands.guestExecAgentCloudInit()
         XCTAssertTrue(cloudInit.hasPrefix("#cloud-config"))
         XCTAssertTrue(cloudInit.contains("/dev/hvc0"))
-        XCTAssertTrue(cloudInit.contains("head -c \"$req_len\""))
+        XCTAssertTrue(cloudInit.contains("iflag=fullblock"))
+        XCTAssertTrue(cloudInit.contains("stty raw -echo -icrnl -onlcr clocal -hupcl <&3"))
         XCTAssertTrue(cloudInit.contains("deskfleet-exec-agent.service"))
         XCTAssertTrue(cloudInit.contains("KillMode=process"))
-        XCTAssertTrue(cloudInit.contains("clocal -hupcl"))
     }
 
     func testEnsureDaemonRunningCommandClosesExecChannelAndCreatesDiscoveryDir() {
