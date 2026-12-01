@@ -11,10 +11,13 @@ import {
   buildGuestRootfsDockerfile,
   DEFAULT_GUEST_IMAGE_MIB,
   extractKernelAndInitrd,
+  formatPackagesManifest,
+  GUEST_BASE_IMAGE,
   nodeArm64DownloadUrl,
 } from "./build-ios-arm64-guest.ts"
 
 test("nodeArm64DownloadUrl targets official nodejs.org linux-arm64 archive", () => {
+  assert.equal(GUEST_BASE_IMAGE, "debian:trixie-slim")
   assert.equal(DEFAULT_GUEST_IMAGE_MIB, 3072)
   assert.equal(
     nodeArm64DownloadUrl("24.22.1"),
@@ -26,13 +29,16 @@ test("nodeArm64DownloadUrl targets official nodejs.org linux-arm64 archive", () 
   )
 })
 
-test("guest rootfs Dockerfile bakes static Ubuntu 24.04 arm64 base OS, Node.js, and hvc0 exec agent without daemon or Box64", () => {
+test("guest rootfs Dockerfile bakes static Debian 13 trixie arm64 base OS, Node.js, package manifest, and hvc0 exec agent", () => {
   const dockerfile = buildGuestRootfsDockerfile()
-  assert.match(dockerfile, /FROM --platform=linux\/arm64 ubuntu:24\.04 AS rootfs/)
+  assert.match(dockerfile, /FROM --platform=linux\/arm64 debian:trixie-slim AS rootfs/)
+  assert.doesNotMatch(dockerfile, /ubuntu/i)
   assert.doesNotMatch(dockerfile, /box64/i)
   assert.doesNotMatch(dockerfile, /extlinux/i)
   assert.doesNotMatch(dockerfile, /COPY daemon\//)
   assert.doesNotMatch(dockerfile, /deskfleet\.node/)
+  assert.match(dockerfile, /linux-image-arm64 initramfs-tools kmod/)
+  assert.match(dockerfile, /dpkg-query -W .* > \/etc\/deskfleet-packages\.tsv/)
   assert.match(dockerfile, /virtio_mmio\\nvirtio_blk\\nvirtio_net\\nvirtio_console\\n9p\\n9pnet\\n9pnet_virtio\\next4/)
   assert.match(dockerfile, /COPY node-runtime\/ \/usr\/local\//)
   assert.match(dockerfile, /\/usr\/local\/bin\/node/)
@@ -42,6 +48,12 @@ test("guest rootfs Dockerfile bakes static Ubuntu 24.04 arm64 base OS, Node.js, 
   assert.match(dockerfile, /20-virtio\.network/)
   assert.match(dockerfile, /serial-getty@hvc0\.service/)
   assert.match(dockerfile, /deskfleet-exec-agent\.service/)
+
+  const manifest = formatPackagesManifest("bash\t5.2.37-2\tbash\t5.2.37-2\n")
+  assert.match(manifest, /derived from Debian 13 \(trixie\) arm64 packages/)
+  assert.match(manifest, /Software in the Public Interest, Inc\./)
+  assert.match(manifest, /https:\/\/snapshot\.debian\.org\//)
+  assert.match(manifest, /bash\t5\.2\.37-2\tbash\t5\.2\.37-2\n$/)
 
   const execScript = buildExecAgentScript()
   assert.match(execScript, /DEV="\/dev\/hvc0"/)

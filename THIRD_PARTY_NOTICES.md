@@ -128,3 +128,19 @@ When building and distributing the iOS application (IPA), the following third-pa
 - **Reference**: MeloNX (MIT License)
 - **Scope**: `RvvmRamDonor.m` and `DeskFleetJITHelper/HelperPrincipal.m` are clean-room Apache-2.0
   implementations of the `xpc_shmem` auxiliary-extension RAM donation technique pioneered by MeloNX.
+
+### 5. Separate iOS Guest OS Base Image (`ios-guest-arm64` Release — Not Bundled in IPA)
+
+- **Scope**: No Linux kernel or Debian packages are bundled inside the iOS IPA. On first setup, the iOS
+  client downloads a separate static ARM64 Linux VM base image (`deskfleet-arm64.img.gz`,
+  `deskfleet-arm64-kernel.img.gz`, `deskfleet-arm64-initrd.img`) from this fork's `ios-guest-arm64`
+  GitHub Release, and downloads `deskfleet-daemon` (`linux-arm64`) directly from upstream
+  `yet-another-ai/deskfleet` releases.
+- **Base OS & Trademark Notice**: The `ios-guest-arm64` image is an unofficial custom VM image derived
+  from Debian 13 (`trixie`) `arm64` packages and official Node.js (`MIT`) `linux-arm64` binaries via
+  `scripts/build-ios-arm64-guest.ts`. DeskFleet Plus is not affiliated with or endorsed by the Debian
+  Project. Debian is a registered trademark of Software in the Public Interest, Inc.
+- **Corresponding Source Notice**: Every `ios-guest-arm64` release publishes a `PACKAGES.txt` manifest
+  recording the exact Debian binary and source package versions included in the image (Linux kernel
+  `GPL-2.0`, systemd/glibc/coreutils/bash `GPL`/`LGPL`, etc.). Corresponding upstream Debian source
+  packages are archived at `https://snapshot.debian.org/` and `https://sources.debian.org/`.

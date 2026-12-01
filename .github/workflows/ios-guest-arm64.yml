@@ -49,7 +49,7 @@ jobs:
           tools: node
           github-token: ${{ github.token }}
 
-      - name: Build static Ubuntu 24.04 arm64 guest base OS image
+      - name: Build static Debian 13 (trixie) arm64 guest base OS image
         run: mise exec node -- node scripts/build-ios-arm64-guest.ts dist/ios-guest-arm64
 
       - name: Upload guest OS base image artifacts
@@ -60,6 +60,7 @@ jobs:
             dist/ios-guest-arm64/deskfleet-arm64.img.gz
             dist/ios-guest-arm64/deskfleet-arm64-kernel.img.gz
             dist/ios-guest-arm64/deskfleet-arm64-initrd.img
+            dist/ios-guest-arm64/PACKAGES.txt
             dist/ios-guest-arm64/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
@@ -70,19 +71,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag || 'ios-guest-arm64' }}
         run: |
+          RELEASE_NOTES="Static Debian 13 (trixie) arm64 Linux kernel, initrd, and rootfs base image (with virtio-console exec agent and Node.js) for arm64emu on iOS. deskfleet-daemon is fetched directly from upstream yet-another-ai/deskfleet releases. Unofficial custom image derived from Debian packages; not affiliated with or endorsed by the Debian Project (Debian is a registered trademark of Software in the Public Interest, Inc.). Exact Debian binary/source package versions and source archive links are listed in PACKAGES.txt."
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" \
               dist/ios-guest-arm64/deskfleet-arm64.img.gz \
               dist/ios-guest-arm64/deskfleet-arm64-kernel.img.gz \
               dist/ios-guest-arm64/deskfleet-arm64-initrd.img \
+              dist/ios-guest-arm64/PACKAGES.txt \
               dist/ios-guest-arm64/SHA256SUMS.txt \
               --clobber
+            gh release edit "$RELEASE_TAG" --notes "$RELEASE_NOTES"
           else
             gh release create "$RELEASE_TAG" \
               dist/ios-guest-arm64/deskfleet-arm64.img.gz \
               dist/ios-guest-arm64/deskfleet-arm64-kernel.img.gz \
               dist/ios-guest-arm64/deskfleet-arm64-initrd.img \
+              dist/ios-guest-arm64/PACKAGES.txt \
               dist/ios-guest-arm64/SHA256SUMS.txt \
               --title "iOS ARM64 Guest OS Base Image" \
-              --notes "Static Ubuntu 24.04 arm64 Linux kernel, initrd, and rootfs base image (with virtio-console exec agent and Node.js) for arm64emu on iOS. deskfleet-daemon is fetched directly from upstream yet-another-ai/deskfleet releases."
+              --notes "$RELEASE_NOTES"
           fi

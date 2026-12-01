@@ -26,15 +26,15 @@ changing mobile daemon runtimes, mobile CI/release workflows, or syncing upstrea
     `RvvmOnDevicePairing.swift`, `RvvmRamDonor.m`, `rppairing/`, `arm64emu/ios-embed.patch`),
     `apps/web/ios/App/DeskFleetJITHelper/`, `scripts/build-ios-viewer.ts`, and
     `scripts/build-ios-arm64-guest.ts` run a pure-JIT `arm64emu-system` ARM64 Linux guest
-    with a static Ubuntu 24.04 `arm64` base OS image, fetch upstream's `deskfleet-daemon`
+    with a static Debian 13 (`trixie`) `arm64` base OS image, fetch upstream's `deskfleet-daemon`
     `linux-arm64` binary directly at runtime (just like Android), and connect remote screen
     control via upstream's `DESKFLEET_SCREEN_BRIDGE_*` TCP bridge (`crates/native/src/screen_bridge.rs`).
 - **Mobile-only CI & releases**: `.github/workflows/ci.yml`, `test.yml`, `build.yml`, and
   `publish.yml` are intentionally pruned to `preflight` + Android/iOS tests, mobile builds,
   and GitHub Draft Releases (Android APK + optional signed iOS IPA). Desktop installers,
   Linux DEB/RPM/Nix/AUR, Docker images, Google Play, and TestFlight publishing belong to
-  upstream. `.github/workflows/ios-guest-arm64.yml` builds and publishes the static Ubuntu 24.04
-  `arm64` OS base image (kernel, initrd, rootfs, Node.js) only when the guest builder changes
+  upstream. `.github/workflows/ios-guest-arm64.yml` builds and publishes the static Debian 13 (`trixie`)
+  `arm64` OS base image (kernel, initrd, rootfs, Node.js, and `PACKAGES.txt`) only when the guest builder changes
   or on manual dispatch, and is decoupled from `publish.yml`.
 - **Upstream-aligned release cadence**: Cut a DeskFleet Plus stable release `vX.Y.Z`
   whenever upstream `yet-another-ai/deskfleet` publishes a formal stable release `vX.Y.Z`

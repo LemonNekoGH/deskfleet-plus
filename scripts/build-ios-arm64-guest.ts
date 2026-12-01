@@ -22,6 +22,7 @@ import { createGzip, gunzipSync } from "node:zlib"
 
 export const DEFAULT_GUEST_IMAGE_MIB = 3072
 export const ARM64_KERNEL_IMAGE_MAGIC = 0x644d5241 // "ARM\x64" at offset 0x38
+export const GUEST_BASE_IMAGE = "debian:trixie-slim"
 
 export function nodeArm64DownloadUrl(nodeVersion: string = process.version): string {
   const normalized = nodeVersion.startsWith("v") ? nodeVersion : `v${nodeVersion}`
@@ -83,23 +84,24 @@ export function buildExecAgentSystemdUnit(): string {
 }
 
 /**
- * Builds the static Ubuntu 24.04 ARM64 OS base image (kernel, initrd, virtio drivers,
+ * Builds the static Debian 13 (trixie) ARM64 OS base image (kernel, initrd, virtio drivers,
  * hvc0 exec agent, and official Node.js runtime for ACP agents). `deskfleet-daemon`
  * itself is fetched directly from upstream `yet-another-ai/deskfleet` releases at runtime.
  */
 export function buildGuestRootfsDockerfile(): string {
   return [
-    "FROM --platform=linux/arm64 ubuntu:24.04 AS rootfs",
+    `FROM --platform=linux/arm64 ${GUEST_BASE_IMAGE} AS rootfs`,
     "ENV DEBIAN_FRONTEND=noninteractive",
     "RUN apt-get update \\",
     "  && apt-get install -y --no-install-recommends \\",
     "    systemd systemd-sysv dbus udev \\",
-    "    linux-image-virtual initramfs-tools \\",
-    "    ca-certificates curl git iproute2 openssh-client bash coreutils \\",
+    "    linux-image-arm64 initramfs-tools kmod \\",
+    "    ca-certificates curl git iproute2 openssh-client bash coreutils procps tar gzip xz-utils \\",
     "  && printf 'virtio_mmio\\nvirtio_blk\\nvirtio_net\\nvirtio_console\\n9p\\n9pnet\\n9pnet_virtio\\next4\\n' >> /etc/initramfs-tools/modules \\",
     "  && update-initramfs -u -k all \\",
     "  && ln -sf \"$(ls /boot/vmlinuz-* | sort -V | tail -n 1)\" /boot/vmlinuz \\",
     "  && ln -sf \"$(ls /boot/initrd.img-* | sort -V | tail -n 1)\" /boot/initrd.img \\",
+    "  && dpkg-query -W -f='${binary:Package}\\t${Version}\\t${source:Package}\\t${source:Version}\\n' > /etc/deskfleet-packages.tsv \\",
     "  && apt-get clean \\",
     "  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*",
     "COPY node-runtime/ /usr/local/",
@@ -116,13 +118,31 @@ export function buildGuestRootfsDockerfile(): string {
     "  && mkdir -p /etc/systemd/system/multi-user.target.wants /etc/systemd/system/network-online.target.wants \\",
     "  && ln -sf /dev/null /etc/systemd/system/serial-getty@hvc0.service \\",
     "  && ln -sf /etc/systemd/system/deskfleet-exec-agent.service /etc/systemd/system/multi-user.target.wants/deskfleet-exec-agent.service \\",
-    "  && ln -sf /usr/lib/systemd/system/systemd-networkd.service /etc/systemd/system/multi-user.target.wants/systemd-networkd.service \\",
-    "  && ln -sf /usr/lib/systemd/system/systemd-resolved.service /etc/systemd/system/multi-user.target.wants/systemd-resolved.service",
+    "  && ln -sf /usr/lib/systemd/system/systemd-networkd.service /etc/systemd/system/multi-user.target.wants/systemd-networkd.service",
     "",
     "FROM scratch AS export",
     "COPY --from=rootfs / /",
     "",
   ].join("\n")
+}
+
+export function formatPackagesManifest(dpkgTsv: string): string {
+  const header = [
+    "# DeskFleet Plus iOS ARM64 Guest OS Base Image — Package Manifest",
+    "#",
+    "# Unofficial custom Linux VM image derived from Debian 13 (trixie) arm64 packages.",
+    "# DeskFleet Plus is not affiliated with or endorsed by the Debian Project.",
+    "# Debian is a registered trademark of Software in the Public Interest, Inc.",
+    "#",
+    "# Corresponding source code for every Debian package listed below is available at:",
+    "#   - https://snapshot.debian.org/",
+    "#   - https://sources.debian.org/",
+    "#   - http://deb.debian.org/debian/pool/",
+    "#",
+    "# Columns: binary_package<TAB>binary_version<TAB>source_package<TAB>source_version",
+  ].join("\n")
+  const body = dpkgTsv.trim()
+  return body ? `${header}\n${body}\n` : `${header}\n`
 }
 
 export function findVersionedBootFile(bootDir: string, prefix: string): string {
@@ -235,6 +255,7 @@ export async function buildArm64GuestDiskImage(options: {
   readonly gzImagePath: string
   readonly kernelGzPath: string
   readonly initrdPath: string
+  readonly packagesPath: string
 }> {
   const imageMiB = options.imageMiB ?? DEFAULT_GUEST_IMAGE_MIB
   mkdirSync(options.outDir, { recursive: true })
@@ -252,7 +273,7 @@ export async function buildArm64GuestDiskImage(options: {
     writeFileSync(join(contextDir, "deskfleet-exec-agent.service"), buildExecAgentSystemdUnit(), "utf8")
     writeFileSync(join(contextDir, "Dockerfile"), buildGuestRootfsDockerfile(), "utf8")
 
-    // Fast pre-flight verification of the Node.js arm64 runtime inside ubuntu:24.04
+    // Fast pre-flight verification of the Node.js arm64 runtime inside Debian trixie
     execFileSync(
       "docker",
       [
@@ -262,7 +283,7 @@ export async function buildArm64GuestDiskImage(options: {
         "linux/arm64",
         "-v",
         `${nodeRuntimeDir}:/usr/local/node-test:ro`,
-        "ubuntu:24.04",
+        GUEST_BASE_IMAGE,
         "sh",
         "-c",
         "/usr/local/node-test/bin/node --version",
@@ -308,6 +329,10 @@ export async function buildArm64GuestDiskImage(options: {
 
     const { kernelGzPath, initrdPath } = await extractKernelAndInitrd(rootfsDir, options.outDir)
 
+    const packagesPath = join(options.outDir, "PACKAGES.txt")
+    const rawPackagesTsv = readFileSync(join(rootfsDir, "etc/deskfleet-packages.tsv"), "utf8")
+    writeFileSync(packagesPath, formatPackagesManifest(rawPackagesTsv), "utf8")
+
     // Build raw ext4 rootfs image in userspace (direct boot via /dev/vda, no MBR needed)
     const rawImagePath = join(options.outDir, "deskfleet-arm64.img")
     rmSync(rawImagePath, { force: true })
@@ -321,7 +346,7 @@ export async function buildArm64GuestDiskImage(options: {
     rmSync(gzImagePath, { force: true })
     await pipeline(createReadStream(rawImagePath), createGzip({ level: 6 }), createWriteStream(gzImagePath))
 
-    return { rawImagePath, gzImagePath, kernelGzPath, initrdPath }
+    return { rawImagePath, gzImagePath, kernelGzPath, initrdPath, packagesPath }
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }
@@ -331,13 +356,13 @@ if (import.meta.main) {
   const repoRoot = resolve(import.meta.dirname, "..")
   const outDir = resolve(process.argv[2] || join(repoRoot, "dist/ios-guest-arm64"))
 
-  const { rawImagePath, gzImagePath, kernelGzPath, initrdPath } = await buildArm64GuestDiskImage({
+  const { rawImagePath, gzImagePath, kernelGzPath, initrdPath, packagesPath } = await buildArm64GuestDiskImage({
     outDir,
   })
   rmSync(rawImagePath, { force: true })
 
   const sums: string[] = []
-  for (const file of [gzImagePath, kernelGzPath, initrdPath]) {
+  for (const file of [gzImagePath, kernelGzPath, initrdPath, packagesPath]) {
     const digest = await sha256File(file)
     const name = file.split(/[\\/]/).pop()!
     sums.push(`${digest}  ${name}`)

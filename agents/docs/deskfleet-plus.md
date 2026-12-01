@@ -35,7 +35,7 @@ without root access, external Termux setup, or a separate desktop host.
     `IosScreenBridgeServer.swift`, `IosCoreDeviceSessionManager.swift`,
     `IosCoreDeviceVideoPipeline.swift`, wired to upstream's `DESKFLEET_SCREEN_BRIDGE_*` TCP
     bridge in `crates/native/src/screen_bridge.rs` with zero `crates/` fork diff),
-    silent-audio background keep-alive (`RvvmBackgroundKeepAlive.swift`), static Ubuntu 24.04
+    silent-audio background keep-alive (`RvvmBackgroundKeepAlive.swift`), static Debian 13 (`trixie`)
     `arm64` guest OS base image (`scripts/build-ios-arm64-guest.ts`), and runtime provisioning of
     upstream's `deskfleet-linux-arm64.tar.gz` daemon binary (matching Android).
   - **Shared mobile bridge & UI**: `packages/capacitor-bridge/src/local-daemon.ts` attaches
@@ -64,10 +64,10 @@ packages, Nix bundles, AUR recipes, container images, Google Play uploads, or Te
   creates/updates a draft GitHub Release with `deskfleet-<version>-android-arm64.apk` and
   `deskfleet-<version>-ios-arm64.ipa` (unsigned sideloadable IPA by default when Apple signing
   secrets are absent, or signed IPA when configured).
-- `.github/workflows/ios-guest-arm64.yml`: Builds and publishes the static Ubuntu 24.04
+- `.github/workflows/ios-guest-arm64.yml`: Builds and publishes the static Debian 13 (`trixie`)
   `arm64` base OS image (`deskfleet-arm64.img.gz`, `deskfleet-arm64-kernel.img.gz`,
-  `deskfleet-arm64-initrd.img`, `SHA256SUMS.txt` — containing Ubuntu 24.04, systemd,
-  `hvc0` exec agent, and official Node.js `linux-arm64`, without `deskfleet-daemon`) to the
+  `deskfleet-arm64-initrd.img`, `PACKAGES.txt`, `SHA256SUMS.txt` — containing Debian 13 `trixie`,
+  systemd, `hvc0` exec agent, and official Node.js `linux-arm64`, without `deskfleet-daemon`) to the
   `ios-guest-arm64` release tag. Triggered only when the guest builder changes or on manual
   dispatch, and decoupled from `publish.yml`.
 

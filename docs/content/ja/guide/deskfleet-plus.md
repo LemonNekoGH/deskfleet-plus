@@ -14,7 +14,7 @@ DeskFleet Plus は、**Android** と **iOS** アプリのサンドボックス�
 | **主な対象** | デスクトップ（macOS / Windows / Linux）、ヘッドレスサーバー、中央サーバー、リモート専用モバイルクライアント | ローカル Linux デーモンを内蔵したモバイルアプリ（Android / iOS） |
 | **Android ローカルデーモン** | 外部の Termux（`proot-distro`）へ手動インストール | 非特権 `proot` + Debian `arm64` サンドボックスを内蔵、`deskfleet-daemon` と `scrcpy-server` 同梱、Wake lock 付きフォアグラウンドサービス＆自動更新 |
 | **Android ワイヤレス ADB** | 手動で `adb pair` / `adb connect` を実行 | ワイヤレスデバッグ自動検出、通知からのペアリングコード入力、TLS 自動再接続、任意の `tcpip 5555` キープアライブ、設定 UI を内蔵 |
-| **iOS ローカルデーモン** | 非対応（クライアント専用） | 純 JIT の `arm64emu-system` ARM64 Linux VM を内蔵、静的 Ubuntu 24.04 `arm64` ベース OS イメージ＋アップストリーム `deskfleet-linux-arm64` デーモン取得、完全な V8 JIT とネイティブ ARM64 ACP エージェント、`StikJIT` ヘルパー、iOS 27+ 端末内 RemotePairing、CoreDevice/ReplayKit リモート画面操作、RAM ドネーション、無音バックグラウンド維持 |
+| **iOS ローカルデーモン** | 非対応（クライアント専用） | 純 JIT の `arm64emu-system` ARM64 Linux VM を内蔵、静的 Debian 13（`trixie`）`arm64` ベース OS イメージ＋アップストリーム `deskfleet-linux-arm64` デーモン取得、完全な V8 JIT とネイティブ ARM64 ACP エージェント、`StikJIT` ヘルパー、iOS 27+ 端末内 RemotePairing、CoreDevice/ReplayKit リモート画面操作、RAM ドネーション、無音バックグラウンド維持 |
 | **モバイル登録・ホスト設定** | 端末登録 UI はデスクトップのみ、モバイルはホスト設定非表示 | **マシンを追加 → このコンピューター** 内にリアルタイムログ表示ターミナルを搭載、モバイルからも **リモートエージェント**・**ワークツリー** 設定を変更可能 |
 | **配布チャネル** | デスクトップインストーラー、DEB/RPM、Nix、AUR、Docker、Google Play、App Store / TestFlight | GitHub Releases の Android APK（およびサイドロード向け iOS IPA）と `ios-guest-arm64` ゲストイメージ |
 
@@ -56,7 +56,7 @@ DeskFleet Plus は、**Android** と **iOS** アプリのサンドボックス�
 3. **JIT 有効化とペアリング**：
    - 内蔵の `arm64emu-system` VM は JIT を必要とします。画面のガイドに従い、**iOS 27+** ではアプリ内の **端末内 RemotePairing**、それ以前の対応バージョンではペアリングファイルの読み込み（内蔵 `DeskFleetJITHelper` / `StikJIT`）または StikDebug で JIT を有効化します（**iOS 26+ TXM 端末**は VM 起動前に `P_TRACED` 状態が必要です）。
 4. **ゲストイメージとアップストリームデーモンの自動準備**：
-   - 初回起動時にフォークの `ios-guest-arm64` リリースから静的 Ubuntu 24.04 `arm64` ベース OS イメージ（カーネル・initrd・Node.js と systemd を含むイメージ）を自動ダウンロードし、VM を起動して DNS・プロキシ・時刻を同期したうえでアップストリームのスタンドアロン `deskfleet-linux-arm64` デーモンを取得してチーム登録を完了します。
+   - 初回起動時にフォークの `ios-guest-arm64` リリースから静的 Debian 13（`trixie`）`arm64` ベース OS イメージ（カーネル・initrd・Node.js と systemd を含むイメージ）を自動ダウンロードし、VM を起動して DNS・プロキシ・時刻を同期したうえでアップストリームのスタンドアロン `deskfleet-linux-arm64` デーモンを取得してチーム登録を完了します。
 5. **エージェントと設定の管理**：
    - **設定 → エージェント** からネイティブ `linux-arm64` ACP エージェント（Antigravity CLI を含む）を導入・認証できます。
    - VM 稼働中は **設定** から **リモートエージェント**・**ワークツリー** 設定を直接変更でき、無音オーディオセッションによりバックグラウンド動作を維持します。

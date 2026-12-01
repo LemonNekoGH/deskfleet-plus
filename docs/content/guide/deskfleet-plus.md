@@ -14,7 +14,7 @@ DeskFleet Plus uses the same wire protocol, backend API, and UI as upstream Desk
 | **App / Bundle ID** | `ai.yetanother.deskfleet` | `moe.remon.deskfleet.plus` (can be installed alongside upstream) |
 | **Android local daemon** | Manual installation in external Termux (`proot-distro`) | Built-in unprivileged `proot` + Debian `arm64` sandbox, bundled `deskfleet-daemon` & `scrcpy-server`, foreground wake-lock service, auto-upgrade |
 | **Android Wireless ADB** | Manual `adb pair` / `adb connect` in shell | Built-in Wireless ADB auto-discovery, notification pairing-code input, TLS reconnect, optional `tcpip 5555` keep-alive, and Settings UI |
-| **iOS local daemon** | Not supported (client only) | Embedded pure-JIT `arm64emu-system` ARM64 Linux VM with static Ubuntu 24.04 `arm64` base OS image + upstream `deskfleet-linux-arm64` daemon, full V8 JIT, native ARM64 ACP agents, `StikJIT` helper, iOS 27+ on-device RemotePairing, CoreDevice/ReplayKit remote screen control, RAM donation, and background audio keep-alive |
+| **iOS local daemon** | Not supported (client only) | Embedded pure-JIT `arm64emu-system` ARM64 Linux VM with static Debian 13 (`trixie`) `arm64` base OS image + upstream `deskfleet-linux-arm64` daemon, full V8 JIT, native ARM64 ACP agents, `StikJIT` helper, iOS 27+ on-device RemotePairing, CoreDevice/ReplayKit remote screen control, RAM donation, and background audio keep-alive |
 | **Mobile enrollment & host settings** | Enrollment UI on desktop; mobile hides host settings | Embedded streaming setup terminal in **Add machine → This computer**, plus **Remote Agents** and **Worktrees** host settings on mobile |
 | **Distribution** | Desktop installers, DEB/RPM, Nix, AUR, Docker, Google Play, App Store / TestFlight | GitHub Releases for Android APK (and iOS IPA for sideloading) + `ios-guest-arm64` guest image releases |
 
@@ -62,7 +62,7 @@ Both apps connect to `https://deskfleet.yetanother.ai` by default (or your own s
      - On earlier supported versions, import your pairing file for the embedded `DeskFleetJITHelper` (`StikJIT`) or attach via StikDebug.
      - On **iOS 26+ TXM devices**, debugger attachment (`P_TRACED`) is required before cold-starting the AArch64 JIT.
 4. **Automatic guest image provisioning**:
-   - On first setup, the app downloads the static Ubuntu 24.04 `arm64` base OS image (kernel, initrd, disk image with Node.js and systemd) from this fork's `ios-guest-arm64` release, boots the VM, syncs host DNS/proxy/clock, installs upstream's standalone `deskfleet-linux-arm64` daemon binary, and enrolls the guest daemon.
+   - On first setup, the app downloads the static Debian 13 (`trixie`) `arm64` base OS image (kernel, initrd, disk image with Node.js and systemd) from this fork's `ios-guest-arm64` release, boots the VM, syncs host DNS/proxy/clock, installs upstream's standalone `deskfleet-linux-arm64` daemon binary, and enrolls the guest daemon.
    - Setup progress streams live in the enrollment terminal.
 5. **Run agents & manage settings**:
    - Install and authenticate native `linux-arm64` ACP agents in **Settings → Agents** (including Antigravity CLI).
