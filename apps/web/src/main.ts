@@ -48,6 +48,12 @@ if (Capacitor.isNativePlatform()) {
   const localDaemonHostSettings = createLocalDaemonHostSettings()
   adapter.probeLocalDaemonSettings = localDaemonHostSettings.probeLocalDaemonSettings
   adapter.settings = { ...adapter.settings, ...localDaemonHostSettings.settings }
+  if (adapter.central) {
+    attachLocalEnrollment(adapter.central)
+  }
+  const mobileLocalDaemon = createCapacitorLocalDaemonControl()
+  adapter.settings = { ...adapter.settings, ...mobileLocalDaemon.settings }
+  adapter.localDaemon = mobileLocalDaemon.control
 }
 if (Capacitor.getPlatform() === "ios") {
   syncIosKeyboardInset(Keyboard)
@@ -55,12 +61,6 @@ if (Capacitor.getPlatform() === "ios") {
   adapter.setInterfaceTextScale = percent => {
     document.documentElement.style.setProperty("-webkit-text-size-adjust", `${percent}%`)
   }
-  if (adapter.central) {
-    attachLocalEnrollment(adapter.central)
-  }
-  const iosLocalDaemon = createCapacitorLocalDaemonControl()
-  adapter.settings = { ...adapter.settings, ...iosLocalDaemon.settings }
-  adapter.localDaemon = iosLocalDaemon.control
   adapter.outlineAudio = createCapacitorOutlineAudioApi()
   adapter.iosScreenShare = createCapacitorIosScreenShareApi()
 }
@@ -94,9 +94,6 @@ if (Capacitor.isNativePlatform() && adapter.central) {
   }
 }
 if (Capacitor.getPlatform() === "android") {
-  if (adapter.central) {
-    attachLocalEnrollment(adapter.central)
-  }
   adapter.outlineAudio = createCapacitorOutlineAudioApi()
   adapter.wirelessAdb = createCapacitorWirelessAdbApi()
   const androidUpdates = await createAndroidUpdates({ getAppInfo: () => CapApp.getInfo() })

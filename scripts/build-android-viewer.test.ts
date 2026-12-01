@@ -1,20 +1,24 @@
 import assert from "node:assert/strict"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import {
   buildAndroidViewerEnv,
-  extractDebMember,
   findNdkRoot,
+  FORBIDDEN_ANDROID_JNI_LIBS,
   MIN_ANDROID_API,
   MIN_NDK_MAJOR,
   nshJniExports,
-  patchCStringInPlace,
+  purgeForbiddenAndroidJniLibs,
+  resolveAndroidV8ArchiveEnv,
+  shouldBuildAndroidUnkernelStub,
   verifyAndroidJniExports,
   verifyElfLoadAlignment,
   viewerJniExports,
 } from "./build-android-viewer.ts"
+
+const repoRoot = join(import.meta.dirname, "..")
 
 function writeNdk(sdkDir: string, folder: string, revision: string): string {
   const dir = join(sdkDir, "ndk", folder)
@@ -58,15 +62,19 @@ test("combined Android library retains all defined NSH JNI exports and rejects u
   assert.throws(() => verifyAndroidJniExports(exported.replace("DEFAULT 12 Java_", "HIDDEN 12 Java_"), names), /Native_create/)
 })
 
-test("combined Android library requires the clipboard owner and preserves controller exports", () => {
-  const sourceDirectory = join(import.meta.dirname, "../packages/capacitor-bridge/android/src/main/java/io/github/yet_another_ai/deskfleet/nativedesktop")
+test("Android JNI export discovery covers DeskFleetBridge, NativeClipboard, and UnkernelV8Native", () => {
+  const sourceDirectory = join(repoRoot, "packages/capacitor-bridge/android/src/main/java/io/github/yet_another_ai/deskfleet/nativedesktop")
   const clipboard = viewerJniExports("NativeClipboard", readFileSync(join(sourceDirectory, "NativeClipboard.kt"), "utf8"))
   const prefix = "Java_io_github_yet_1another_1ai_deskfleet_nativedesktop_NativeClipboard_"
   assert.deepEqual(clipboard, ["nativeCreate", "nativeUpdate", "nativeDestroy"].map(name => prefix + name))
   const bridge = viewerJniExports("DeskFleetBridge", readFileSync(join(sourceDirectory, "DeskFleetBridge.kt"), "utf8"))
   assert.ok(bridge.some(name => name.endsWith("_nativeStart")))
-  const exports = [...bridge, ...clipboard].map((name, index) => ` ${index + 1}: 00000001 20 FUNC GLOBAL DEFAULT 12 ${name}`).join("\n")
-  verifyAndroidJniExports(exports, [...bridge, ...clipboard])
+  const unkernel = viewerJniExports("UnkernelV8Native", readFileSync(join(sourceDirectory, "UnkernelV8Native.kt"), "utf8"))
+  assert.ok(unkernel.includes("Java_io_github_yet_1another_1ai_deskfleet_nativedesktop_UnkernelV8Native_nativeCreate"))
+  assert.ok(unkernel.includes("Java_io_github_yet_1another_1ai_deskfleet_nativedesktop_UnkernelV8Native_nativeExecGuestJson"))
+
+  const exports = [...bridge, ...clipboard, ...unkernel].map((name, index) => ` ${index + 1}: 00000001 20 FUNC GLOBAL DEFAULT 12 ${name}`).join("\n")
+  verifyAndroidJniExports(exports, [...bridge, ...clipboard, ...unkernel])
   assert.throws(() => verifyAndroidJniExports(exports.replace(`${prefix}nativeUpdate`, "missing"), [...bridge, ...clipboard]), /NativeClipboard_nativeUpdate/)
 })
 
@@ -103,52 +111,52 @@ test("verifyElfLoadAlignment accepts 16 KB segments and rejects 4 KB segments", 
       "  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x012bdc 0x012bdc R   0x4000",
       "  LOAD           0x012bdc 0x0000000000016bdc 0x0000000000016bdc 0x0357f4 0x0357f4 R E 0x4000",
     ].join("\n"),
-    "libdeskfleet_desktop_viewer.so",
+    "libdeskfleet_unkernel_v8.so",
   )
   assert.throws(
     () =>
       verifyElfLoadAlignment(
         "  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x0135b4 0x0135b4 R   0x1000\n",
-        "libdeskfleet_desktop_viewer.so",
+        "libdeskfleet_unkernel_v8.so",
       ),
     /0x1000.*16 KB/,
   )
 })
 
-test("patchCStringInPlace replaces exact null-terminated strings without shifting length", () => {
-  const input = Buffer.concat([
-    Buffer.from("prefix\0"),
-    Buffer.from("/data/data/com.termux/files/usr/lib\0"),
-    Buffer.from("/data/data/com.termux/files/usr/libexec/proot/loader\0"),
-  ])
-  const patched = patchCStringInPlace(input, "/data/data/com.termux/files/usr/lib", "$ORIGIN")
-  assert.equal(patched.length, input.length)
-  assert.ok(patched.includes(Buffer.from("$ORIGIN\0")))
-  // Longer paths sharing the prefix must remain untouched.
-  assert.ok(patched.includes(Buffer.from("/data/data/com.termux/files/usr/libexec/proot/loader\0")))
-  assert.throws(() => patchCStringInPlace(input, "short", "way-too-long"), /does not fit/)
-  assert.throws(() => patchCStringInPlace(input, "missing", "x"), /was not found/)
-})
+test("purgeForbiddenAndroidJniLibs removes legacy GPL/LGPL proot libraries and resolveAndroidV8ArchiveEnv finds prebuilt archive", context => {
+  const workDir = mkdtempSync(join(tmpdir(), "deskfleet-android-unkernel-"))
+  context.after(() => rmSync(workDir, { recursive: true, force: true }))
 
-test("extractDebMember extracts a member from an ar archive with even padding", () => {
-  function arEntry(name: string, payload: Buffer): Buffer {
-    const header = Buffer.alloc(60, 0x20)
-    header.write(`${name}/`, 0, "ascii")
-    header.write("0", 16, "ascii")
-    header.write("0", 28, "ascii")
-    header.write("0", 34, "ascii")
-    header.write("100644", 40, "ascii")
-    header.write(String(payload.length), 48, "ascii")
-    header.write("`\n", 58, "ascii")
-    return payload.length % 2 === 1 ? Buffer.concat([header, payload, Buffer.from("\n")]) : Buffer.concat([header, payload])
+  for (const forbidden of FORBIDDEN_ANDROID_JNI_LIBS) {
+    writeFileSync(join(workDir, forbidden), "legacy")
   }
-  const deb = Buffer.concat([
-    Buffer.from("!<arch>\n"),
-    arEntry("debian-binary", Buffer.from("2.0\n")),
-    arEntry("odd", Buffer.from("abc")),
-    arEntry("data.tar.xz", Buffer.from("xz-bytes")),
-  ])
-  assert.deepEqual(extractDebMember(deb, "data.tar.xz"), Buffer.from("xz-bytes"))
-  assert.deepEqual(extractDebMember(deb, "odd"), Buffer.from("abc"))
-  assert.throws(() => extractDebMember(deb, "missing"), /missing/)
+  writeFileSync(join(workDir, "libdeskfleet_unkernel_v8.so"), "keep")
+  purgeForbiddenAndroidJniLibs(workDir)
+  for (const forbidden of FORBIDDEN_ANDROID_JNI_LIBS) {
+    assert.equal(existsSync(join(workDir, forbidden)), false)
+  }
+  assert.equal(existsSync(join(workDir, "libdeskfleet_unkernel_v8.so")), true)
+
+  const v8Dir = join(workDir, "v8")
+  mkdirSync(v8Dir, { recursive: true })
+  const archivePath = join(v8Dir, "librusty_v8.a")
+  const bindingPath = join(v8Dir, "src_binding.rs")
+  writeFileSync(archivePath, "archive")
+  writeFileSync(bindingPath, "// binding")
+
+  const resolved = resolveAndroidV8ArchiveEnv(workDir, { RUSTY_V8_ARCHIVE: archivePath })
+  assert.equal(resolved.archivePath, archivePath)
+  assert.equal(resolved.bindingPath, bindingPath)
+  assert.throws(() => resolveAndroidV8ArchiveEnv(workDir, {}), /Missing Android arm64 librusty_v8\.a/)
+
+  const gradleScript = readFileSync(join(repoRoot, "packages/capacitor-bridge/android/build.gradle.kts"), "utf8")
+  assert.match(gradleScript, /scrcpy-server\.jar/)
+  assert.doesNotMatch(gradleScript, /proot|libtalloc|deskfleet-daemon-linux-arm64\.tgz/i)
+
+  assert.equal(shouldBuildAndroidUnkernelStub(false, {}), false)
+  assert.equal(shouldBuildAndroidUnkernelStub(false, { DESKFLEET_ANDROID_UNKERNEL_STUB: "1" }), true)
+  assert.throws(
+    () => shouldBuildAndroidUnkernelStub(true, { DESKFLEET_ANDROID_UNKERNEL_STUB: "1" }),
+    /not allowed for release Android builds/,
+  )
 })

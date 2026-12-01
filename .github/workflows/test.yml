@@ -116,6 +116,8 @@ jobs:
         uses: ./.github/actions/setup-gradle-mirror
 
       - name: Run Android unit tests and lint
+        env:
+          DESKFLEET_ANDROID_UNKERNEL_STUB: "1"
         run: mise run android:test
 
   ios:

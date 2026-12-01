@@ -13,28 +13,35 @@ without root access, external Termux setup, or a separate desktop host.
 - **Stay aligned with upstream**: `apps/server`, `apps/desktop`, `crates/*`, `packages/protocol`,
   and core `apps/daemon` behavior should track `upstream/main` without diverging.
 - **Fork-owned surface**:
-  - **Android embedded runtime**: Unprivileged `proot` + Debian 13 (`trixie`) `arm64` sandbox
-    (`ProotDaemonManager.kt`), foreground wake-lock supervisor (`LocalDaemonService.kt`),
-    bundled `deskfleet-daemon` (fetched from upstream `linux-arm64` releases at Gradle build time)
-    and `scrcpy-server.jar` (`packages/capacitor-bridge/android/build.gradle.kts`,
-    `scripts/build-android-viewer.ts`).
+  - **Shared embedded Linux runtime (`unkernel-v8`)**: `packages/capacitor-bridge/unkernel-v8/`
+    (excluded from root `Cargo.toml`) centralizes the entire mobile `unkernel + V8` runtime in
+    Rust: V8 isolate + WebAssembly `pithings/unkernel` host (`v8_engine.rs`, `build.rs` embedding
+    the MIT JS host SDK extracted via `scripts/unkernel-v8-common.ts`), native BSD socket
+    TCP/UDP/DNS `NetBackend` with host-loopback routing (`10.0.2.2` → host `127.0.0.1`, `net.rs`),
+    persistent sparse `ext4` data disk (`disk.rs`), resumable multi-chunk SHA-256 asset downloads
+    via `yet-another-ai/takanawa` (`downloader.rs`, runtime-downloaded `unkernel.wasm` Linux 7.3.4
+    + `debian.erofs` Debian 13 `aarch64` userland — zero GPL/LGPL binaries bundled in APK or IPA),
+    `AF_VSOCK` `kwtty` framed command channel (`exec_channel.rs`), daemon provisioning & lifecycle
+    state machine (`commands.rs`, `lifecycle.rs`, `manager.rs`), plus C FFI (`ffi.rs`,
+    `include/unkernel_v8_host.h`) for iOS and JNI (`jni_bridge.rs`) for Android.
+  - **Android embedded host shell**: Thin Kotlin JNI host (`UnkernelDaemonHost.kt`,
+    `UnkernelV8Native.kt`) backed by `libdeskfleet_unkernel_v8.so` (unpatched JIT-enabled
+    `rusty_v8 v152.2.0` built via `scripts/build-android-v8.ts` / `.github/workflows/android-v8.yml`
+    and linked via `scripts/build-android-viewer.ts`), foreground wake-lock supervisor
+    (`LocalDaemonService.kt`), bundled `scrcpy-server.jar` (`packages/capacitor-bridge/android/build.gradle.kts`,
+    pushed into the guest via `UnkernelDaemonHost.kt`), and on-demand upstream
+    `deskfleet-linux-arm64.tar.gz` daemon installation inside the guest (no `proot`, no external
+    child processes, immune to Android Phantom Process Killer).
   - **Android Wireless ADB**: mDNS pairing discovery, notification pairing-code input, TLS
-    reconnection, optional `tcpip 5555` keep-alive, and daemon capability refresh
-    (`WirelessAdbManager.kt`, `WirelessAdbController.kt`, `packages/client/src/wireless-adb.ts`,
+    reconnection, optional `tcpip 5555` keep-alive over `10.0.2.2` host-loopback routing, and
+    daemon capability refresh (`WirelessAdbManager.kt`, `WirelessAdbController.kt`,
+    `packages/client/src/wireless-adb.ts`,
     `packages/components/src/components/settings/AndroidWirelessAdbSettings.vue`).
-  - **iOS embedded runtime**: Pure-JIT `pithings/unkernel` (ARM64 Linux 7.3.4 over WebAssembly)
-    hosted on embedded V8 (`rusty_v8 v152.2.0` patched for iOS 26+ TXM strict W^X `RX + vm_remap RW`
-    single `CodeRange` dual-mapping and StikJIT 2.x debugger detach in
-    `packages/capacitor-bridge/ios/unkernel-v8/patches/v8-ios-txm-dual-map.patch`, built via
-    `scripts/build-ios-v8-txm.ts` / `.github/workflows/ios-v8-txm.yml`), MIT JS host SDK extracted
-    at build time from the pinned npm package (`scripts/build-ios-viewer.ts` +
-    `unkernel-v8/build.rs`), native BSD socket TCP/UDP/DNS `NetBackend` with host-loopback routing
-    (`10.0.2.2` → host `127.0.0.1`), `AF_VSOCK` `kwtty` framed command channel
-    (`UnkernelHostBridge.c`, `UnkernelExecChannel.swift`, `UnkernelDaemonManager.swift`,
-    `UnkernelDaemonCommands.swift`), runtime-downloaded & SHA-256-verified `unkernel.wasm` +
-    read-only Debian 13 `erofs` (`debian.erofs`) (`UnkernelAssetDownloader.swift`, zero GPL-2.0
-    binaries bundled in the IPA) + persistent sparse `ext4` data disk (`deskfleet-data.img`),
-    upstream native `deskfleet-linux-arm64.tar.gz` daemon binary, host DNS/proxy/clock sync,
+  - **iOS embedded host shell**: Thin Swift/C host (`UnkernelDaemonManager.swift`,
+    `UnkernelHostBridge.c`) backed by `UnkernelV8Runtime.xcframework` built against TXM-patched
+    `rusty_v8 v152.2.0` (`RX + vm_remap RW` single `CodeRange` dual-mapping and StikJIT 2.x
+    debugger detach in `packages/capacitor-bridge/unkernel-v8/patches/v8-ios-txm-dual-map.patch`,
+    built via `scripts/build-ios-v8-txm.ts` / `.github/workflows/ios-v8-txm.yml`),
     `DeskFleetJITHelper.appex` (`StikJIT.xcframework`), iOS 27+ on-device RemotePairing and
     CoreDevice screen/HID/pasteboard streaming (`packages/capacitor-bridge/ios/rppairing/`,
     `UnkernelOnDevicePairing.swift`), ReplayKit VideoToolbox fallback inside `BroadcastUpload.appex`
@@ -44,8 +51,9 @@ without root access, external Termux setup, or a separate desktop host.
     (`crates/native/src/ios_screen.rs`), and silent-audio background keep-alive
     (`UnkernelBackgroundKeepAlive.swift`).
   - **Shared mobile bridge & UI**: `packages/capacitor-bridge/src/local-daemon.ts` attaches
-    `central.localEnrollment`, `central.enrollLocal`, `central.onLocalEnrollmentOutput`, and
-    CLI-backed `localDaemonSettings` (`deskfleet-daemon settings get/set`) so mobile clients
+    `central.localEnrollment`, `central.enrollLocal`, `central.onLocalEnrollmentOutput`,
+    unified `createCapacitorLocalDaemonControl` (start/stop/enable/logs on both Android and iOS),
+    and CLI-backed `localDaemonSettings` (`deskfleet-daemon settings get/set`) so mobile clients
     show live enrollment logs in `AddMachineDialog.vue` and expose `RemoteAgentSettings` and
     `WorktreeSettings` in Settings when a local daemon is active.
   - **Mobile defaults & identity**: Separate package/bundle ID (`moe.remon.deskfleet.plus`) so
@@ -84,7 +92,7 @@ stable release `vX.Y.Z`.
    ```
    Proceed with a synced release only when `readyToRelease` is `true` (upstream published a
    newer stable tag `vX.Y.Z` **and** `deskfleet-linux-arm64.tar.gz` is attached, which Android
-   Gradle packaging downloads at build time).
+   and iOS `unkernel` guests download on-device at setup/upgrade time).
 2. **Merge the upstream release tag** into `main` (e.g., `git fetch upstream --tags && git merge vX.Y.Z`),
    following the merge exclusions below so `package.json`, `apps/desktop/package.json`,
    `apps/web/package.json`, and `Cargo.toml` advance cleanly to `X.Y.Z`.
@@ -153,8 +161,8 @@ fork-specific behavior:
 - **App / Bundle / App Group identity** (`moe.remon.deskfleet.plus`,
   `group.moe.remon.deskfleet.plus`, `DeskFleet Plus`):
   - `apps/web/capacitor.config.ts`
-  - `apps/web/android/app/build.gradle.kts` (also keep `noCompress`, `useLegacyPackaging = true`),
-    `apps/web/android/app/src/main/AndroidManifest.xml` (`extractNativeLibs="true"`),
+  - `apps/web/android/app/build.gradle.kts` (also keep `noCompress = listOf("jar")`),
+    `apps/web/android/app/src/main/AndroidManifest.xml`,
     `apps/web/android/app/src/main/res/values/strings.xml`
   - `apps/web/ios/App/App.xcodeproj/project.pbxproj`, `App/Info.plist`, `App/App.entitlements`,
     `BroadcastUpload/*`, `DeskFleetJITHelper/*`
@@ -162,16 +170,17 @@ fork-specific behavior:
   - `scripts/{package-ios-release,prepare-ios-signing,publish-ios-release}*.ts`
 - **Mobile runtime & bridge wiring**:
   - `apps/web/src/main.ts` (keep `https://deskfleet.yetanother.ai` native fallback,
-    `attachLocalEnrollment`, `createLocalDaemonHostSettings`, `createCapacitorWirelessAdbApi`,
-    `createCapacitorIosScreenShareApi`)
-  - `packages/capacitor-bridge/**` (Android `proot` / `LocalDaemonService` / Wireless ADB,
-    iOS `unkernel-v8` / `UnkernelRuntime` / `DeskFleetJITHelper` / `rppairing` / `IosScreenBridgeServer` /
-    `IosCoreDeviceSessionManager` / `IosCoreDeviceVideoPipeline` / `IosScreenShareShared` /
-    `local-daemon.ts` / `wireless-adb.ts` / `ios-screen-share.ts`)
+    `attachLocalEnrollment`, `createCapacitorLocalDaemonControl`, `createLocalDaemonHostSettings`,
+    `createCapacitorWirelessAdbApi`, `createCapacitorIosScreenShareApi`)
+  - `packages/capacitor-bridge/**` (shared `unkernel-v8` Rust crate, Android `UnkernelDaemonHost` /
+    `UnkernelV8Native` / `LocalDaemonService` / Wireless ADB, iOS `UnkernelRuntime` /
+    `DeskFleetJITHelper` / `rppairing` / `IosScreenBridgeServer` / `IosCoreDeviceSessionManager` /
+    `IosCoreDeviceVideoPipeline` / `IosScreenShareShared` / `local-daemon.ts` / `wireless-adb.ts` /
+    `ios-screen-share.ts`)
   - `crates/native/src/ios_screen.rs` (and minimal Linux-only dispatch hooks in
     `crates/native/src/{lib,media,desktop_access,input}.rs`)
-  - `Cargo.toml` (keep `"packages/capacitor-bridge/ios/rppairing"` and `"packages/capacitor-bridge/ios/unkernel-v8"` in workspace `exclude`)
-  - `scripts/build-android-viewer*.ts`, `scripts/build-ios-viewer*.ts`, `scripts/build-ios-v8-txm.ts`, `.github/workflows/ios-v8-txm.yml`
+  - `Cargo.toml` (keep `"packages/capacitor-bridge/ios/rppairing"` and `"packages/capacitor-bridge/unkernel-v8"` in workspace `exclude`)
+  - `scripts/unkernel-v8-common.ts`, `scripts/build-android-viewer*.ts`, `scripts/build-android-v8*.ts`, `.github/workflows/android-v8.yml`, `scripts/build-ios-viewer*.ts`, `scripts/build-ios-v8-txm.ts`, `.github/workflows/ios-v8-txm.yml`
 - **Mobile UI hooks & docs**:
   - `packages/client/src/{central,desktop-api,wireless-adb,ios-screen-share}.ts`
   - `packages/components/` (`AddMachineDialog.vue`, `LocalDaemonRecoveryDialog.vue`, `PreferencesSettings.vue`,

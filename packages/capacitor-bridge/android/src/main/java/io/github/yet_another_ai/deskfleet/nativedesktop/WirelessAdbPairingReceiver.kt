@@ -7,7 +7,7 @@ import androidx.core.app.RemoteInput
 
 /**
  * Receives inline RemoteInput pairing codes from the Wireless ADB pairing notification
- * and executes `adb pair` inside the embedded proot container.
+ * and executes `adb pair` inside the embedded unkernel + V8 Linux guest.
  */
 class WirelessAdbPairingReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {

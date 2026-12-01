@@ -12,9 +12,9 @@ DeskFleet Plus 保持桌面端、中心服务端与通信协议和上游完全�
 | 维度 | 上游 DeskFleet（`ai.yetanother.deskfleet`） | DeskFleet Plus（`moe.remon.deskfleet.plus`） |
 | --- | --- | --- |
 | **定位与重点** | 桌面端（macOS / Windows / Linux）、无头服务器 Daemon、中心服务端、以及纯远程控制移动端 | 专注移动端（Android / iOS）内置本地 Linux Daemon |
-| **Android 本地 Daemon** | 需要自行安装 Termux（`proot-distro`）并手动部署启动 | 应用内直接嵌入无特权 `proot` + Debian `arm64` 沙箱，内置 `deskfleet-daemon` 与 `scrcpy-server`，带唤醒锁前台守护并随 App 自动升级 |
-| **Android 无线 ADB** | 需要在终端手动执行 `adb pair` / `adb connect` | 内置无线调试自动发现、通知栏直接输入配对码、TLS 自动重连、可选 `tcpip 5555` 保活与设置界面 |
-| **iOS 本地 Daemon** | 不支持（仅作远程客户端） | 进程内嵌入纯 JIT V8（`rusty_v8`，iOS 26+ TXM `RX + vm_remap RW` 双映射）托管 `pithings/unkernel`（运行时按需下载 `unkernel.wasm` Linux 7.3.4 与 `debian.erofs` Debian 13 `aarch64` 用户态 + 4 GiB 稀疏 `ext4` 持久盘）并直接拉取上游 `deskfleet-linux-arm64` Daemon，原生支持 `linux-arm64` ACP Agent，集成 `StikJIT` 辅助扩展、iOS 27+ 机内 RemotePairing、CoreDevice/ReplayKit 远程投屏操控与静音后台保活 |
+| **Android 本地 Daemon** | 需要自行安装 Termux（`proot-distro`）并手动部署启动 | 进程内嵌入与 iOS 统一的 V8 JIT（`rusty_v8`）托管 `pithings/unkernel`（运行时按需下载 `unkernel.wasm` Linux 7.3.4 与 `debian.erofs` Debian 13 `aarch64` 用户态 + 4 GiB 稀疏 `ext4` 持久盘，APK 100% 零 GPL/LGPL，免疫幻影进程杀手），客机内拉取上游 `deskfleet-linux-arm64` Daemon，内置 `scrcpy-server` 与带唤醒锁的前台常驻服务 |
+| **Android 无线 ADB** | 需要在终端手动执行 `adb pair` / `adb connect` | 内置无线调试自动发现、通知栏直接输入配对码、TLS 自动重连、经 `10.0.2.2` 回环路由的 `tcpip 5555` 保活与设置界面 |
+| **iOS 本地 Daemon** | 不支持（仅作远程客户端） | 同源 Rust `unkernel + V8` 运行时 + iOS 26+ TXM `RX + vm_remap RW` 双映射 JIT，原生支持 `linux-arm64` ACP Agent，集成 `StikJIT` 辅助扩展、iOS 27+ 机内 RemotePairing、CoreDevice/ReplayKit 远程投屏操控与静音后台保活 |
 | **移动端注册与主机设置** | 仅桌面端支持本机注册，移动端隐藏主机设置 | **添加机器 → 此电脑** 内嵌实时终端流式显示部署日志，移动端开放 **远程 Agent** 与 **Worktree** 本机设置 |
 | **构建与发布渠道** | 桌面安装包、DEB/RPM、Nix、AUR、Docker 镜像、Google Play、App Store / TestFlight | 专注移动端 CI 与 GitHub Release（Android APK + 可选签名 iOS IPA） |
 
@@ -42,7 +42,7 @@ DeskFleet Plus 保持桌面端、中心服务端与通信协议和上游完全�
 2. **登录并注册本机**：
    - 打开应用并登录你的团队账号。
    - 点击 **添加机器 → 此电脑**，确认机器名称后提交。
-   - 界面会展开内嵌终端实时输出进度：应用自动下载 Debian 13（`trixie`）`arm64` 根文件系统到私有沙箱、部署内置 `deskfleet-daemon` 与 `scrcpy-server`、启动带唤醒锁的前台常驻服务并完成团队注册。
+   - 界面会展开内嵌终端实时输出进度：首次运行时，应用自动从 `pithings/unkernel` Release 流式下载经过 SHA-256 校验的 Linux 7.3.4 客机内核 `unkernel.wasm` 与只读 Debian 13（`trixie`）`aarch64` 用户态镜像 `debian.erofs`，初始化 4 GiB 稀疏持久盘 `deskfleet-data.img`，在进程内通过 V8 JIT 启动客机（无需 Root、无 `proot`、不会触发幻影进程杀手），拉取上游 `deskfleet-linux-arm64` Daemon 并注入 `scrcpy-server`，启动带唤醒锁的前台常驻服务并完成团队注册。
 3. **后台保活设置**：授予通知权限（用于前台常驻服务通知），并在系统电池设置中将 DeskFleet Plus 设为“无限制 / 不优化”，避免系统在后台杀死本地 Daemon。
 4. **配置无线 ADB（可选，用于远程画面与触控）**：
    - 在 Android 系统设置中开启 **开发者选项 → 无线调试**。
@@ -69,4 +69,4 @@ DeskFleet Plus 保持桌面端、中心服务端与通信协议和上游完全�
 
 ## 第三方组件与许可证
 
-Android 与 iOS 内置的全部第三方组件（`proot`、`libtalloc`、`libandroid-shmem`、`scrcpy-server`、`rusty_v8`/V8、`pithings/unkernel`、`StikJIT` 及 `rppairing`/`idevice`）的源码地址、修改记录与许可证详见 [`THIRD_PARTY_NOTICES.md`](https://github.com/LemonNekoGH/deskfleet-plus/blob/main/THIRD_PARTY_NOTICES.md)。
+Android 与 iOS 内置的全部第三方组件（`rusty_v8`/V8、`pithings/unkernel` MIT JS SDK、`takanawa`、`scrcpy-server`、`StikJIT` 及 `rppairing`/`idevice`）的源码地址、修改记录与许可证详见 [`THIRD_PARTY_NOTICES.md`](https://github.com/LemonNekoGH/deskfleet-plus/blob/main/THIRD_PARTY_NOTICES.md)。

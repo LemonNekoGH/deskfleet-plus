@@ -78,15 +78,15 @@ Android 客户端与 Web 端不显示桌面版的本机设置项，如需开启�
 
 运行 `./deskfleet-daemon settings --help` 或参阅 [配置本机设置](./getting-started#配置本机设置) 查看全部配置键。
 
-## 非官方分发版：内置容器（`DeskFleet Plus`）
+## 非官方分发版：内置 Linux 运行时（`DeskFleet Plus`）
 
 > [!NOTE]
 > **非官方第三方分发版说明：**
 > - [`LemonNekoGH/deskfleet-plus`](https://github.com/LemonNekoGH/deskfleet-plus)（**`DeskFleet Plus`**，包名 `moe.remon.deskfleet.plus`）为**非官方第三方 Fork**，**与 DeskFleet 官方项目及 `deskfleet.org` 没有任何隶属、维护或背书关系**。
-> - 该版本将 Termux 的无特权 `proot` 运行时直接嵌入应用沙箱内部，无需 Root 权限也无需单独安装 Termux。使用第三方构建版时请自行确认安全性并做好工作区数据备份；`deskfleet.org` 不对第三方构建版导致的问题或数据损失负责。
+> - 该版本在应用进程内直接嵌入统一的 V8 JIT + `pithings/unkernel` Linux 运行时，无需 Root、无需 `proot`、也无需单独安装 Termux，并彻底规避 Android 幻影进程杀手（Phantom Process Killer）的子进程限制。使用第三方构建版时请自行确认安全性并做好工作区数据备份；`deskfleet.org` 不对第三方构建版导致的问题或数据损失负责。
 
 1. 安装第三方构建的 **`DeskFleet Plus`** APK（包名 `moe.remon.deskfleet.plus`，与官方 `ai.yetanother.deskfleet` 应用相互独立）。
 2. 登录应用，打开 **添加机器 → 此电脑（本机）** 并确认注册。
-3. 应用会自动在私有沙箱目录内初始化 Debian `arm64` `proot` 容器并部署内置的 `deskfleet-daemon` 与 `scrcpy-server`，通过前台常驻服务与唤醒锁拉起守护进程并自动完成当前团队注册，无需 Root 或手动命令行操作。
+3. 首次运行时，应用会自动在私有沙箱内流式下载经过 SHA-256 校验的 Linux 7.3.4 内核（`unkernel.wasm`）和只读 Debian 13 `arm64` 镜像（`debian.erofs`），初始化持久化稀疏 `ext4` 数据盘，拉取上游 `deskfleet-linux-arm64` 守护进程并注入内置 `scrcpy-server`，通过前台常驻服务与唤醒锁自动完成当前团队注册，无需 Root 或手动命令行操作。
 
 关于与上游的完整对比、Android 无线 ADB 配对以及 iOS 内置虚拟机使用说明，请参阅 [DeskFleet Plus（移动端内置 Daemon）](./deskfleet-plus)。

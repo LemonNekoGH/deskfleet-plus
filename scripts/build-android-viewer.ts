@@ -1,36 +1,31 @@
 import { execFileSync } from "node:child_process"
-import { createHash } from "node:crypto"
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { homedir, tmpdir } from "node:os"
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs"
+import { homedir } from "node:os"
 import { basename, join, resolve } from "node:path"
 import { prepareAndroidNsh } from "./prepare-android-nsh.ts"
+import {
+  ANDROID_V8_ARCHIVE_DEFAULT_URL,
+  ANDROID_V8_ARCHIVE_FILENAME,
+  downloadCachedArtifact,
+  ensurePrebuiltRustyV8Archive,
+  resolveRustyV8ArchiveEnv,
+  stageUnkernelCoreJs,
+  UNKERNEL_PACKAGE_SPEC,
+} from "./unkernel-v8-common.ts"
 
 export const MIN_ANDROID_API = 34
 export const MIN_NDK_MAJOR = 28
 const PAGE_SIZE_16KB = 0x4000
 
-export interface TermuxPackageSpec {
-  readonly name: string
-  readonly url: string
-  readonly sha256: string
-}
-
-export const TERMUX_PROOT_PACKAGES: readonly TermuxPackageSpec[] = [
-  {
-    name: "proot",
-    url: "https://packages.termux.dev/apt/termux-main/pool/main/p/proot/proot_5.1.107.102_aarch64.deb",
-    sha256: "10a394b585c2fc2b2c8502544f4e5f1be581dc8bfff79e8ba62f16207423e030",
-  },
-  {
-    name: "libtalloc",
-    url: "https://packages.termux.dev/apt/termux-main/pool/main/libt/libtalloc/libtalloc_2.5.0_aarch64.deb",
-    sha256: "556591f43bb773ad8777e1a29522640866a55f95dab71914418b94a8c58ad5a7",
-  },
-  {
-    name: "libandroid-shmem",
-    url: "https://packages.termux.dev/apt/termux-main/pool/main/liba/libandroid-shmem/libandroid-shmem_0.7_aarch64.deb",
-    sha256: "0da3a24d558b93c92bcf8d611e0826a99ff96e396b148e6cdf33b47c47c57ff6",
-  },
+/**
+ * Legacy GPL-2.0 / LGPL-3.0 Termux proot binaries that must never be present in
+ * staged Android jniLibs or bundled into the APK/AAB.
+ */
+export const FORBIDDEN_ANDROID_JNI_LIBS: readonly string[] = [
+  "libproot.so",
+  "libproot_loader.so",
+  "libtalloc.so",
+  "libandroid-shmem.so",
 ]
 
 export interface NdkRevision {
@@ -145,127 +140,6 @@ export function verifyElfLoadAlignment(readelfOutput: string, soPath: string): v
   }
 }
 
-/** Extract an entry from an ar (.deb) archive without shelling out to platform-specific ar/tar tools. */
-export function extractDebMember(debBuffer: Buffer, memberName: string): Buffer {
-  const magic = "!<arch>\n"
-  if (debBuffer.subarray(0, magic.length).toString("ascii") !== magic) {
-    throw new Error("Invalid deb archive: missing ar magic header")
-  }
-  let offset = magic.length
-  while (offset + 60 <= debBuffer.length) {
-    const header = debBuffer.subarray(offset, offset + 60)
-    if (header.subarray(58, 60).toString("ascii") !== "`\n") {
-      throw new Error(`Invalid ar member header at offset ${offset}`)
-    }
-    const rawName = header.subarray(0, 16).toString("ascii").trim()
-    const name = rawName.endsWith("/") ? rawName.slice(0, -1) : rawName
-    const size = Number.parseInt(header.subarray(48, 58).toString("ascii").trim(), 10)
-    if (!Number.isFinite(size) || size < 0) {
-      throw new Error(`Invalid ar member size for ${name}`)
-    }
-    const dataStart = offset + 60
-    const dataEnd = dataStart + size
-    if (dataEnd > debBuffer.length) {
-      throw new Error(`Truncated ar member ${name}`)
-    }
-    if (name === memberName) {
-      return Buffer.from(debBuffer.subarray(dataStart, dataEnd))
-    }
-    offset = dataEnd + (size % 2)
-  }
-  throw new Error(`Deb archive is missing ${memberName}`)
-}
-
-/** Replace a null-terminated ELF string in place and zero-pad the remainder so offsets never shift. */
-export function patchCStringInPlace(buffer: Buffer, from: string, to: string): Buffer {
-  const needle = Buffer.from(`${from}\0`, "utf8")
-  const replacement = Buffer.from(to, "utf8")
-  if (replacement.length >= needle.length) {
-    throw new Error(`Replacement "${to}" does not fit in "${from}"`)
-  }
-  const patched = Buffer.from(buffer)
-  let count = 0
-  let index = 0
-  while ((index = patched.indexOf(needle, index)) !== -1) {
-    replacement.copy(patched, index)
-    patched.fill(0, index + replacement.length, index + needle.length)
-    count += 1
-    index += needle.length
-  }
-  if (count === 0) {
-    throw new Error(`Expected ELF string "${from}" was not found`)
-  }
-  return patched
-}
-
-export async function stageTermuxProotBinaries(
-  outDir: string,
-  readelfBin: string,
-  packages: readonly TermuxPackageSpec[] = TERMUX_PROOT_PACKAGES,
-): Promise<string[]> {
-  mkdirSync(outDir, { recursive: true })
-  const tempRoot = mkdtempSync(join(tmpdir(), "deskfleet-proot-"))
-  try {
-    const extractedDirs = new Map<string, string>()
-    for (const pkg of packages) {
-      const response = await fetch(pkg.url)
-      if (!response.ok) {
-        throw new Error(`Failed to download ${pkg.url}: HTTP ${response.status}`)
-      }
-      const debBuffer = Buffer.from(await response.arrayBuffer())
-      const digest = createHash("sha256").update(debBuffer).digest("hex")
-      if (digest !== pkg.sha256) {
-        throw new Error(`SHA-256 mismatch for ${pkg.name}: expected ${pkg.sha256}, got ${digest}`)
-      }
-      const dataTarXz = extractDebMember(debBuffer, "data.tar.xz")
-      const archivePath = join(tempRoot, `${pkg.name}-data.tar.xz`)
-      const extractDir = join(tempRoot, pkg.name)
-      mkdirSync(extractDir, { recursive: true })
-      writeFileSync(archivePath, dataTarXz)
-      execFileSync("tar", ["-xf", archivePath, "-C", extractDir], { stdio: "inherit" })
-      extractedDirs.set(pkg.name, extractDir)
-    }
-
-    const termuxPrefix = "data/data/com.termux/files/usr"
-    const prootRoot = extractedDirs.get("proot")!
-    const tallocRoot = extractedDirs.get("libtalloc")!
-    const shmemRoot = extractedDirs.get("libandroid-shmem")!
-
-    let prootBin: Buffer = readFileSync(join(prootRoot, termuxPrefix, "bin/proot"))
-    prootBin = patchCStringInPlace(prootBin, "libtalloc.so.2", "libtalloc.so")
-    prootBin = patchCStringInPlace(prootBin, "/data/data/com.termux/files/usr/lib", "$ORIGIN")
-
-    const loaderBin = readFileSync(join(prootRoot, termuxPrefix, "libexec/proot/loader"))
-
-    let tallocBin: Buffer = readFileSync(join(tallocRoot, termuxPrefix, "lib/libtalloc.so.2.5.0"))
-    tallocBin = patchCStringInPlace(tallocBin, "libtalloc.so.2", "libtalloc.so")
-    tallocBin = patchCStringInPlace(tallocBin, "/data/data/com.termux/files/usr/lib", "$ORIGIN")
-
-    let shmemBin: Buffer = readFileSync(join(shmemRoot, termuxPrefix, "lib/libandroid-shmem.so"))
-    shmemBin = patchCStringInPlace(shmemBin, "/data/data/com.termux/files/usr/lib", "$ORIGIN")
-    shmemBin = patchCStringInPlace(shmemBin, "/data/data/com.termux/files/usr/tmp/ashv_key_%d", "./ashv_key_%d")
-
-    const staged: string[] = []
-    const files: readonly [string, Buffer, number][] = [
-      ["libproot.so", prootBin, 0o755],
-      ["libproot_loader.so", loaderBin, 0o755],
-      ["libtalloc.so", tallocBin, 0o644],
-      ["libandroid-shmem.so", shmemBin, 0o644],
-    ]
-    for (const [filename, content, mode] of files) {
-      const targetPath = join(outDir, filename)
-      writeFileSync(targetPath, content)
-      chmodSync(targetPath, mode)
-      const readelfOutput = execFileSync(readelfBin, ["-l", targetPath], { encoding: "utf8" })
-      verifyElfLoadAlignment(readelfOutput, targetPath)
-      staged.push(targetPath)
-    }
-    return staged
-  } finally {
-    rmSync(tempRoot, { recursive: true, force: true })
-  }
-}
-
 /** Every JNI implementation built into NSH must remain visible in the combined viewer library. */
 export function nshJniExports(nmOutput: string): string[] {
   return [...new Set([...nmOutput.matchAll(/\b(JNI_OnLoad|Java_com_longbridge_nsh_\w+)\s*$/gmu)].map(match => match[1]!))]
@@ -277,10 +151,139 @@ export function viewerJniExports(className: string, source: string): string[] {
     .map(match => `Java_io_github_yet_1another_1ai_deskfleet_nativedesktop_${className}_${match[1]}`)
 }
 
-export function verifyAndroidJniExports(dynamicSymbols: string, required: readonly string[]): void {
+export function verifyAndroidJniExports(
+  dynamicSymbols: string,
+  required: readonly string[],
+  libraryLabel: string = "Combined libnsh.so",
+): void {
   const exported = new Set([...dynamicSymbols.matchAll(/\b(?:GLOBAL|WEAK)\s+DEFAULT\s+(?!UND\b)\S+\s+(\S+)\s*$/gmu)].map(match => match[1]!))
   const missing = required.filter(name => !exported.has(name))
-  if (missing.length) throw new Error(`Combined libnsh.so is missing JNI exports: ${missing.join(", ")}`)
+  if (missing.length) throw new Error(`${libraryLabel} is missing JNI exports: ${missing.join(", ")}`)
+}
+
+export function purgeForbiddenAndroidJniLibs(jniOutDir: string): void {
+  mkdirSync(jniOutDir, { recursive: true })
+  for (const forbidden of FORBIDDEN_ANDROID_JNI_LIBS) {
+    rmSync(join(jniOutDir, forbidden), { force: true })
+  }
+}
+
+export function resolveAndroidV8ArchiveEnv(
+  repoRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { readonly archivePath: string; readonly bindingPath?: string } {
+  return resolveRustyV8ArchiveEnv({
+    cacheArchivePath: join(repoRoot, "target/android-unkernel-v8-cache/librusty_v8.a"),
+    missingMessage:
+      "Missing Android arm64 librusty_v8.a. Set RUSTY_V8_ARCHIVE (and optionally RUSTY_V8_SRC_BINDING_PATH), " +
+      "or publish rusty_v8-152.2.0-android-arm64.tar.gz via .github/workflows/android-v8.yml.",
+    env,
+  })
+}
+
+export async function ensureAndroidV8Archive(
+  repoRoot: string,
+  cacheDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+  fetcher: typeof fetch = fetch,
+): Promise<{ readonly archivePath: string; readonly bindingPath?: string }> {
+  return ensurePrebuiltRustyV8Archive({
+    extractDir: join(repoRoot, "target/android-unkernel-v8-cache"),
+    cacheDir,
+    archiveFilename: ANDROID_V8_ARCHIVE_FILENAME,
+    defaultUrl: ANDROID_V8_ARCHIVE_DEFAULT_URL,
+    urlEnvKey: "DESKFLEET_ANDROID_V8_ARCHIVE_URL",
+    sha256EnvKey: "DESKFLEET_ANDROID_V8_ARCHIVE_SHA256",
+    label: "Android V8",
+    missingMessage:
+      "Missing Android arm64 librusty_v8.a. Set RUSTY_V8_ARCHIVE (and optionally RUSTY_V8_SRC_BINDING_PATH), " +
+      "or publish rusty_v8-152.2.0-android-arm64.tar.gz via .github/workflows/android-v8.yml.",
+    buildHint:
+      "Build it with `node scripts/build-android-v8.ts` (or `.github/workflows/android-v8.yml`), or set RUSTY_V8_ARCHIVE locally.",
+    env,
+    fetcher,
+  })
+}
+
+export async function buildUnkernelV8AndroidSo(options: {
+  readonly repoRoot: string
+  readonly outDir: string
+  readonly cacheDir: string
+  readonly bridgeDirectory: string
+  readonly readelfBin: string
+  readonly cargoEnv: NodeJS.ProcessEnv
+  readonly stub?: boolean
+}): Promise<string> {
+  const { repoRoot, outDir, cacheDir, bridgeDirectory, readelfBin, cargoEnv, stub = false } = options
+  const crateDir = join(repoRoot, "packages/capacitor-bridge/unkernel-v8")
+  const targetDir = join(repoRoot, "target/unkernel-v8")
+
+  const extraEnv: NodeJS.ProcessEnv = {}
+  const cargoArgs = [
+    "rustc",
+    "--manifest-path",
+    join(crateDir, "Cargo.toml"),
+    "--lib",
+    "--target",
+    "aarch64-linux-android",
+    "--release",
+    "--locked",
+    "--target-dir",
+    targetDir,
+  ]
+
+  if (stub) {
+    cargoArgs.push("--no-default-features")
+  } else {
+    const v8Env = await ensureAndroidV8Archive(repoRoot, cacheDir)
+    const unkernelTarball = await downloadCachedArtifact(UNKERNEL_PACKAGE_SPEC, cacheDir)
+    const coreJsPath = stageUnkernelCoreJs(
+      unkernelTarball,
+      join(targetDir, "unkernel-core.js"),
+    )
+    extraEnv.RUSTY_V8_ARCHIVE = v8Env.archivePath
+    if (v8Env.bindingPath) {
+      extraEnv.RUSTY_V8_SRC_BINDING_PATH = v8Env.bindingPath
+    }
+    extraEnv.DESKFLEET_UNKERNEL_CORE_JS = coreJsPath
+  }
+
+  cargoArgs.push("--crate-type", "cdylib")
+
+  execFileSync("cargo", cargoArgs, {
+    cwd: repoRoot,
+    stdio: "inherit",
+    env: {
+      ...cargoEnv,
+      ...extraEnv,
+    },
+  })
+
+  const builtSo = join(targetDir, "aarch64-linux-android/release/libdeskfleet_unkernel_v8.so")
+  const readelfOutput = execFileSync(readelfBin, ["-l", builtSo], { encoding: "utf8" })
+  verifyElfLoadAlignment(readelfOutput, builtSo)
+
+  const unkernelSymbols = viewerJniExports(
+    "UnkernelV8Native",
+    readFileSync(join(bridgeDirectory, "UnkernelV8Native.kt"), "utf8"),
+  )
+  const dynamicSymbols = execFileSync(readelfBin, ["--dyn-syms", "--wide", builtSo], {
+    encoding: "utf8",
+    maxBuffer: 32 * 1024 * 1024,
+  })
+  verifyAndroidJniExports(dynamicSymbols, unkernelSymbols, "libdeskfleet_unkernel_v8.so")
+
+  const targetSo = join(outDir, "libdeskfleet_unkernel_v8.so")
+  copyFileSync(builtSo, targetSo)
+  return targetSo
+}
+
+export function shouldBuildAndroidUnkernelStub(release: boolean, env: NodeJS.ProcessEnv): boolean {
+  const stub = env.DESKFLEET_ANDROID_UNKERNEL_STUB === "1"
+  if (stub && release) {
+    throw new Error("DESKFLEET_ANDROID_UNKERNEL_STUB=1 is not allowed for release Android builds")
+  }
+  return stub
 }
 
 if (import.meta.main) {
@@ -303,6 +306,7 @@ if (import.meta.main) {
     throw new Error(`Missing Android API ${MIN_ANDROID_API} clang wrapper at ${clang}`)
   }
 
+  const cargoEnv = buildAndroidViewerEnv(process.env, ndkRoot, binDir, clang, release)
   const artifacts = execFileSync(
     "cargo",
     ["build", "-p", "deskfleet-desktop-viewer", "--lib", "--target", "aarch64-linux-android", "--locked", "--message-format=json-render-diagnostics", ...(release ? ["--release"] : [])],
@@ -311,7 +315,7 @@ if (import.meta.main) {
       stdio: ["ignore", "pipe", "inherit"],
       encoding: "utf8",
       maxBuffer: 32 * 1024 * 1024,
-      env: buildAndroidViewerEnv(process.env, ndkRoot, binDir, clang, release),
+      env: cargoEnv,
     },
   )
 
@@ -332,28 +336,41 @@ if (import.meta.main) {
   const bridgeDirectory = join(repoRoot, "packages/capacitor-bridge/android/src/main/java/io/github/yet_another_ai/deskfleet/nativedesktop")
   const bridgeSymbols = ["DeskFleetBridge", "NativeClipboard"].flatMap(className =>
     viewerJniExports(className, readFileSync(join(bridgeDirectory, `${className}.kt`), "utf8")))
-  const dynamicSymbols = execFileSync(join(binDir, `llvm-readelf${exeExt}`), ["--dyn-syms", "--wide", builtSo], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 })
+  const dynamicSymbols = execFileSync(readelfBin, ["--dyn-syms", "--wide", builtSo], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 })
   verifyAndroidJniExports(dynamicSymbols, [...nshSymbols, ...bridgeSymbols, "Java_com_longbridge_nsh_Native_runRust"])
 
   const outDir = join(repoRoot, "packages/capacitor-bridge/android/src/main/jniLibs/arm64-v8a")
-  mkdirSync(outDir, { recursive: true })
+  purgeForbiddenAndroidJniLibs(outDir)
   // Upstream NshView loads "nsh". Keep viewer/NSH globals in one shared object.
   const targetSo = join(outDir, "libnsh.so")
   copyFileSync(builtSo, targetSo)
   rmSync(join(outDir, "libdeskfleet_desktop_viewer.so"), { force: true })
-  const prootFiles = await stageTermuxProotBinaries(outDir, readelfBin)
-  console.log(`Staged ${targetSo} and ${prootFiles.length} proot binaries (NDK ${basename(ndkRoot)}, API ${MIN_ANDROID_API}, 16 KB aligned)`)
+
+  const cacheDir = process.env.DESKFLEET_ANDROID_CACHE_DIR || join(repoRoot, "target/android-unkernel-cache")
+  const stub = shouldBuildAndroidUnkernelStub(release, process.env)
+  const unkernelSo = await buildUnkernelV8AndroidSo({
+    repoRoot,
+    outDir,
+    cacheDir,
+    bridgeDirectory,
+    readelfBin,
+    cargoEnv,
+    stub,
+  })
+  console.log(
+    `Staged ${targetSo} and ${unkernelSo} (NDK ${basename(ndkRoot)}, API ${MIN_ANDROID_API}, 16 KB aligned, zero GPL${stub ? ", stub v8" : ""})`,
+  )
 
   const assetsDir = join(repoRoot, "packages/capacitor-bridge/android/src/main/assets")
   mkdirSync(assetsDir, { recursive: true })
-  // Embedded daemon and scrcpy assets are generated by Gradle when assembling an APK/AAB,
-  // not during Capacitor sync. Clean up legacy staged copies to avoid duplicate asset merges.
   for (const staleAsset of [
     "ubuntu-rootfs.tar.gz",
     "debian-rootfs.tar.gz",
     "deskfleet-daemon-linux-arm64.tar.gz",
     "deskfleet-daemon-linux-arm64.tgz",
     "scrcpy-server.jar",
+    "unkernel.wasm",
+    "debian.erofs",
   ]) {
     rmSync(join(assetsDir, staleAsset), { force: true })
   }

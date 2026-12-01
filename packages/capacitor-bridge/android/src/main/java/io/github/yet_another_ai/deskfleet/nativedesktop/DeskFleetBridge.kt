@@ -8,7 +8,6 @@ import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.ConnectivityManager
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -29,7 +28,6 @@ import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
 import com.getcapacitor.annotation.Permission
 import com.getcapacitor.annotation.PermissionCallback
-import java.io.File
 import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -47,8 +45,9 @@ class DeskFleetBridge : Plugin() {
     private var speechInput: SpeechInput? = null
     private var nativeFiles: NativeFilesBridge? = null
     private var firebaseTelemetry: FirebaseTelemetryBridge? = null
-    private var prootDaemon: ProotDaemonManager? = null
     private var stopWirelessAdbListener: (() -> Unit)? = null
+    private var stopDaemonLogListener: (() -> Unit)? = null
+    private var stopDaemonStateListener: (() -> Unit)? = null
     private val portsExecutor = Executors.newCachedThreadPool()
     private val portsLock = Any()
     @Volatile private var portsInitialized = false
@@ -59,35 +58,56 @@ class DeskFleetBridge : Plugin() {
         stopWirelessAdbListener = WirelessAdbController.get(context.applicationContext).addStateListener { state ->
             notifyListeners("wirelessAdbState", JSObject(state.toJson().toString()))
         }
-        if (ProotDaemonManager.hasSavedRegistrations(context.filesDir) && !LocalDaemonService.isActive) {
-            runCatching { LocalDaemonService.start(context) }
+        val host = daemon()
+        stopDaemonLogListener?.invoke()
+        stopDaemonLogListener = host.addLogListener { chunk ->
+            notifyListeners("localDaemonLog", JSObject().put("chunk", chunk))
         }
+        stopDaemonStateListener?.invoke()
+        stopDaemonStateListener = host.addStateListener { stateJson ->
+            notifyListeners("localDaemonState", JSObject(stateJson))
+        }
+        host.autoStartIfEnabled()
     }
 
     private fun files(): NativeFilesBridge = nativeFiles ?: NativeFilesBridge(context).also { nativeFiles = it }
     private fun telemetry(): FirebaseTelemetryBridge =
         firebaseTelemetry ?: FirebaseTelemetryBridge(context).also { firebaseTelemetry = it }
 
-    private fun daemon(): ProotDaemonManager = prootDaemon ?: run {
-        val packageInfo = context.packageManager.getPackageInfo(context.packageName, 0)
-        val versionName = packageInfo.versionName ?: "0.0.0"
-        ProotDaemonManager(
-            filesDir = context.filesDir,
-            cacheDir = File(context.cacheDir, "deskfleet-proot"),
-            nativeLibraryDir = File(context.applicationInfo.nativeLibraryDir),
-            versionName = versionName,
-            fallbackMachineName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android",
-            assetOpener = EmbeddedAssetOpener { name -> runCatching { context.assets.open(name) }.getOrNull() },
-            onLog = { chunk ->
-                notifyListeners("localDaemonLog", JSObject().put("chunk", chunk))
-            },
-        ).also { prootDaemon = it }
+    private fun daemon(): UnkernelDaemonHost = UnkernelDaemonHost.get(context.applicationContext)
+
+    @PluginMethod
+    fun localDaemonState(call: PluginCall) {
+        runCatching { JSObject(daemon().stateJson()) }
+            .fold(call::resolve) { call.reject(it.message ?: "Failed to read local daemon state") }
+    }
+
+    @PluginMethod
+    fun localDaemonSetEnabled(call: PluginCall) {
+        val enabled = call.getBoolean("enabled") ?: return call.reject("Missing enabled flag")
+        Thread {
+            runCatching { JSObject(daemon().setEnabled(enabled)) }
+                .fold(call::resolve) { call.reject(it.message ?: "Failed to update local daemon enabled state") }
+        }.start()
+    }
+
+    @PluginMethod
+    fun localDaemonStart(call: PluginCall) {
+        Thread {
+            runCatching { JSObject(daemon().start(interactive = true)) }
+                .fold(call::resolve) { call.reject(it.message ?: "Failed to start local daemon") }
+        }.start()
+    }
+
+    @PluginMethod
+    fun localDaemonLogs(call: PluginCall) {
+        call.resolve(JSObject().put("output", daemon().recentLogs()))
     }
 
     @PluginMethod
     fun localDaemonStatus(call: PluginCall) {
         Thread {
-            runCatching { JSObject(daemon().status()) }
+            runCatching { JSObject(daemon().statusJson()) }
                 .fold(call::resolve) { call.reject(it.message ?: "Failed to read daemon status") }
         }.start()
     }
@@ -99,13 +119,8 @@ class DeskFleetBridge : Plugin() {
         val teamId = call.getString("teamId")?.takeIf { it.isNotBlank() }
             ?: return call.reject("Missing teamId")
         Thread {
-            runCatching {
-                JSObject(
-                    daemon().prepareEnrollment(serverUrl, teamId) {
-                        LocalDaemonService.start(context)
-                    },
-                )
-            }.fold(call::resolve) { call.reject(it.message ?: "Failed to prepare enrollment") }
+            runCatching { JSObject(daemon().prepareEnrollment(serverUrl, teamId)) }
+                .fold(call::resolve) { call.reject(it.message ?: "Failed to prepare enrollment") }
         }.start()
     }
 
@@ -121,14 +136,8 @@ class DeskFleetBridge : Plugin() {
             ?: return call.reject("Missing token")
         val originId = call.getString("originId")?.takeIf { it.isNotBlank() }
             ?: return call.reject("Missing originId")
-        val credentialsJson = JSObject()
-            .put("machineId", machineId)
-            .put("teamId", teamId)
-            .put("token", token)
-            .put("originId", originId)
-            .toString()
         Thread {
-            runCatching { JSObject(daemon().enroll(serverUrl, credentialsJson)) }
+            runCatching { JSObject(daemon().enroll(serverUrl, machineId, teamId, token, originId)) }
                 .fold(call::resolve) { call.reject(it.message ?: "Failed to enroll daemon") }
         }.start()
     }
@@ -544,6 +553,10 @@ class DeskFleetBridge : Plugin() {
     override fun handleOnDestroy() {
         stopWirelessAdbListener?.invoke()
         stopWirelessAdbListener = null
+        stopDaemonLogListener?.invoke()
+        stopDaemonLogListener = null
+        stopDaemonStateListener?.invoke()
+        stopDaemonStateListener = null
         Handler(Looper.getMainLooper()).post { speechInput?.dispose() }
         nativeFiles?.dispose()
         stopSession()

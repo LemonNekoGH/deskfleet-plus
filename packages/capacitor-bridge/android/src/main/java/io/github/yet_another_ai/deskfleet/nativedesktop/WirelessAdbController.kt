@@ -30,16 +30,12 @@ import java.util.concurrent.TimeUnit
 /**
  * Android runtime coordinator for [WirelessAdbManager]. Bridges NSD wireless ADB
  * discovery, inline RemoteInput pairing notifications, network transitions,
- * and proot ADB execution.
+ * and guest ADB execution inside the embedded unkernel + V8 Linux VM.
  */
 internal class WirelessAdbController private constructor(
     private val appContext: Context,
 ) {
     private val filesDir = appContext.filesDir
-    private val nativeLibraryDir = File(appContext.applicationInfo.nativeLibraryDir)
-    private val baseDir = File(filesDir, "linux")
-    private val adbBin = File(baseDir, "rootfs/usr/bin/adb")
-    private val daemonBin = File(baseDir, "rootfs/opt/deskfleet/deskfleet-daemon")
 
     private val executor = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "deskfleet-wireless-adb").apply { isDaemon = true }
@@ -59,27 +55,15 @@ internal class WirelessAdbController private constructor(
     private val localServicePorts = ConcurrentHashMap<String, Int>()
 
     private val commandRunner: WirelessAdbCommandRunner = object : WirelessAdbCommandRunner {
-        override fun isAdbAvailable(): Boolean = adbBin.exists()
+        override fun isAdbAvailable(): Boolean =
+            runCatching { UnkernelDaemonHost.get(appContext).isAdbAvailable() }.getOrDefault(false)
 
-        override fun runAdb(vararg args: String): ShellResult {
-            val invocation = ProotDaemonManager.buildProotInvocation(
-                nativeLibraryDir = nativeLibraryDir,
-                baseDir = baseDir,
-                commandArgs = listOf("/usr/bin/adb") + args.toList(),
-            )
-            return ProcessProotRunner.run(invocation)
-        }
+        override fun runAdb(vararg args: String): ShellResult =
+            runCatching { UnkernelDaemonHost.get(appContext).runAdb(*args) }
+                .getOrElse { error -> ShellResult(1, "", error.message ?: "Guest ADB command failed") }
 
         override fun refreshDaemonCapabilities() {
-            if (!daemonBin.exists()) return
-            runCatching {
-                val invocation = ProotDaemonManager.buildProotInvocation(
-                    nativeLibraryDir = nativeLibraryDir,
-                    baseDir = baseDir,
-                    commandArgs = listOf("/opt/deskfleet/deskfleet-daemon", "status"),
-                )
-                ProcessProotRunner.run(invocation)
-            }
+            runCatching { UnkernelDaemonHost.get(appContext).refreshCapabilities() }
         }
     }
 

@@ -69,7 +69,7 @@ internal class WirelessAdbManager(
     private val notifier: WirelessAdbNotifier,
     private val sleepMillis: (Long) -> Unit = Thread::sleep,
 ) {
-    private val baseDir = File(filesDir, "linux")
+    private val baseDir = File(filesDir, UnkernelDaemonHost.VM_DIR_NAME)
     private val configFile = File(baseDir, CONFIG_FILENAME)
     private val operationLock = Any()
     private val listeners = CopyOnWriteArrayList<(WirelessAdbState) -> Unit>()
@@ -171,7 +171,7 @@ internal class WirelessAdbManager(
         }
         notifier.showPairingProgress(validPort)
 
-        val result = commandRunner.runAdb("pair", "127.0.0.1:$validPort", cleanCode)
+        val result = commandRunner.runAdb("pair", "$HOST_LOOPBACK:$validPort", cleanCode)
         val combined = listOf(result.stdout, result.stderr)
             .filter { it.isNotBlank() }
             .joinToString("\n")
@@ -220,7 +220,7 @@ internal class WirelessAdbManager(
 
         if (port != null) {
             val validPort = sanitizePort(port)
-            val endpoint = "127.0.0.1:$validPort"
+            val endpoint = "$HOST_LOOPBACK:$validPort"
             updateState {
                 it.copy(
                     phase = WirelessAdbPhase.CONNECTING,
@@ -310,7 +310,7 @@ internal class WirelessAdbManager(
         }
 
         if (connectPort != null) {
-            val tlsEndpoint = "127.0.0.1:$connectPort"
+            val tlsEndpoint = "$HOST_LOOPBACK:$connectPort"
             updateState {
                 it.copy(
                     phase = WirelessAdbPhase.CONNECTING,
@@ -444,7 +444,7 @@ internal class WirelessAdbManager(
         }
         return TcpipUpgradeResult(
             upgraded = false,
-            detail = "Switched adbd to TCP/IP mode, but 127.0.0.1:5555 did not answer; kept $sourceSerial",
+            detail = "Switched adbd to TCP/IP mode, but $TCPIP_ENDPOINT did not answer; kept $sourceSerial",
         )
     }
 
@@ -505,8 +505,10 @@ internal class WirelessAdbManager(
 
     companion object {
         const val CONFIG_FILENAME = "wireless-adb.json"
+        /** unkernel kwnet host-loopback alias (routes guest 10.0.2.2 -> Android host 127.0.0.1). */
+        const val HOST_LOOPBACK = "10.0.2.2"
         const val TCPIP_PORT = 5555
-        const val TCPIP_ENDPOINT = "127.0.0.1:$TCPIP_PORT"
+        const val TCPIP_ENDPOINT = "$HOST_LOOPBACK:$TCPIP_PORT"
         const val SERVICE_TYPE_PAIRING = "_adb-tls-pairing._tcp"
         const val SERVICE_TYPE_CONNECT = "_adb-tls-connect._tcp"
         private const val TCPIP_SWITCH_DELAY_MS = 1_200L

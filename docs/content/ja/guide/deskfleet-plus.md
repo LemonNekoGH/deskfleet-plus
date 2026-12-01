@@ -12,9 +12,9 @@ DeskFleet Plus は、**Android** と **iOS** アプリのサンドボックス�
 | 項目 | アップストリーム DeskFleet（`ai.yetanother.deskfleet`） | DeskFleet Plus（`moe.remon.deskfleet.plus`） |
 | --- | --- | --- |
 | **主な対象** | デスクトップ（macOS / Windows / Linux）、ヘッドレスサーバー、中央サーバー、リモート専用モバイルクライアント | ローカル Linux デーモンを内蔵したモバイルアプリ（Android / iOS） |
-| **Android ローカルデーモン** | 外部の Termux（`proot-distro`）へ手動インストール | 非特権 `proot` + Debian `arm64` サンドボックスを内蔵、`deskfleet-daemon` と `scrcpy-server` 同梱、Wake lock 付きフォアグラウンドサービス＆自動更新 |
-| **Android ワイヤレス ADB** | 手動で `adb pair` / `adb connect` を実行 | ワイヤレスデバッグ自動検出、通知からのペアリングコード入力、TLS 自動再接続、任意の `tcpip 5555` キープアライブ、設定 UI を内蔵 |
-| **iOS ローカルデーモン** | 非対応（クライアント専用） | 純 JIT の V8（`rusty_v8`、iOS 26+ TXM デュアルマッピング）上で `pithings/unkernel`（実行時ダウンロードの `unkernel.wasm` Linux 7.3.4＋`debian.erofs` Debian 13 `aarch64` ユーザーランド＋永続スパース `ext4` ディスク）を実行＋アップストリーム `deskfleet-linux-arm64` デーモン取得、ネイティブ ARM64 ACP エージェント、`StikJIT` ヘルパー、iOS 27+ 端末内 RemotePairing、CoreDevice/ReplayKit リモート画面操作、無音バックグラウンド維持 |
+| **Android ローカルデーモン** | 外部の Termux（`proot-distro`）へ手動インストール | iOS と共通のインプロセス V8 JIT（`rusty_v8`）上で `pithings/unkernel`（実行時ダウンロードの `unkernel.wasm` Linux 7.3.4＋`debian.erofs` Debian 13 `aarch64` ユーザーランド＋永続スパース `ext4` ディスク、APK に GPL/LGPL 非同梱、Phantom Process Killer を回避）を実行、アップストリーム `deskfleet-linux-arm64` デーモン取得、`scrcpy-server` 同梱、Wake lock 付きフォアグラウンドサービス |
+| **Android ワイヤレス ADB** | 手動で `adb pair` / `adb connect` を実行 | ワイヤレスデバッグ自動検出、通知からのペアリングコード入力、TLS 自動再接続、`10.0.2.2` ループバック経由の `tcpip 5555` キープアライブ、設定 UI を内蔵 |
+| **iOS ローカルデーモン** | 非対応（クライアント専用） | 同じ Rust `unkernel + V8` ランタイム＋iOS 26+ TXM デュアルマッピング JIT、ネイティブ ARM64 ACP エージェント、`StikJIT` ヘルパー、iOS 27+ 端末内 RemotePairing、CoreDevice/ReplayKit リモート画面操作、無音バックグラウンド維持 |
 | **モバイル登録・ホスト設定** | 端末登録 UI はデスクトップのみ、モバイルはホスト設定非表示 | **マシンを追加 → このコンピューター** 内にリアルタイムログ表示ターミナルを搭載、モバイルからも **リモートエージェント**・**ワークツリー** 設定を変更可能 |
 | **配布チャネル** | デスクトップインストーラー、DEB/RPM、Nix、AUR、Docker、Google Play、App Store / TestFlight | GitHub Releases の Android APK（およびサイドロード向け iOS IPA） |
 
@@ -41,7 +41,7 @@ DeskFleet Plus は、**Android** と **iOS** アプリのサンドボックス�
 1. **インストール**：[DeskFleet Plus Releases](https://github.com/LemonNekoGH/deskfleet-plus/releases) から署名済み `deskfleet-<version>-android-arm64.apk` をダウンロードしてインストールします（パッケージ名 `moe.remon.deskfleet.plus` のため公式版と共存可能です）。
 2. **サインインと端末登録**：
    - アプリでチームにサインインし、**マシンを追加 → このコンピューター** を開いて登録を確定します。
-   - 組み込みターミナルに進捗が表示され、Debian 13（`trixie`）`arm64` rootfs の取得、同梱の `deskfleet-daemon`・`scrcpy-server` の配置、フォアグラウンドサービスの起動、チーム登録が自動で完了します。
+   - 組み込みターミナルに進捗が表示され、初回起動時に `pithings/unkernel` リリースから Linux 7.3.4 カーネル（`unkernel.wasm`）と Debian 13（`trixie`）`aarch64` ユーザーランド（`debian.erofs`）を SHA-256 検証付きでダウンロードし、4 GiB スパース `ext4` データディスクを初期化して V8 JIT 上で起動（Root・`proot` 不要、子プロセス制限を回避）、アップストリームの `deskfleet-linux-arm64` デーモン取得・`scrcpy-server` 配置・フォアグラウンドサービス起動・チーム登録が自動で完了します。
 3. **バックグラウンド維持**：フォアグラウンド通知を許可し、Android のバッテリー最適化から DeskFleet Plus を除外してください。
 4. **ワイヤレス ADB の設定（任意・リモート画面操作向け）**：
    - Android 設定で **開発者向けオプション → ワイヤレスデバッグ** を有効にします。
@@ -63,4 +63,4 @@ DeskFleet Plus は、**Android** と **iOS** アプリのサンドボックス�
 
 ## サードパーティコンポーネントとライセンス
 
-Android / iOS に同梱・利用されるサードパーティコンポーネント（`proot`、`libtalloc`、`libandroid-shmem`、`scrcpy-server`、`rusty_v8`/V8、`pithings/unkernel`、`StikJIT`、`rppairing`/`idevice`）のソースおよびライセンスは [`THIRD_PARTY_NOTICES.md`](https://github.com/LemonNekoGH/deskfleet-plus/blob/main/THIRD_PARTY_NOTICES.md) を参照してください。
+Android / iOS に同梱・利用されるサードパーティコンポーネント（`rusty_v8`/V8、`pithings/unkernel` MIT JS SDK、`takanawa`、`scrcpy-server`、`StikJIT`、`rppairing`/`idevice`）のソースおよびライセンスは [`THIRD_PARTY_NOTICES.md`](https://github.com/LemonNekoGH/deskfleet-plus/blob/main/THIRD_PARTY_NOTICES.md) を参照してください。

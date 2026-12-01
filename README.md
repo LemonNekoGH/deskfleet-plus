@@ -27,9 +27,9 @@ Upstream DeskFleet treats mobile apps (Android / iOS) as remote clients: enrolli
 | Area | Upstream DeskFleet (`ai.yetanother.deskfleet`) | DeskFleet Plus (`moe.remon.deskfleet.plus`) |
 | --- | --- | --- |
 | **Primary focus** | Desktop apps (macOS / Windows / Linux), headless daemons, central server, and remote-only mobile clients | Mobile apps (Android & iOS) with built-in local Linux daemons |
-| **Android local daemon** | Manual setup inside external Termux (`proot-distro`) | Built-in unprivileged `proot` + Debian `arm64` sandbox, bundled `deskfleet-daemon` & `scrcpy-server`, foreground wake-lock service, auto-upgrade on app update |
-| **Android Wireless ADB** | Manual `adb` CLI setup | Built-in Wireless ADB auto-discovery, notification pairing-code reply, TLS reconnect, optional `tcpip 5555` keep-alive, and Settings UI |
-| **iOS local daemon** | Not supported (remote client only) | Embedded pure-JIT V8 (`rusty_v8`, iOS 26+ TXM dual-mapping) hosting `pithings/unkernel` (Linux 7.3.4 + Debian 13 `arm64` userland + persistent sparse `ext4` data disk), native `arm64` ACP agents, `DeskFleetJITHelper` (`StikJIT`) + iOS 27+ on-device RemotePairing, CoreDevice/ReplayKit screen control, and silent-audio background keep-alive |
+| **Android local daemon** | Manual setup inside external Termux (`proot-distro`) | Unified in-process V8 JIT (`rusty_v8`) hosting `pithings/unkernel` (Linux 7.3.4 + Debian 13 `arm64` userland + persistent sparse `ext4` data disk, zero GPL/LGPL in APK, immune to Phantom Process Killer), on-demand upstream `deskfleet-linux-arm64` daemon, bundled `scrcpy-server`, foreground wake-lock service |
+| **Android Wireless ADB** | Manual `adb` CLI setup | Built-in Wireless ADB auto-discovery, notification pairing-code reply, TLS reconnect, optional `tcpip 5555` keep-alive over `10.0.2.2` loopback routing, and Settings UI |
+| **iOS local daemon** | Not supported (remote client only) | Same Rust `unkernel + V8` runtime with iOS 26+ TXM `RX + vm_remap RW` dual-mapping JIT, native `arm64` ACP agents, `DeskFleetJITHelper` (`StikJIT`) + iOS 27+ on-device RemotePairing, CoreDevice/ReplayKit screen control, and silent-audio background keep-alive |
 | **Mobile enrollment & host settings** | Enrollment UI only on desktop; mobile hides host settings | Live setup terminal inside **Add machine → This computer**, plus CLI-backed **Remote Agents** and **Worktrees** settings on mobile |
 | **CI & Releases** | Desktop installers, DEB/RPM, Nix, AUR, Docker images, Google Play, TestFlight | Mobile-only CI (`preflight` + Android/iOS tests & builds) and GitHub Draft Releases (Android APK + optional signed iOS IPA) |
 
@@ -54,7 +54,7 @@ Full user guides: [English](docs/content/guide/deskfleet-plus.md) · [简体中�
 
 1. Download and install the signed `DeskFleet Plus` APK (`moe.remon.deskfleet.plus`) from [GitHub Releases](https://github.com/LemonNekoGH/deskfleet-plus/releases).
 2. Open the app, sign in, and go to **Add machine → This computer** (live setup progress streams in the embedded terminal).
-3. DeskFleet Plus automatically provisions a Debian `arm64` `proot` container, installs the bundled `deskfleet-daemon` and `scrcpy-server`, starts the foreground daemon service, and enrolls the device with your Team.
+3. On first run, DeskFleet Plus downloads the pinned Linux 7.3.4 kernel (`unkernel.wasm`) and Debian 13 `arm64` `erofs` distro image (`debian.erofs`) with SHA-256 verification, boots `unkernel` on embedded V8 JIT with a persistent sparse `ext4` data disk (no root, no `proot`, no child-process kills), fetches upstream's `deskfleet-linux-arm64` daemon, stages `scrcpy-server`, starts the foreground wake-lock service, and enrolls with your Team.
 4. *(Optional)* Open **Settings → Wireless ADB** to pair local wireless debugging (via notification or port + code) and enable `tcpip 5555` keep-alive for remote screen control.
 5. Configure **Remote Agents** and **Worktrees** directly in **Settings**.
 
@@ -98,4 +98,4 @@ For full product overview, desktop installers (macOS / Windows / Linux), headles
 
 ## License & Third-Party Notices
 
-DeskFleet Plus is licensed under the [Apache-2.0 License](LICENSE). Bundled Android and iOS runtime components (`proot`, `libtalloc`, `libandroid-shmem`, `scrcpy-server`, `rusty_v8`/V8, `pithings/unkernel` MIT JS SDK, `StikJIT`, and `rppairing`/`idevice`) and their licenses are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+DeskFleet Plus is licensed under the [Apache-2.0 License](LICENSE). Bundled Android and iOS runtime components (`rusty_v8`/V8, `pithings/unkernel` MIT JS SDK, `takanawa`, `scrcpy-server`, `StikJIT`, and `rppairing`/`idevice`) and their licenses are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

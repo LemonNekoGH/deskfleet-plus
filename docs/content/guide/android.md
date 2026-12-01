@@ -78,15 +78,15 @@ The Android and Web clients do not show desktop host settings for a Termux daemo
 
 Run `./deskfleet-daemon settings --help` or see [Configure host settings](./getting-started#configure-host-settings) for all keys.
 
-## Unofficial: Embedded container (`DeskFleet Plus`)
+## Unofficial: Embedded Linux runtime (`DeskFleet Plus`)
 
 > [!NOTE]
 > **Unofficial third-party distribution:**
 > - [`LemonNekoGH/deskfleet-plus`](https://github.com/LemonNekoGH/deskfleet-plus) (`DeskFleet Plus`, package `moe.remon.deskfleet.plus`) is an **unofficial third-party fork** and has **no affiliation with, maintenance by, or endorsement from the official DeskFleet project or `deskfleet.org`**.
-> - It bundles Termux's unprivileged `proot` runtime inside the app sandbox so you do not need root access or a separate Termux installation. Review third-party binaries and keep backups of important workspace data; `deskfleet.org` is not responsible for issues caused by third-party builds.
+> - It embeds a unified in-process V8 JIT + `pithings/unkernel` Linux runtime inside the app sandbox so you do not need root access, `proot`, or a separate Termux installation (and avoids Android Phantom Process Killer child-process limits). Review third-party binaries and keep backups of important workspace data; `deskfleet.org` is not responsible for issues caused by third-party builds.
 
 1. Install the third-party **`DeskFleet Plus`** APK (`moe.remon.deskfleet.plus`, separate from the official `ai.yetanother.deskfleet` app).
 2. Sign in inside the app, open **Add machine → This computer**, and confirm enrollment.
-3. The app automatically initializes a Debian `arm64` `proot` container inside its private sandbox, installs the bundled `deskfleet-daemon` and `scrcpy-server`, runs the daemon in a foreground service with wake lock, and enrolls the device with your Team without root or manual CLI steps.
+3. On first run, the app automatically downloads the pinned Linux 7.3.4 kernel (`unkernel.wasm`) and Debian 13 `arm64` `erofs` userland (`debian.erofs`) with SHA-256 verification, initializes a persistent sparse `ext4` disk, fetches upstream's `deskfleet-linux-arm64` daemon, stages `scrcpy-server`, runs the daemon in a foreground service with wake lock, and enrolls the device with your Team without root or manual CLI steps.
 
 For the full comparison with upstream, Android Wireless ADB setup, and iOS embedded Linux VM instructions, see [DeskFleet Plus (Mobile Local Daemon)](./deskfleet-plus).

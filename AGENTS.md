@@ -15,23 +15,32 @@ changing mobile daemon runtimes, mobile CI/release workflows, or syncing upstrea
   keeping desktop, central backend, and wire protocol aligned with upstream.
 - **Mobile runtime ownership**:
   - **Shared Capacitor bridge & UI**: `packages/capacitor-bridge/src/local-daemon.ts`
-    and `wireless-adb.ts` expose unified local enrollment, streaming setup logs, CLI-backed
-    host settings (`deskfleet-daemon settings`), and Wireless ADB APIs to `apps/web` and
-    `packages/components`.
-  - **Android**: `packages/capacitor-bridge/android/` (`ProotDaemonManager.kt`,
-    `LocalDaemonService.kt`, `WirelessAdbManager.kt`, `WirelessAdbController.kt`) plus
-    `scripts/build-android-viewer.ts` bundle unprivileged Termux `proot`, `scrcpy-server`,
-    and upstream's `deskfleet-daemon` `linux-arm64` binary.
+    and `wireless-adb.ts` expose unified local enrollment, local daemon lifecycle controls,
+    streaming setup logs, CLI-backed host settings (`deskfleet-daemon settings`), and
+    Wireless ADB APIs to `apps/web` and `packages/components`.
+  - **Shared embedded Linux runtime (`unkernel-v8`)**: `packages/capacitor-bridge/unkernel-v8/`
+    (excluded from root `Cargo.toml`) owns the unified Rust V8 + `pithings/unkernel` runtime,
+    resumable SHA-256 asset downloads via `yet-another-ai/takanawa`, `AF_VSOCK` `kwtty` exec
+    channel, host-loopback socket stack (`10.0.2.2 -> 127.0.0.1`), sparse `ext4` data disk,
+    lifecycle state machine, and daemon orchestration commands. Both Android (`libdeskfleet_unkernel_v8.so`
+    via JNI) and iOS (`UnkernelV8Runtime.xcframework` via C FFI) embed the MIT `unkernel` JS SDK
+    at build time (`scripts/unkernel-v8-common.ts` + `build.rs`), download `unkernel.wasm`
+    (Linux 7.3.4) and `debian.erofs` (`aarch64` userland) on-device with SHA-256 verification
+    (100% zero GPL/LGPL in APK and IPA), and fetch upstream's native `deskfleet-linux-arm64.tar.gz`
+    daemon inside the guest.
+  - **Android**: `packages/capacitor-bridge/android/` (`UnkernelDaemonHost.kt`,
+    `UnkernelV8Native.kt`, `LocalDaemonService.kt`, `WirelessAdbManager.kt`,
+    `WirelessAdbController.kt`), `scripts/build-android-viewer.ts`, and
+    `scripts/build-android-v8.ts` / `.github/workflows/android-v8.yml` run standard unpatched
+    V8 JIT inside the app process (no Phantom Process Killer child processes, no `proot`, no
+    StikJIT), bundle `scrcpy-server.jar`, and route guest `adb` to host wireless debugging
+    over `10.0.2.2`.
   - **iOS**: `packages/capacitor-bridge/ios/` (`UnkernelDaemonManager.swift`,
-    `UnkernelAssetDownloader.swift`, `UnkernelExecChannel.swift`, `UnkernelHostBridge.c`,
-    `UnkernelOnDevicePairing.swift`, `rppairing/`, `unkernel-v8/`),
+    `UnkernelHostBridge.c`, `UnkernelOnDevicePairing.swift`, `rppairing/`),
     `apps/web/ios/App/DeskFleetJITHelper/`, `scripts/build-ios-viewer.ts`, and
-    `scripts/build-ios-v8-txm.ts` / `.github/workflows/ios-v8-txm.yml` run an
-    embedded pure-JIT V8 (`rusty_v8` patched for iOS 26+ TXM `RX + vm_remap RW` dual-mapping)
-    hosting `pithings/unkernel` (MIT JS SDK generated at build time; `unkernel.wasm` Linux 7.3.4
-    + `debian.erofs` `aarch64` userland downloaded on-device with SHA-256 verification +
-    persistent sparse `ext4` data disk) with upstream's native `deskfleet-linux-arm64.tar.gz`
-    daemon binary.
+    `scripts/build-ios-v8-txm.ts` / `.github/workflows/ios-v8-txm.yml` run the same Rust runtime
+    against TXM-patched `rusty_v8` (`RX + vm_remap RW` dual-mapping) with on-device JIT/RemotePairing
+    and CoreDevice/ReplayKit screen control.
 - **Mobile-only CI & releases**: `.github/workflows/ci.yml`, `test.yml`, `build.yml`, and
   `publish.yml` are intentionally pruned to `preflight` + Android/iOS tests, mobile builds,
   and GitHub Draft Releases (Android APK + optional signed iOS IPA). Desktop installers,
@@ -57,8 +66,8 @@ changing mobile daemon runtimes, mobile CI/release workflows, or syncing upstrea
     (only port shared tooling/Android/iOS improvements from upstream CI changes).
   - **Always preserve during conflicts**: `moe.remon.deskfleet.plus` /
     `group.moe.remon.deskfleet.plus` / `DeskFleet Plus` branding, default mobile server URL
-    (`https://deskfleet.yetanother.ai`), `Cargo.toml` `exclude` for `rppairing`,
-    `linux/riscv64` Box64 agent adaptations, embedded Android/iOS daemon & Wireless ADB code,
+    (`https://deskfleet.yetanother.ai`), `Cargo.toml` `exclude` for `rppairing` and `unkernel-v8`,
+    embedded Android/iOS `unkernel-v8` daemon & Wireless ADB code,
     mobile local-daemon UI hooks, `THIRD_PARTY_NOTICES.md`, and DeskFleet Plus docs.
   - **Keep diffs outside fork-owned files minimal**: accept upstream changes directly for
     `apps/server`, `apps/desktop`, `crates`, `packages/protocol`, `packages/mcp`, `specs`,

@@ -49,13 +49,13 @@ class WirelessAdbManagerTest {
             * daemon started successfully
             List of devices attached
             10.100.0.246:38407    offline
-            127.0.0.1:5555        device
+            10.0.2.2:5555         device
 
         """.trimIndent()
         assertEquals(
             listOf(
                 AdbDevice("10.100.0.246:38407", "offline"),
-                AdbDevice("127.0.0.1:5555", "device"),
+                AdbDevice("10.0.2.2:5555", "device"),
             ),
             WirelessAdbManager.parseAdbDevices(output),
         )
@@ -72,7 +72,7 @@ class WirelessAdbManagerTest {
     @Test
     fun reconcileDisconnectsStaleOfflineEntriesAndRefreshesCapabilitiesOnce() {
         val commands = mutableListOf<List<String>>()
-        var devices = listOf(AdbDevice("127.0.0.1:38407", "offline"))
+        var devices = listOf(AdbDevice("10.0.2.2:38407", "offline"))
         var refreshes = 0
         val notifier = RecordingNotifier()
 
@@ -97,13 +97,13 @@ class WirelessAdbManagerTest {
                             devices = emptyList()
                             ShellResult(0, "disconnected everything", "")
                         }
-                        list == listOf("connect", "127.0.0.1:5555") -> ShellResult(1, "", "connection refused")
-                        list == listOf("connect", "127.0.0.1:41234") -> {
-                            devices = listOf(AdbDevice("127.0.0.1:41234", "device"))
-                            ShellResult(0, "connected to 127.0.0.1:41234", "")
+                        list == listOf("connect", "10.0.2.2:5555") -> ShellResult(1, "", "connection refused")
+                        list == listOf("connect", "10.0.2.2:41234") -> {
+                            devices = listOf(AdbDevice("10.0.2.2:41234", "device"))
+                            ShellResult(0, "connected to 10.0.2.2:41234", "")
                         }
-                        list == listOf("-s", "127.0.0.1:41234", "get-state") -> {
-                            val online = devices.any { it.serial == "127.0.0.1:41234" && it.state == "device" }
+                        list == listOf("-s", "10.0.2.2:41234", "get-state") -> {
+                            val online = devices.any { it.serial == "10.0.2.2:41234" && it.state == "device" }
                             if (online) ShellResult(0, "device\n", "") else ShellResult(1, "", "offline")
                         }
                         else -> ShellResult(1, "", "unexpected: $list")
@@ -120,14 +120,14 @@ class WirelessAdbManagerTest {
 
         val connected = manager.onConnectServiceFound(41234)
         assertEquals(WirelessAdbPhase.CONNECTED, connected.phase)
-        assertEquals("127.0.0.1:41234", connected.endpoint)
+        assertEquals("10.0.2.2:41234", connected.endpoint)
         assertEquals(false, connected.tcpip5555Active)
         assertEquals(1, refreshes)
         assertTrue(commands.contains(listOf("disconnect")))
 
         val again = manager.reconcile()
         assertEquals(WirelessAdbPhase.CONNECTED, again.phase)
-        assertEquals("127.0.0.1:41234", again.endpoint)
+        assertEquals("10.0.2.2:41234", again.endpoint)
         assertEquals(1, refreshes)
         assertFalse(commands.takeLast(2).contains(listOf("disconnect")))
     }
@@ -157,19 +157,19 @@ class WirelessAdbManagerTest {
                         devices = emptyList()
                         ShellResult(0, "disconnected everything", "")
                     }
-                    list == listOf("connect", "127.0.0.1:5555") -> {
+                    list == listOf("connect", "10.0.2.2:5555") -> {
                         if (tcpip5555Listening) {
-                            devices = listOf(AdbDevice("127.0.0.1:5555", "device"))
-                            ShellResult(0, "connected to 127.0.0.1:5555", "")
+                            devices = listOf(AdbDevice("10.0.2.2:5555", "device"))
+                            ShellResult(0, "connected to 10.0.2.2:5555", "")
                         } else {
-                            ShellResult(0, "failed to connect to '127.0.0.1:5555': Connection refused", "")
+                            ShellResult(0, "failed to connect to '10.0.2.2:5555': Connection refused", "")
                         }
                     }
-                    list == listOf("connect", "127.0.0.1:37890") -> {
-                        devices = listOf(AdbDevice("127.0.0.1:37890", "device"))
-                        ShellResult(0, "connected to 127.0.0.1:37890", "")
+                    list == listOf("connect", "10.0.2.2:37890") -> {
+                        devices = listOf(AdbDevice("10.0.2.2:37890", "device"))
+                        ShellResult(0, "connected to 10.0.2.2:37890", "")
                     }
-                    list == listOf("-s", "127.0.0.1:37890", "tcpip", "5555") -> {
+                    list == listOf("-s", "10.0.2.2:37890", "tcpip", "5555") -> {
                         tcpip5555Listening = true
                         devices = emptyList()
                         ShellResult(0, "restarting in TCP mode port: 5555", "")
@@ -189,11 +189,11 @@ class WirelessAdbManagerTest {
 
         val manager = WirelessAdbManager(tempDir, runner, notifier, sleepMillis = {})
         manager.onConnectServiceFound(37890)
-        assertEquals("127.0.0.1:37890", manager.currentState().endpoint)
+        assertEquals("10.0.2.2:37890", manager.currentState().endpoint)
 
         val upgraded = manager.setKeepAliveTcpip5555(true)
         assertEquals(WirelessAdbPhase.CONNECTED, upgraded.phase)
-        assertEquals("127.0.0.1:5555", upgraded.endpoint)
+        assertEquals("10.0.2.2:5555", upgraded.endpoint)
         assertTrue(upgraded.tcpip5555Active)
         assertTrue(upgraded.keepAliveTcpip5555)
         assertEquals(2, refreshes)
@@ -204,7 +204,7 @@ class WirelessAdbManagerTest {
         assertTrue(restarted.currentState().keepAliveTcpip5555)
         val reconnected = restarted.reconcile()
         assertEquals(WirelessAdbPhase.CONNECTED, reconnected.phase)
-        assertEquals("127.0.0.1:5555", reconnected.endpoint)
+        assertEquals("10.0.2.2:5555", reconnected.endpoint)
         assertTrue(reconnected.tcpip5555Active)
     }
 
@@ -231,15 +231,15 @@ class WirelessAdbManagerTest {
                             devices = emptyList()
                             ShellResult(0, "", "")
                         }
-                        list == listOf("connect", "127.0.0.1:5555") -> ShellResult(1, "", "Connection refused")
-                        list == listOf("connect", "127.0.0.1:40111") -> {
-                            devices = listOf(AdbDevice("127.0.0.1:40111", "device"))
-                            ShellResult(0, "connected to 127.0.0.1:40111", "")
+                        list == listOf("connect", "10.0.2.2:5555") -> ShellResult(1, "", "Connection refused")
+                        list == listOf("connect", "10.0.2.2:40111") -> {
+                            devices = listOf(AdbDevice("10.0.2.2:40111", "device"))
+                            ShellResult(0, "connected to 10.0.2.2:40111", "")
                         }
-                        list == listOf("-s", "127.0.0.1:40111", "tcpip", "5555") -> {
+                        list == listOf("-s", "10.0.2.2:40111", "tcpip", "5555") -> {
                             ShellResult(1, "", "error: closed")
                         }
-                        list == listOf("-s", "127.0.0.1:40111", "get-state") -> ShellResult(0, "device\n", "")
+                        list == listOf("-s", "10.0.2.2:40111", "get-state") -> ShellResult(0, "device\n", "")
                         else -> ShellResult(1, "", "unexpected: $list")
                     }
                 }
@@ -253,7 +253,7 @@ class WirelessAdbManagerTest {
         manager.setKeepAliveTcpip5555(true)
         val state = manager.onConnectServiceFound(40111)
         assertEquals(WirelessAdbPhase.CONNECTED, state.phase)
-        assertEquals("127.0.0.1:40111", state.endpoint)
+        assertEquals("10.0.2.2:40111", state.endpoint)
         assertFalse(state.tcpip5555Active)
         assertTrue(state.detail.orEmpty().contains("adb tcpip 5555 failed"))
     }
@@ -271,12 +271,12 @@ class WirelessAdbManagerTest {
                 override fun runAdb(vararg args: String): ShellResult {
                     val list = args.toList()
                     return when {
-                        list == listOf("pair", "127.0.0.1:37123", "111222") -> {
+                        list == listOf("pair", "10.0.2.2:37123", "111222") -> {
                             ShellResult(0, "Failed: Wrong password 111222", "")
                         }
-                        list == listOf("pair", "127.0.0.1:37123", "482910") -> {
+                        list == listOf("pair", "10.0.2.2:37123", "482910") -> {
                             paired = true
-                            ShellResult(0, "Successfully paired to 127.0.0.1:37123", "")
+                            ShellResult(0, "Successfully paired to 10.0.2.2:37123", "")
                         }
                         list == listOf("devices") -> ShellResult(
                             0,
@@ -290,15 +290,15 @@ class WirelessAdbManagerTest {
                             devices = emptyList()
                             ShellResult(0, "", "")
                         }
-                        list == listOf("connect", "127.0.0.1:5555") -> {
+                        list == listOf("connect", "10.0.2.2:5555") -> {
                             if (paired) {
-                                devices = listOf(AdbDevice("127.0.0.1:5555", "device"))
-                                ShellResult(0, "connected to 127.0.0.1:5555", "")
+                                devices = listOf(AdbDevice("10.0.2.2:5555", "device"))
+                                ShellResult(0, "connected to 10.0.2.2:5555", "")
                             } else {
                                 ShellResult(1, "", "refused")
                             }
                         }
-                        list == listOf("-s", "127.0.0.1:5555", "get-state") -> ShellResult(0, "device\n", "")
+                        list == listOf("-s", "10.0.2.2:5555", "get-state") -> ShellResult(0, "device\n", "")
                         else -> ShellResult(1, "", "unexpected: $list")
                     }
                 }
@@ -325,10 +325,10 @@ class WirelessAdbManagerTest {
 
         val ok = manager.pair(37123, "482 910")
         assertEquals(WirelessAdbPhase.CONNECTED, ok.phase)
-        assertEquals("127.0.0.1:5555", ok.endpoint)
+        assertEquals("10.0.2.2:5555", ok.endpoint)
         assertFalse(ok.pairingDiscoveryActive)
         assertNull(ok.pairingPort)
-        assertTrue(notifier.events.contains("succeeded:127.0.0.1:5555"))
+        assertTrue(notifier.events.contains("succeeded:10.0.2.2:5555"))
     }
 
     @Test

@@ -78,15 +78,15 @@ Android アプリと Web クライアントには Termux デーモン向けの�
 
 全キーは `./deskfleet-daemon settings --help` または [ホスト設定を構成する](./getting-started#ホスト設定を構成する) を参照してください。
 
-## 非公式配布版：内蔵コンテナ（`DeskFleet Plus`）
+## 非公式配布版：内蔵 Linux ランタイム（`DeskFleet Plus`）
 
 > [!NOTE]
 > **非公式のサードパーティ製ビルドに関する注意：**
 > - [`LemonNekoGH/deskfleet-plus`](https://github.com/LemonNekoGH/deskfleet-plus)（**`DeskFleet Plus`**、パッケージ名 `moe.remon.deskfleet.plus`）は**非公式のサードパーティ製フォーク**であり、**公式の DeskFleet プロジェクトおよび `deskfleet.org` とは一切関係がなく、公式サポート・保証の対象外です**。
-> - Termux の非特権 `proot` ランタイムをアプリ自身のサンドボックス内に組み込んでいるため、Root 権限や別途 Termux をインストールすることなく動作します。サードパーティ製ビルドの利用にあたってはワークスペースのバックアップを保ち、自己責任でご利用ください。
+> - アプリプロセス内に統一された V8 JIT + `pithings/unkernel` Linux ランタイムを組み込んでいるため、Root 権限や `proot`、別途 Termux をインストールすることなく動作し、Android の Phantom Process Killer による子プロセス制限も回避できます。サードパーティ製ビルドの利用にあたってはワークスペースのバックアップを保ち、自己責任でご利用ください。
 
 1. サードパーティ製の **`DeskFleet Plus`** APK（`moe.remon.deskfleet.plus`、公式版 `ai.yetanother.deskfleet` とは別アプリ）をインストールします。
 2. アプリにログインし、**マシンを追加 → このコンピューター** を開いて登録を確定します。
-3. アプリのプライベートサンドボックス内に Debian `arm64` `proot` コンテナを自動構築し、同梱の `deskfleet-daemon` と `scrcpy-server` を配置して Wake lock 付きのフォアグラウンドサービスとして起動したうえでチーム登録まで自動的に完了します（Root や手動のコマンド操作は不要です）。
+3. 初回起動時に SHA-256 検証済みの Linux 7.3.4 カーネル（`unkernel.wasm`）と Debian 13 `arm64` ユーザーランド（`debian.erofs`）を自動ダウンロードし、永続スパース `ext4` ディスクを初期化してアップストリームの `deskfleet-linux-arm64` デーモンを取得、`scrcpy-server` を配置したうえで Wake lock 付きのフォアグラウンドサービスとしてチーム登録まで自動的に完了します（Root や手動のコマンド操作は不要です）。
 
 アップストリームとの詳細な比較、Android ワイヤレス ADB 設定、および iOS 内蔵 Linux VM の手順については、[DeskFleet Plus（モバイル内蔵デーモン）](./deskfleet-plus) を参照してください。

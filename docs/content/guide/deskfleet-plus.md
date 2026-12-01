@@ -12,9 +12,9 @@ DeskFleet Plus uses the same wire protocol, backend API, and UI as upstream Desk
 | Capability | Upstream DeskFleet | DeskFleet Plus |
 | --- | --- | --- |
 | **App / Bundle ID** | `ai.yetanother.deskfleet` | `moe.remon.deskfleet.plus` (can be installed alongside upstream) |
-| **Android local daemon** | Manual installation in external Termux (`proot-distro`) | Built-in unprivileged `proot` + Debian `arm64` sandbox, bundled `deskfleet-daemon` & `scrcpy-server`, foreground wake-lock service, auto-upgrade |
-| **Android Wireless ADB** | Manual `adb pair` / `adb connect` in shell | Built-in Wireless ADB auto-discovery, notification pairing-code input, TLS reconnect, optional `tcpip 5555` keep-alive, and Settings UI |
-| **iOS local daemon** | Not supported (client only) | Embedded pure-JIT V8 (`rusty_v8`, iOS 26+ TXM dual-mapping) hosting `pithings/unkernel` (runtime-downloaded `unkernel.wasm` Linux 7.3.4 + `debian.erofs` Debian 13 `aarch64` userland + persistent sparse `ext4` data disk) + upstream `deskfleet-linux-arm64` daemon, native ARM64 ACP agents, `StikJIT` helper, iOS 27+ on-device RemotePairing, CoreDevice/ReplayKit remote screen control, and background audio keep-alive |
+| **Android local daemon** | Manual installation in external Termux (`proot-distro`) | Unified in-process V8 JIT (`rusty_v8`) hosting `pithings/unkernel` (runtime-downloaded `unkernel.wasm` Linux 7.3.4 + `debian.erofs` Debian 13 `aarch64` userland + persistent sparse `ext4` data disk, zero GPL/LGPL in APK, immune to Phantom Process Killer), on-demand upstream `deskfleet-linux-arm64` daemon, bundled `scrcpy-server`, foreground wake-lock service |
+| **Android Wireless ADB** | Manual `adb pair` / `adb connect` in shell | Built-in Wireless ADB auto-discovery, notification pairing-code input, TLS reconnect, optional `tcpip 5555` keep-alive over `10.0.2.2` loopback routing, and Settings UI |
+| **iOS local daemon** | Not supported (client only) | Same Rust `unkernel + V8` runtime with iOS 26+ TXM dual-mapping JIT, native ARM64 ACP agents, `StikJIT` helper, iOS 27+ on-device RemotePairing, CoreDevice/ReplayKit remote screen control, and background audio keep-alive |
 | **Mobile enrollment & host settings** | Enrollment UI on desktop; mobile hides host settings | Embedded streaming setup terminal in **Add machine → This computer**, plus **Remote Agents** and **Worktrees** host settings on mobile |
 | **Distribution** | Desktop installers, DEB/RPM, Nix, AUR, Docker, Google Play, App Store / TestFlight | GitHub Releases for Android APK (and iOS IPA for sideloading) |
 
@@ -42,7 +42,7 @@ Both apps connect to `https://deskfleet.yetanother.ai` by default (or your own s
 2. **Sign in and enroll this device**:
    - Open DeskFleet Plus and sign in to your Team.
    - Open **Add machine → This computer**, enter a machine name, and confirm.
-   - Watch progress in the embedded setup terminal: the app automatically downloads the Debian 13 (`trixie`) `arm64` rootfs into its private sandbox, deploys the bundled `deskfleet-daemon` and `scrcpy-server`, starts the foreground daemon service with wake lock, and completes enrollment.
+   - Watch progress in the embedded setup terminal: on first run, the app downloads the Linux 7.3.4 guest kernel (`unkernel.wasm`) and read-only Debian 13 (`trixie`) `aarch64` `debian.erofs` userland from `pithings/unkernel` releases (with SHA-256 verification), initializes a 4 GiB sparse persistent `ext4` data disk, boots `unkernel` in-process on V8 JIT (no root, no `proot`, no child-process kills), fetches upstream's `deskfleet-linux-arm64` daemon, stages `scrcpy-server`, starts the foreground daemon service with wake lock, and completes enrollment.
 3. **Keep running in the background**: Allow notifications (for the foreground service) and disable aggressive battery optimization for DeskFleet Plus so Android does not kill the local daemon.
 4. **Enable Wireless ADB (optional, for remote screen control)**:
    - Enable **Developer options → Wireless debugging** in Android Settings.
@@ -71,4 +71,4 @@ Both apps connect to `https://deskfleet.yetanother.ai` by default (or your own s
 
 ## Third-Party Components & Licenses
 
-All bundled Android and iOS runtime components (`proot`, `libtalloc`, `libandroid-shmem`, `scrcpy-server`, `rusty_v8`/V8, `pithings/unkernel`, `StikJIT`, and `rppairing`/`idevice`) are documented with source URLs and licenses in [`THIRD_PARTY_NOTICES.md`](https://github.com/LemonNekoGH/deskfleet-plus/blob/main/THIRD_PARTY_NOTICES.md).
+All bundled Android and iOS runtime components (`rusty_v8`/V8, `pithings/unkernel` MIT JS SDK, `takanawa`, `scrcpy-server`, `StikJIT`, and `rppairing`/`idevice`) are documented with source URLs and licenses in [`THIRD_PARTY_NOTICES.md`](https://github.com/LemonNekoGH/deskfleet-plus/blob/main/THIRD_PARTY_NOTICES.md).
