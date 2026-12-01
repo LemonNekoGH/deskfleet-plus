@@ -2,7 +2,7 @@
 // Reproducibly builds the standard (unpatched, JIT-enabled) `librusty_v8.a` and `src_binding.rs`
 // archive for `aarch64-linux-android` from upstream `denoland/rusty_v8`.
 import { execFileSync } from "node:child_process"
-import { existsSync, mkdirSync, readdirSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { findNdkRoot, MIN_ANDROID_API } from "./build-android-viewer.ts"
 import {
@@ -17,11 +17,40 @@ export { ANDROID_V8_ARCHIVE_FILENAME, RUSTY_V8_TAG, RUSTY_V8_VERSION }
 
 export const ANDROID_V8_EXTRA_GN_ARGS = [
   "treat_warnings_as_errors=false",
+  `android_ndk_api_level=${MIN_ANDROID_API}`,
   "v8_enable_lite_mode=false",
   "v8_jitless=false",
   "v8_enable_webassembly=true",
   "v8_enable_temporal_support=false",
 ].join(" ")
+
+/**
+ * Upstream `rusty_v8` v152.2.0 extracts Android NDK r26c to `third_party/android_ndk`
+ * and ships an empty `build/config/gclient_args.gni`, while Chromium 152's Android GN
+ * config expects `//third_party/android_toolchain/ndk` and `android_ndk_version`.
+ */
+export function prepareAndroidNdkGnCompat(rustyV8Dir: string): void {
+  const gclientArgsPath = join(rustyV8Dir, "build/config/gclient_args.gni")
+  const existingArgs = existsSync(gclientArgsPath) ? readFileSync(gclientArgsPath, "utf8") : ""
+  if (!/\bandroid_ndk_version\s*=/.test(existingArgs)) {
+    const prefix = existingArgs.length > 0 && !existingArgs.endsWith("\n") ? "\n" : ""
+    writeFileSync(gclientArgsPath, `${existingArgs}${prefix}android_ndk_version = "r26c"\n`, "utf8")
+  }
+
+  const toolchainDir = join(rustyV8Dir, "third_party/android_toolchain")
+  mkdirSync(toolchainDir, { recursive: true })
+  const ndkLink = join(toolchainDir, "ndk")
+  let linkExists = false
+  try {
+    lstatSync(ndkLink)
+    linkExists = true
+  } catch {
+    linkExists = false
+  }
+  if (!linkExists) {
+    symlinkSync("../android_ndk", ndkLink)
+  }
+}
 
 function run(cmd: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv = process.env): void {
   execFileSync(cmd, [...args], { cwd, env, stdio: "inherit" })
@@ -47,10 +76,31 @@ export function ensureRustyV8Checkout(workDir: string): string {
 export function androidV8CargoEnv(
   baseEnv: NodeJS.ProcessEnv,
   ndkRoot?: string,
+  rustyV8Dir?: string,
 ): NodeJS.ProcessEnv {
   const extra: Record<string, string> = {
     V8_FROM_SOURCE: "1",
     EXTRA_GN_ARGS: ANDROID_V8_EXTRA_GN_ARGS,
+  }
+  if (rustyV8Dir) {
+    if (!baseEnv.LIBCLANG_PATH) {
+      extra.LIBCLANG_PATH = join(rustyV8Dir, "third_party/rust-toolchain/lib")
+    }
+    if (!baseEnv.BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android && !baseEnv.BINDGEN_EXTRA_CLANG_ARGS) {
+      const androidSysroot = join(
+        rustyV8Dir,
+        "third_party/android_ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot",
+      )
+      const clangResourceDir = join(
+        rustyV8Dir,
+        "target/aarch64-linux-android/release/clang/lib/clang/23",
+      )
+      extra.BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android = [
+        `--sysroot=${androidSysroot}`,
+        `--target=aarch64-linux-android${MIN_ANDROID_API}`,
+        `-resource-dir=${clangResourceDir}`,
+      ].join(" ")
+    }
   }
   if (ndkRoot) {
     const prebuiltDir = join(ndkRoot, "toolchains/llvm/prebuilt")
@@ -98,6 +148,7 @@ if (import.meta.main) {
 
   run("rustup", ["target", "add", "aarch64-linux-android"], repoRoot)
   const rustyV8Dir = ensureRustyV8Checkout(workDir)
+  prepareAndroidNdkGnCompat(rustyV8Dir)
 
   // rusty_v8/build.rs sets `use_sysroot=true` for Android cross-compilation but only auto-installs
   // the host amd64 sysroot when target_arch == x86_64. Install it eagerly for host snapshot tools.
@@ -117,7 +168,7 @@ if (import.meta.main) {
     "cargo",
     ["build", "--release", "--target", "aarch64-linux-android"],
     rustyV8Dir,
-    androidV8CargoEnv(process.env, ndkRoot),
+    androidV8CargoEnv(process.env, ndkRoot, rustyV8Dir),
   )
 
   const gnOut = join(rustyV8Dir, "target/aarch64-linux-android/release/gn_out")

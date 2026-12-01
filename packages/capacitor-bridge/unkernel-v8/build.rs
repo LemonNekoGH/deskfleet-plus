@@ -7,6 +7,27 @@ fn main() {
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
         println!("cargo:rustc-link-lib=log");
+        // V8's ARM64 JIT calls compiler-rt's `__clear_cache` for instruction cache
+        // invalidation, which Rust's `compiler_builtins` does not export. Link the
+        // NDK's `libclang_rt.builtins-aarch64-android.a` explicitly so `dlopen` has
+        // zero undefined symbols.
+        if let Some(cc) = env::var_os("CC_aarch64_linux_android")
+            .or_else(|| env::var_os("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"))
+            && let Ok(output) = std::process::Command::new(&cc)
+                .arg("-print-libgcc-file-name")
+                .output()
+            && output.status.success()
+        {
+            let lib_path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+            if let (Some(parent), Some(stem)) = (
+                lib_path.parent(),
+                lib_path.file_stem().and_then(|s| s.to_str()),
+            ) && let Some(lib_name) = stem.strip_prefix("lib")
+            {
+                println!("cargo:rustc-link-search=native={}", parent.display());
+                println!("cargo:rustc-link-lib=static={lib_name}");
+            }
+        }
     }
 
     // Host unit tests and iOS Simulator builds can disable `v8-runtime` and run

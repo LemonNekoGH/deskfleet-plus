@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
@@ -8,6 +8,7 @@ import {
   ANDROID_V8_EXTRA_GN_ARGS,
   androidV8CargoEnv,
   packageAndroidV8Archive,
+  prepareAndroidNdkGnCompat,
   RUSTY_V8_VERSION,
 } from "./build-android-v8.ts"
 
@@ -30,11 +31,33 @@ test("androidV8CargoEnv sets V8_FROM_SOURCE and wires NDK clang when present", c
   const clang = join(binDir, "aarch64-linux-android34-clang")
   writeFileSync(clang, "#!/bin/sh\n")
 
-  const env = androidV8CargoEnv({}, root)
+  const env = androidV8CargoEnv({}, root, "/tmp/fake-rusty-v8")
   assert.equal(env.V8_FROM_SOURCE, "1")
   assert.equal(env.EXTRA_GN_ARGS, ANDROID_V8_EXTRA_GN_ARGS)
   assert.equal(env.CC_aarch64_linux_android, clang)
   assert.equal(env.CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER, clang)
+  assert.equal(env.LIBCLANG_PATH, "/tmp/fake-rusty-v8/third_party/rust-toolchain/lib")
+  assert.match(env.BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android ?? "", /--sysroot=/)
+  assert.match(env.BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android ?? "", /-resource-dir=/)
+})
+
+test("prepareAndroidNdkGnCompat populates gclient_args.gni and android_toolchain symlink", context => {
+  const workDir = mkdtempSync(join(tmpdir(), "deskfleet-android-v8-ndk-compat-"))
+  context.after(() => rmSync(workDir, { recursive: true, force: true }))
+  mkdirSync(join(workDir, "build/config"), { recursive: true })
+  writeFileSync(join(workDir, "build/config/gclient_args.gni"), "")
+
+  prepareAndroidNdkGnCompat(workDir)
+  assert.match(
+    readFileSync(join(workDir, "build/config/gclient_args.gni"), "utf8"),
+    /android_ndk_version = "r26c"/,
+  )
+  const linkPath = join(workDir, "third_party/android_toolchain/ndk")
+  assert.equal(lstatSync(linkPath).isSymbolicLink(), true)
+  assert.equal(readlinkSync(linkPath), "../android_ndk")
+
+  // Idempotent on second call.
+  prepareAndroidNdkGnCompat(workDir)
 })
 
 test("packageAndroidV8Archive tars librusty_v8.a, src_binding.rs, args.gn, and writes sha256", context => {

@@ -333,7 +333,7 @@ impl UnkernelManager {
     pub fn status_json(&self) -> String {
         if self.is_vm_running()
             && let Ok(out) =
-                self.exec_in_guest(&commands::status_command(), Duration::from_secs(30))
+                self.exec_in_guest(&commands::status_command(), Duration::from_secs(90))
             && let Ok(val) = commands::extract_json_object(&out)
             && val.get("registrations").is_some()
         {
@@ -354,7 +354,7 @@ impl UnkernelManager {
         self.ensure_started(true)?;
         self.emit_step(&format!("Preparing machine identity for {server_url}..."));
         let cmd = commands::prepare_enrollment_command(server_url, team_id);
-        let output = self.exec_in_guest(&cmd, Duration::from_secs(60))?;
+        let output = self.exec_in_guest(&cmd, Duration::from_secs(120))?;
         self.emit_success("Machine identity prepared.");
         Ok(commands::extract_json_object(&output)?.to_string())
     }
@@ -365,7 +365,7 @@ impl UnkernelManager {
         let host_net = self.hooks.resolve_host_network();
         let proxy = host_net.proxy_config();
         let cmd = commands::enroll_command(server_url, credentials_json);
-        let output = match self.exec_in_guest(&cmd, Duration::from_secs(60)) {
+        let output = match self.exec_in_guest(&cmd, Duration::from_secs(120)) {
             Ok(out) => out,
             Err(err) => {
                 self.emit_step("Collecting guest network diagnostics...");
@@ -405,7 +405,7 @@ impl UnkernelManager {
             return Err("Embedded Linux daemon is not running".to_string());
         }
         let cmd = commands::settings_command(args);
-        let output = self.exec_in_guest(&cmd, Duration::from_secs(20))?;
+        let output = self.exec_in_guest(&cmd, Duration::from_secs(90))?;
         let parsed = commands::extract_json_object(&output)?;
         if matches!(args.first().map(String::as_str), Some("set" | "reset")) {
             let _ = self.exec_in_guest("sync >/dev/null 2>&1 || true", Duration::from_secs(10));
@@ -433,7 +433,7 @@ impl UnkernelManager {
             .name("deskfleet-unkernel-refresh".into())
             .spawn(move || {
                 if me.is_vm_running() {
-                    let _ = me.exec_in_guest(&commands::status_command(), Duration::from_secs(15));
+                    let _ = me.exec_in_guest(&commands::status_command(), Duration::from_secs(90));
                 }
             });
     }
@@ -668,7 +668,11 @@ impl UnkernelManager {
         if !probe.alive || !probe.discovery_ready {
             return false;
         }
-        self.exec_in_guest(&commands::status_command(), Duration::from_secs(30))
+        self.verify_guest_daemon_status_responds()
+    }
+
+    fn verify_guest_daemon_status_responds(&self) -> bool {
+        self.exec_in_guest(&commands::status_command(), Duration::from_secs(90))
             .ok()
             .and_then(|out| commands::extract_json_object(&out).ok())
             .is_some_and(|v| v.get("registrations").is_some())
@@ -728,7 +732,7 @@ impl UnkernelManager {
             &commands::ensure_daemon_running_command(proxy.as_ref(), &extra_env),
             Duration::from_secs(30),
         )?;
-        self.wait_for_guest_daemon_ready(initial_offset, Duration::from_secs(90))
+        self.wait_for_guest_daemon_ready(initial_offset, Duration::from_secs(180))
     }
 
     fn wait_for_guest_daemon_ready(
@@ -768,7 +772,10 @@ impl UnkernelManager {
                     return Err(msg);
                 }
 
-                if probe.alive && probe.discovery_ready && self.is_guest_daemon_ready() {
+                if probe.alive
+                    && probe.discovery_ready
+                    && self.verify_guest_daemon_status_responds()
+                {
                     self.emit_success("Local deskfleet-daemon is ready.");
                     return Ok(());
                 }

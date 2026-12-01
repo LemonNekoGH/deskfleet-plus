@@ -250,12 +250,18 @@ export async function buildUnkernelV8AndroidSo(options: {
 
   cargoArgs.push("--crate-type", "cdylib")
 
+  const baseRustflags = cargoEnv.CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS ?? ""
+  const unkernelRustflags = baseRustflags
+    ? `${baseRustflags} -C link-arg=-Wl,--no-undefined`
+    : "-C link-arg=-Wl,--no-undefined"
+
   execFileSync("cargo", cargoArgs, {
     cwd: repoRoot,
     stdio: "inherit",
     env: {
       ...cargoEnv,
       ...extraEnv,
+      CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: unkernelRustflags,
     },
   })
 
@@ -345,6 +351,15 @@ if (import.meta.main) {
   const targetSo = join(outDir, "libnsh.so")
   copyFileSync(builtSo, targetSo)
   rmSync(join(outDir, "libdeskfleet_desktop_viewer.so"), { force: true })
+
+  // `libnsh.so` dynamically links `libc++_shared.so` (via `pyrowave-sys`). Stage the matching
+  // NDK runtime library when present and verify its 16 KB page alignment.
+  const ndkLibcxx = join(prebuiltDir, host, "sysroot/usr/lib/aarch64-linux-android/libc++_shared.so")
+  if (existsSync(ndkLibcxx)) {
+    const libcxxReadelf = execFileSync(readelfBin, ["-l", ndkLibcxx], { encoding: "utf8" })
+    verifyElfLoadAlignment(libcxxReadelf, ndkLibcxx)
+    copyFileSync(ndkLibcxx, join(outDir, "libc++_shared.so"))
+  }
 
   const cacheDir = process.env.DESKFLEET_ANDROID_CACHE_DIR || join(repoRoot, "target/android-unkernel-cache")
   const stub = shouldBuildAndroidUnkernelStub(release, process.env)
