@@ -1,0 +1,997 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index 69357c1b..2cbd0ce2 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -49,6 +49,9 @@ declare_args() {
+   # Sets -DV8_ENABLE_FUTURE.
+   v8_enable_future = false
+ 
++  # Sets -DV8_FORCE_TXM_DUAL_MAP=1 for macOS strict RX+RW dual-map validation.
++  v8_enable_txm_dual_map = false
++
+   # Sets -DENABLE_SYSTEM_INSTRUMENTATION. Enables OS-dependent event tracing
+   v8_enable_system_instrumentation = (is_win || is_mac) && !v8_use_perfetto
+ 
+@@ -984,8 +987,12 @@ config("libplatform_config") {
+ 
+ # This config should be applied to code using the libbase.
+ config("libbase_config") {
++  defines = []
+   if (is_component_build) {
+-    defines = [ "USING_V8_BASE_SHARED" ]
++    defines += [ "USING_V8_BASE_SHARED" ]
++  }
++  if (v8_enable_txm_dual_map) {
++    defines += [ "V8_FORCE_TXM_DUAL_MAP=1" ]
+   }
+   libs = []
+   if (is_android && current_toolchain != host_toolchain) {
+@@ -1327,6 +1334,9 @@ config("features") {
+   if (v8_enable_future) {
+     defines += [ "V8_ENABLE_FUTURE" ]
+   }
++  if (v8_enable_txm_dual_map) {
++    defines += [ "V8_FORCE_TXM_DUAL_MAP=1" ]
++  }
+   if (v8_enable_lite_mode) {
+     defines += [ "V8_LITE_MODE" ]
+   }
+@@ -7431,11 +7441,13 @@ v8_component("v8_libbase") {
+   } else if (is_mac) {
+     sources += [
+       "src/base/debug/stack_trace_posix.cc",
++      "src/base/platform/ios-txm-jit.h",
+       "src/base/platform/platform-darwin.cc",
+     ]
+   } else if (is_ios) {
+     sources += [
+       "src/base/debug/stack_trace_posix.cc",
++      "src/base/platform/ios-txm-jit.h",
+       "src/base/platform/platform-darwin.cc",
+     ]
+   } else if (is_win) {
+diff --git a/src/base/build_config.h b/src/base/build_config.h
+index ee745539..463f1009 100644
+--- a/src/base/build_config.h
++++ b/src/base/build_config.h
+@@ -36,16 +36,27 @@
+ #endif
+ #define V8_HAS_PKU_JIT_WRITE_PROTECT V8_HAS_PKU_SUPPORT
+ 
+-// pthread_jit_write_protect is only available on arm64 Mac.
+-#if defined(V8_HOST_ARCH_ARM64) && defined(V8_OS_MACOS)
++// Dual-mapped W^X (RX + vm_remap RW) JIT mode for iOS TXM / StikJIT 2.x
++// and strict non-MAP_JIT macOS validation (-DV8_FORCE_TXM_DUAL_MAP=1).
++#if (defined(V8_OS_IOS) && defined(V8_HOST_ARCH_ARM64)) || \
++    (defined(V8_FORCE_TXM_DUAL_MAP) && defined(V8_OS_DARWIN) && \
++     defined(V8_HOST_ARCH_ARM64))
++#define V8_ENABLE_TXM_DUAL_MAP 1
++#else
++#define V8_ENABLE_TXM_DUAL_MAP 0
++#endif
++
++// pthread_jit_write_protect is only available on arm64 Mac (disabled in TXM dual-map mode).
++#if defined(V8_HOST_ARCH_ARM64) && defined(V8_OS_MACOS) && !V8_ENABLE_TXM_DUAL_MAP
+ #define V8_HAS_PTHREAD_JIT_WRITE_PROTECT 1
+ #else
+ #define V8_HAS_PTHREAD_JIT_WRITE_PROTECT 0
+ #endif
+ 
+-// BrowserEngineCore JIT write protect is only available on iOS 17.4 and later.
++// BrowserEngineCore JIT write protect is only available on iOS 17.4 and later
++// (disabled in TXM dual-map mode).
+ #if defined(V8_HOST_ARCH_ARM64) && defined(V8_OS_IOS) && \
+-    defined(__IPHONE_17_4) &&                            \
++    !V8_ENABLE_TXM_DUAL_MAP && defined(__IPHONE_17_4) && \
+     __IPHONE_OS_VERSION_MIN_REQUIRED >= __IPHONE_17_4
+ #define V8_HAS_BECORE_JIT_WRITE_PROTECT 1
+ #else
+diff --git a/src/base/page-allocator.cc b/src/base/page-allocator.cc
+index 8a0ee3cf..921346f2 100644
+--- a/src/base/page-allocator.cc
++++ b/src/base/page-allocator.cc
+@@ -44,7 +44,8 @@ void* PageAllocator::GetRandomMmapAddr() {
+ 
+ void* PageAllocator::AllocatePages(void* hint, size_t size, size_t alignment,
+                                    PageAllocator::Permission access) {
+-#if !V8_HAS_PTHREAD_JIT_WRITE_PROTECT && !V8_HAS_BECORE_JIT_WRITE_PROTECT
++#if !V8_HAS_PTHREAD_JIT_WRITE_PROTECT && !V8_HAS_BECORE_JIT_WRITE_PROTECT && \
++    !V8_ENABLE_TXM_DUAL_MAP
+   // kNoAccessWillJitLater is only used on Apple Silicon. Map it to regular
+   // kNoAccess on other platforms, so code doesn't have to handle both enum
+   // values.
+diff --git a/src/base/platform/platform-darwin.cc b/src/base/platform/platform-darwin.cc
+index c97d878f..8960b5a9 100644
+--- a/src/base/platform/platform-darwin.cc
++++ b/src/base/platform/platform-darwin.cc
+@@ -5,6 +5,7 @@
+ // Platform-specific code shared between macOS and iOS goes here. The
+ // POSIX-compatible parts in platform-posix.cc.
+ 
++#include <TargetConditionals.h>
+ #include <AvailabilityMacros.h>
+ #include <dlfcn.h>
+ #include <errno.h>
+@@ -21,6 +22,7 @@
+ #include <semaphore.h>
+ #include <signal.h>
+ #include <stdarg.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/mman.h>
+@@ -35,6 +37,7 @@
+ #undef MAP_TYPE
+ 
+ #include "src/base/macros.h"
++#include "src/base/platform/ios-txm-jit.h"
+ #include "src/base/platform/platform-posix-time.h"
+ #include "src/base/platform/platform-posix.h"
+ #include "src/base/platform/platform.h"
+@@ -242,5 +245,233 @@ V8_BASE_EXPORT void SetJitWriteProtected(int enable) {
+ #pragma clang diagnostic pop
+ #endif
+ 
++#if V8_ENABLE_TXM_DUAL_MAP
++
++V8_BASE_EXPORT TxmDualMapEntry g_txm_dual_maps[kMaxTxmDualMaps] = {};
++V8_BASE_EXPORT std::atomic<int> g_txm_dual_map_count{0};
++
++namespace {
++
++#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
++#define V8_TXM_IOS_DEVICE 1
++
++bool TxmIosIsTraced() {
++  struct kinfo_proc info;
++  size_t info_size = sizeof(info);
++  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
++  memset(&info, 0, sizeof(info));
++  if (sysctl(mib, 4, &info, &info_size, nullptr, 0) != 0) {
++    return false;
++  }
++  return (info.kp_proc.p_flag & P_TRACED) != 0;
++}
++
++__attribute__((noinline, optnone, naked)) void TxmIosJit26Detach() {
++  __asm__ __volatile__(
++      "mov x16, #0\n"
++      "brk #0xf00d\n"
++      "ret\n");
++}
++
++__attribute__((noinline, optnone, naked)) void* TxmIosJit26PrepareRegion(
++    void* addr __attribute__((unused)), size_t len __attribute__((unused))) {
++  __asm__ __volatile__(
++      "mov x16, #1\n"
++      "brk #0xf00d\n"
++      "ret\n");
++}
++
++bool TxmIosRemapRw(void* rx, size_t size, void** out_rw) {
++  vm_address_t rw_addr = 0;
++  vm_prot_t cur_prot = VM_PROT_NONE;
++  vm_prot_t max_prot = VM_PROT_NONE;
++  kern_return_t kr = vm_remap(
++      mach_task_self(), &rw_addr, static_cast<vm_size_t>(size), 0,
++      VM_FLAGS_ANYWHERE, mach_task_self(), reinterpret_cast<vm_address_t>(rx),
++      FALSE, &cur_prot, &max_prot, VM_INHERIT_NONE);
++  if (kr != KERN_SUCCESS) return false;
++  kr = vm_protect(mach_task_self(), rw_addr, static_cast<vm_size_t>(size),
++                  FALSE, VM_PROT_READ | VM_PROT_WRITE);
++  if (kr != KERN_SUCCESS) {
++    vm_deallocate(mach_task_self(), rw_addr, static_cast<vm_size_t>(size));
++    return false;
++  }
++  *out_rw = reinterpret_cast<void*>(rw_addr);
++  return true;
++}
++#endif  // V8_TXM_IOS_DEVICE
++
++bool RegisterTxmDualMap(void* rx, void* rw, size_t size) {
++  static pthread_mutex_t txm_mutex = PTHREAD_MUTEX_INITIALIZER;
++  pthread_mutex_lock(&txm_mutex);
++  int idx = g_txm_dual_map_count.load(std::memory_order_relaxed);
++  if (idx >= kMaxTxmDualMaps) {
++    pthread_mutex_unlock(&txm_mutex);
++    return false;
++  }
++  uintptr_t rx_u = reinterpret_cast<uintptr_t>(rx);
++  uintptr_t rw_u = reinterpret_cast<uintptr_t>(rw);
++  g_txm_dual_maps[idx].rx_start = rx_u;
++  g_txm_dual_maps[idx].rx_end = rx_u + size;
++  g_txm_dual_maps[idx].rw_delta =
++      static_cast<intptr_t>(rw_u) - static_cast<intptr_t>(rx_u);
++  g_txm_dual_map_count.store(idx + 1, std::memory_order_release);
++  pthread_mutex_unlock(&txm_mutex);
++  fprintf(stderr, "[v8-txm-dual-map] registered #%d size=%zu rx=%p rw=%p\n",
++          idx, size, rx, rw);
++  return true;
++}
++
++}  // namespace
++
++V8_BASE_EXPORT void* TxmAllocateDualMapped(size_t size, size_t alignment) {
++  size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
++  size = RoundUp(size, page_size);
++  void* rx = nullptr;
++  void* rw = nullptr;
++
++#if defined(V8_TXM_IOS_DEVICE)
++  if (TxmIosIsTraced()) {
++    void* prepared = TxmIosJit26PrepareRegion(nullptr, size);
++    if (prepared && prepared != MAP_FAILED &&
++        TxmIosRemapRw(prepared, size, &rw)) {
++      rx = prepared;
++    } else {
++      if (prepared && prepared != MAP_FAILED) {
++        munmap(prepared, size);
++      }
++      vm_address_t rw_addr = 0;
++      if (vm_allocate(mach_task_self(), &rw_addr, static_cast<vm_size_t>(size),
++                      VM_FLAGS_ANYWHERE) == KERN_SUCCESS) {
++        vm_address_t rx_addr = 0;
++        vm_prot_t cur_prot = VM_PROT_NONE;
++        vm_prot_t max_prot = VM_PROT_NONE;
++        if (vm_remap(mach_task_self(), &rx_addr, static_cast<vm_size_t>(size),
++                     0, VM_FLAGS_ANYWHERE, mach_task_self(), rw_addr, FALSE,
++                     &cur_prot, &max_prot, VM_INHERIT_NONE) == KERN_SUCCESS) {
++          if (vm_protect(mach_task_self(), rx_addr,
++                         static_cast<vm_size_t>(size), FALSE,
++                         VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS) {
++            void* p2 =
++                TxmIosJit26PrepareRegion(reinterpret_cast<void*>(rx_addr), size);
++            if (p2 && p2 != MAP_FAILED) {
++              rx = p2;
++              rw = reinterpret_cast<void*>(rw_addr);
++            }
++          }
++          if (!rx) {
++            vm_deallocate(mach_task_self(), rx_addr,
++                          static_cast<vm_size_t>(size));
++          }
++        }
++        if (!rx) {
++          vm_deallocate(mach_task_self(), rw_addr,
++                        static_cast<vm_size_t>(size));
++        }
++      }
++    }
++  } else {
++    void* mapped = mmap(nullptr, size, PROT_READ | PROT_EXEC,
++                        MAP_PRIVATE | MAP_ANON, -1, 0);
++    if (mapped != MAP_FAILED) {
++      if (TxmIosRemapRw(mapped, size, &rw)) {
++        rx = mapped;
++      } else {
++        munmap(mapped, size);
++      }
++    }
++  }
++#else
++  // Strict macOS non-MAP_JIT W^X validation: RW via mach_vm_allocate,
++  // RX via mach_vm_remap(..., copy=FALSE) + VM_PROT_READ|VM_PROT_EXECUTE.
++  mach_vm_address_t rw_addr = 0;
++  kern_return_t kr = mach_vm_allocate(
++      mach_task_self(), &rw_addr, static_cast<mach_vm_size_t>(size),
++      VM_FLAGS_ANYWHERE);
++  if (kr != KERN_SUCCESS) {
++    fprintf(stderr, "[v8-txm-dual-map] mach_vm_allocate failed: %d\n", kr);
++    return nullptr;
++  }
++  mach_vm_address_t rx_addr = 0;
++  mach_vm_offset_t mask = (alignment > page_size) ? (alignment - 1) : 0;
++  vm_prot_t cur_prot = VM_PROT_NONE;
++  vm_prot_t max_prot = VM_PROT_NONE;
++  kr = mach_vm_remap(mach_task_self(), &rx_addr,
++                     static_cast<mach_vm_size_t>(size), mask, VM_FLAGS_ANYWHERE,
++                     mach_task_self(), rw_addr, FALSE, &cur_prot, &max_prot,
++                     VM_INHERIT_NONE);
++  if (kr != KERN_SUCCESS) {
++    fprintf(stderr, "[v8-txm-dual-map] mach_vm_remap failed: %d\n", kr);
++    mach_vm_deallocate(mach_task_self(), rw_addr,
++                       static_cast<mach_vm_size_t>(size));
++    return nullptr;
++  }
++  kr = mach_vm_protect(mach_task_self(), rx_addr,
++                       static_cast<mach_vm_size_t>(size), FALSE,
++                       VM_PROT_READ | VM_PROT_EXECUTE);
++  if (kr != KERN_SUCCESS) {
++    fprintf(stderr, "[v8-txm-dual-map] mach_vm_protect(RX) failed: %d\n", kr);
++    mach_vm_deallocate(mach_task_self(), rx_addr,
++                       static_cast<mach_vm_size_t>(size));
++    mach_vm_deallocate(mach_task_self(), rw_addr,
++                       static_cast<mach_vm_size_t>(size));
++    return nullptr;
++  }
++  kr = mach_vm_protect(mach_task_self(), rw_addr,
++                       static_cast<mach_vm_size_t>(size), FALSE,
++                       VM_PROT_READ | VM_PROT_WRITE);
++  if (kr != KERN_SUCCESS) {
++    fprintf(stderr, "[v8-txm-dual-map] mach_vm_protect(RW) failed: %d\n", kr);
++    mach_vm_deallocate(mach_task_self(), rx_addr,
++                       static_cast<mach_vm_size_t>(size));
++    mach_vm_deallocate(mach_task_self(), rw_addr,
++                       static_cast<mach_vm_size_t>(size));
++    return nullptr;
++  }
++  rx = reinterpret_cast<void*>(rx_addr);
++  rw = reinterpret_cast<void*>(rw_addr);
++#endif
++
++  if (!rx || !rw) {
++    fprintf(stderr, "[v8-txm-dual-map] FAILED to allocate %zu bytes\n", size);
++    return nullptr;
++  }
++  if (!RegisterTxmDualMap(rx, rw, size)) {
++    fprintf(stderr, "[v8-txm-dual-map] dual map table full!\n");
++    return nullptr;
++  }
++  return rx;
++}
++
++V8_BASE_EXPORT bool TxmFreeDualMapped(void* rx_addr, size_t size) {
++  // Keep TXM dual-mapped CodeRange alive for process lifetime or free only on
++  // exact full-region match. Never partially unmap a TXM RX region.
++  uintptr_t addr = reinterpret_cast<uintptr_t>(rx_addr);
++  int count = g_txm_dual_map_count.load(std::memory_order_acquire);
++  for (int i = 0; i < count; ++i) {
++    if (addr >= g_txm_dual_maps[i].rx_start &&
++        addr < g_txm_dual_maps[i].rx_end) {
++      return true;
++    }
++  }
++  return false;
++}
++
++V8_BASE_EXPORT void TxmDetachDebuggerIfTraced() {
++#if defined(V8_TXM_IOS_DEVICE)
++  if (TxmIosIsTraced()) {
++    TxmIosJit26Detach();
++  }
++#endif
++}
++
++#endif  // V8_ENABLE_TXM_DUAL_MAP
++
+ }  // namespace base
+ }  // namespace v8
++
++extern "C" void v8_txm_jit_detach(void) {
++#if V8_ENABLE_TXM_DUAL_MAP
++  v8::base::TxmDetachDebuggerIfTraced();
++#endif
++}
+diff --git a/src/base/platform/platform-posix.cc b/src/base/platform/platform-posix.cc
+index 7f36d7fc..feda8611 100644
+--- a/src/base/platform/platform-posix.cc
++++ b/src/base/platform/platform-posix.cc
+@@ -42,6 +42,7 @@
+ #include "src/base/lazy-instance.h"
+ #include "src/base/macros.h"
+ #include "src/base/platform/mutex.h"
++#include "src/base/platform/ios-txm-jit.h"
+ #include "src/base/platform/platform-posix.h"
+ #include "src/base/platform/platform.h"
+ #include "src/base/platform/time.h"
+@@ -148,7 +149,7 @@ int GetFlagsForMemoryPermission(OS::MemoryPermission access, PageType page_type,
+     flags |= MAP_LAZY;
+ #endif  // V8_OS_QNX
+   }
+-#if V8_OS_DARWIN
++#if V8_OS_DARWIN && !V8_ENABLE_TXM_DUAL_MAP
+   // MAP_JIT is required to obtain writable and executable pages when the
+   // hardened runtime/memory protection is enabled, which is optional (via code
+   // signing) on Intel-based Macs but mandatory on Apple silicon ones. See also
+@@ -157,7 +158,7 @@ int GetFlagsForMemoryPermission(OS::MemoryPermission access, PageType page_type,
+       access == OS::MemoryPermission::kReadWriteExecute) {
+     flags |= MAP_JIT;
+   }
+-#endif  // V8_OS_DARWIN
++#endif  // V8_OS_DARWIN && !V8_ENABLE_TXM_DUAL_MAP
+   return flags;
+ }
+ 
+@@ -465,6 +466,13 @@ void* OS::GetRandomMmapAddr() {
+ void* OS::Allocate(void* hint, size_t size, size_t alignment,
+                    MemoryPermission access,
+                    std::optional<SharedMemoryHandle> handle) {
++#if V8_ENABLE_TXM_DUAL_MAP
++  if (!handle.has_value() &&
++      (access == MemoryPermission::kNoAccessWillJitLater ||
++       access == MemoryPermission::kReadWriteExecute)) {
++    return TxmAllocateDualMapped(size, alignment);
++  }
++#endif
+   size_t page_size = AllocatePageSize();
+   DCHECK_EQ(0, size % page_size);
+   DCHECK_EQ(0, alignment % page_size);
+@@ -519,6 +527,9 @@ void* OS::AllocateShared(size_t size, MemoryPermission access) {
+ void OS::Free(void* address, size_t size) {
+   DCHECK_EQ(0, reinterpret_cast<uintptr_t>(address) % AllocatePageSize());
+   DCHECK_EQ(0, size % AllocatePageSize());
++#if V8_ENABLE_TXM_DUAL_MAP
++  if (TxmFreeDualMapped(address, size)) return;
++#endif
+   CHECK_EQ(0, munmap(address, size));
+ }
+ 
+@@ -546,6 +557,9 @@ void OS::FreeShared(void* address, size_t size) {
+ void OS::Release(void* address, size_t size) {
+   DCHECK_EQ(0, reinterpret_cast<uintptr_t>(address) % CommitPageSize());
+   DCHECK_EQ(0, size % CommitPageSize());
++#if V8_ENABLE_TXM_DUAL_MAP
++  if (TxmIsInDualMap(reinterpret_cast<uintptr_t>(address))) return;
++#endif
+   CHECK_EQ(0, munmap(address, size));
+ }
+ 
+@@ -553,6 +567,9 @@ void OS::Release(void* address, size_t size) {
+ bool OS::SetPermissions(void* address, size_t size, MemoryPermission access) {
+   DCHECK_EQ(0, reinterpret_cast<uintptr_t>(address) % CommitPageSize());
+   DCHECK_EQ(0, size % CommitPageSize());
++#if V8_ENABLE_TXM_DUAL_MAP
++  if (TxmIsInDualMap(reinterpret_cast<uintptr_t>(address))) return true;
++#endif
+ 
+   int prot = GetProtectionFromMemoryPermission(access);
+   int ret = mprotect(address, size, prot);
+@@ -621,6 +638,9 @@ bool OS::SetMemoryRegionName(const void* address, size_t size,
+ bool OS::RecommitPages(void* address, size_t size, MemoryPermission access) {
+   DCHECK_EQ(0, reinterpret_cast<uintptr_t>(address) % CommitPageSize());
+   DCHECK_EQ(0, size % CommitPageSize());
++#if V8_ENABLE_TXM_DUAL_MAP
++  if (TxmIsInDualMap(reinterpret_cast<uintptr_t>(address))) return true;
++#endif
+ 
+ #if defined(V8_OS_DARWIN)
+   while (madvise(address, size, MADV_FREE_REUSE) == -1 && errno == EAGAIN) {
+@@ -635,6 +655,9 @@ bool OS::DiscardSystemPages(void* address, size_t size) {
+   // (base/allocator/partition_allocator/page_allocator_internals_posix.h)
+   DCHECK_EQ(0, reinterpret_cast<uintptr_t>(address) % CommitPageSize());
+   DCHECK_EQ(0, size % CommitPageSize());
++#if V8_ENABLE_TXM_DUAL_MAP
++  if (TxmIsInDualMap(reinterpret_cast<uintptr_t>(address))) return true;
++#endif
+ #if defined(V8_OS_DARWIN)
+   // On OSX, MADV_FREE_REUSABLE has comparable behavior to MADV_FREE, but also
+   // marks the pages with the reusable bit, which allows both Activity Monitor
+@@ -670,6 +693,9 @@ bool OS::DiscardSystemPages(void* address, size_t size) {
+ bool OS::DecommitPages(void* address, size_t size) {
+   DCHECK_EQ(0, reinterpret_cast<uintptr_t>(address) % CommitPageSize());
+   DCHECK_EQ(0, size % CommitPageSize());
++#if V8_ENABLE_TXM_DUAL_MAP
++  if (TxmIsInDualMap(reinterpret_cast<uintptr_t>(address))) return true;
++#endif
+   // From https://pubs.opengroup.org/onlinepubs/9699919799/functions/mmap.html:
+   // "If a MAP_FIXED request is successful, then any previous mappings [...] for
+   // those whole pages containing any part of the address range [pa,pa+len)
+diff --git a/src/base/platform/platform.h b/src/base/platform/platform.h
+index 7692528c..8aa55320 100644
+--- a/src/base/platform/platform.h
++++ b/src/base/platform/platform.h
+@@ -339,7 +339,8 @@ class V8_BASE_EXPORT OS {
+   // in the address space.
+   V8_WARN_UNUSED_RESULT static constexpr bool IsRemapPageSupported() {
+ #if (defined(V8_OS_MACOS) || defined(V8_OS_LINUX)) && \
+-    !(defined(V8_TARGET_ARCH_PPC64) || defined(V8_TARGET_ARCH_S390X))
++    !(defined(V8_TARGET_ARCH_PPC64) || defined(V8_TARGET_ARCH_S390X)) && \
++    !V8_ENABLE_TXM_DUAL_MAP
+     return true;
+ #else
+     return false;
+diff --git a/src/common/code-memory-access-inl.h b/src/common/code-memory-access-inl.h
+index 95922778..a504f6fe 100644
+--- a/src/common/code-memory-access-inl.h
++++ b/src/common/code-memory-access-inl.h
+@@ -8,6 +8,7 @@
+ #include "src/common/code-memory-access.h"
+ // Include the non-inl header before the rest of the headers.
+ 
++#include "src/base/platform/ios-txm-jit.h"
+ #include "src/flags/flags.h"
+ #include "src/objects/instruction-stream.h"
+ #include "src/objects/tagged.h"
+@@ -152,11 +153,12 @@ void WritableJitAllocation::WriteHeaderSlot(T value) {
+   // non-implemented functionality.
+   static_assert(!is_taggable_v<T>);
+ 
++  Address w_addr = base::TxmToWritableAddress(address_);
+   if constexpr (offset == offsetof(HeapObject, map_)) {
+     TaggedField<T, offset>::Relaxed_Store_Map_Word(
+-        HeapObject::FromAddress(address_), value);
++        HeapObject::FromAddress(w_addr), value);
+   } else {
+-    WriteMaybeUnalignedValue<T>(address_ + offset, value);
++    WriteMaybeUnalignedValue<T>(w_addr + offset, value);
+   }
+ }
+ 
+@@ -168,19 +170,20 @@ void WritableJitAllocation::WriteHeaderSlot(Tagged<T> value, ReleaseStoreTag) {
+   // non-implemented functionality.
+   static_assert(offset != offsetof(HeapObject, map_));
+ 
+-  TaggedField<T, offset>::Release_Store(HeapObject::FromAddress(address_),
+-                                        value);
++  TaggedField<T, offset>::Release_Store(
++      HeapObject::FromAddress(base::TxmToWritableAddress(address_)), value);
+ }
+ 
+ template <typename T, size_t offset>
+ void WritableJitAllocation::WriteHeaderSlot(Tagged<T> value, RelaxedStoreTag) {
+   std::optional<RwxMemoryWriteScope> write_scope =
+       WriteScopeForApiEnforcement();
++  Address w_addr = base::TxmToWritableAddress(address_);
+   if constexpr (offset == offsetof(HeapObject, map_)) {
+     TaggedField<T, offset>::Relaxed_Store_Map_Word(
+-        HeapObject::FromAddress(address_), value);
++        HeapObject::FromAddress(w_addr), value);
+   } else {
+-    TaggedField<T, offset>::Relaxed_Store(HeapObject::FromAddress(address_),
++    TaggedField<T, offset>::Relaxed_Store(HeapObject::FromAddress(w_addr),
+                                           value);
+   }
+ }
+@@ -192,7 +195,7 @@ void WritableJitAllocation::WriteProtectedPointerHeaderSlot(Tagged<T> value,
+   std::optional<RwxMemoryWriteScope> write_scope =
+       WriteScopeForApiEnforcement();
+   TaggedField<T, offset, TrustedSpaceCompressionScheme>::Relaxed_Store(
+-      HeapObject::FromAddress(address_), value);
++      HeapObject::FromAddress(base::TxmToWritableAddress(address_)), value);
+ }
+ 
+ template <typename T, size_t offset>
+@@ -202,7 +205,7 @@ void WritableJitAllocation::WriteProtectedPointerHeaderSlot(Tagged<T> value,
+   std::optional<RwxMemoryWriteScope> write_scope =
+       WriteScopeForApiEnforcement();
+   TaggedField<T, offset, TrustedSpaceCompressionScheme>::Release_Store(
+-      HeapObject::FromAddress(address_), value);
++      HeapObject::FromAddress(base::TxmToWritableAddress(address_)), value);
+ }
+ 
+ template <typename T>
+@@ -234,7 +237,7 @@ V8_INLINE void WritableJitAllocation::WriteUnalignedValue(Address address,
+       WriteScopeForApiEnforcement();
+   DCHECK_GE(address, address_);
+   DCHECK_LT(address - address_, size());
+-  base::WriteUnalignedValue<T>(address, value);
++  base::WriteUnalignedValue<T>(base::TxmToWritableAddress(address), value);
+ }
+ 
+ template <typename T>
+@@ -243,7 +246,7 @@ V8_INLINE void WritableJitAllocation::WriteValue(Address address, T value) {
+       WriteScopeForApiEnforcement();
+   DCHECK_GE(address, address_);
+   DCHECK_LT(address - address_, size());
+-  base::Memory<T>(address) = value;
++  base::Memory<T>(base::TxmToWritableAddress(address)) = value;
+ }
+ 
+ template <typename T>
+@@ -253,28 +256,33 @@ V8_INLINE void WritableJitAllocation::WriteValue(Address address, T value,
+       WriteScopeForApiEnforcement();
+   DCHECK_GE(address, address_);
+   DCHECK_LT(address - address_, size());
+-  reinterpret_cast<std::atomic<T>*>(address)->store(value,
+-                                                    std::memory_order_relaxed);
++  reinterpret_cast<std::atomic<T>*>(base::TxmToWritableAddress(address))
++      ->store(value, std::memory_order_relaxed);
+ }
+ 
+ void WritableJitAllocation::CopyCode(size_t dst_offset, const uint8_t* src,
+                                      size_t num_bytes) {
+   std::optional<RwxMemoryWriteScope> write_scope =
+       WriteScopeForApiEnforcement();
+-  CopyBytes(reinterpret_cast<uint8_t*>(address_ + dst_offset), src, num_bytes);
++  CopyBytes(reinterpret_cast<uint8_t*>(
++                base::TxmToWritableAddress(address_ + dst_offset)),
++            src, num_bytes);
+ }
+ 
+ void WritableJitAllocation::CopyData(size_t dst_offset, const uint8_t* src,
+                                      size_t num_bytes) {
+   std::optional<RwxMemoryWriteScope> write_scope =
+       WriteScopeForApiEnforcement();
+-  CopyBytes(reinterpret_cast<uint8_t*>(address_ + dst_offset), src, num_bytes);
++  CopyBytes(reinterpret_cast<uint8_t*>(
++                base::TxmToWritableAddress(address_ + dst_offset)),
++            src, num_bytes);
+ }
+ 
+ void WritableJitAllocation::ClearBytes(size_t offset, size_t len) {
+   std::optional<RwxMemoryWriteScope> write_scope =
+       WriteScopeForApiEnforcement();
+-  memset(reinterpret_cast<void*>(address_ + offset), 0, len);
++  memset(reinterpret_cast<void*>(base::TxmToWritableAddress(address_ + offset)),
++         0, len);
+ }
+ 
+ WritableJitPage::~WritableJitPage() = default;
+@@ -311,7 +319,8 @@ V8_INLINE WritableFreeSpace::WritableFreeSpace(base::Address addr, size_t size,
+ template <typename T, size_t offset>
+ void WritableFreeSpace::WriteHeaderSlot(Tagged<T> value,
+                                         RelaxedStoreTag) const {
+-  Tagged<HeapObject> object = HeapObject::FromAddress(address_);
++  Tagged<HeapObject> object =
++      HeapObject::FromAddress(base::TxmToWritableAddress(address_));
+   // TODO(v8:13355): add validation before the write.
+   if constexpr (offset == offsetof(HeapObject, map_)) {
+     TaggedField<T, offset>::Relaxed_Store_Map_Word(object, value);
+diff --git a/src/common/code-memory-access.cc b/src/common/code-memory-access.cc
+index 81189abb..bac14f4a 100644
+--- a/src/common/code-memory-access.cc
++++ b/src/common/code-memory-access.cc
+@@ -745,7 +745,7 @@ WritableJumpTablePair WritableJumpTablePair::ForTesting(
+ 
+ template <size_t offset>
+ void WritableFreeSpace::ClearTagged(size_t count) const {
+-  base::Address start = address_ + offset;
++  base::Address start = base::TxmToWritableAddress(address_ + offset);
+   // TODO(v8:13355): add validation before the write.
+   MemsetTagged(ObjectSlot(start), Tagged<Object>(kClearedFreeMemoryValue),
+                count);
+diff --git a/src/deoptimizer/arm64/deoptimizer-arm64.cc b/src/deoptimizer/arm64/deoptimizer-arm64.cc
+index 18da04fe..596052be 100644
+--- a/src/deoptimizer/arm64/deoptimizer-arm64.cc
++++ b/src/deoptimizer/arm64/deoptimizer-arm64.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "src/api/api.h"
++#include "src/base/platform/ios-txm-jit.h"
+ #include "src/codegen/flush-instruction-cache.h"
+ #include "src/codegen/macro-assembler.h"
+ #include "src/common/code-memory-access-inl.h"
+@@ -36,7 +37,8 @@ void Deoptimizer::PatchToJump(Address pc, Address new_pc) {
+   AccountingAllocator allocator;
+   Assembler masm(
+       &allocator, AssemblerOptions{},
+-      ExternalAssemblerBuffer(reinterpret_cast<uint8_t*>(pc), kSize));
++      ExternalAssemblerBuffer(
++          reinterpret_cast<uint8_t*>(base::TxmToWritableAddress(pc)), kSize));
+   masm.b(static_cast<int>(offset));
+   FlushInstructionCache(pc, kSize);
+ }
+diff --git a/src/heap/code-range.cc b/src/heap/code-range.cc
+index 2035801e..c43ffb8c 100644
+--- a/src/heap/code-range.cc
++++ b/src/heap/code-range.cc
+@@ -12,7 +12,9 @@
+ #include "src/base/bits.h"
+ #include "src/base/lazy-instance.h"
+ #include "src/base/once.h"
++#include "src/base/platform/ios-txm-jit.h"
+ #include "src/codegen/constants-arch.h"
++#include "src/codegen/flush-instruction-cache.h"
+ #include "src/common/globals.h"
+ #include "src/flags/flags.h"
+ #include "src/heap/heap-inl.h"
+@@ -30,8 +32,19 @@ DEFINE_LAZY_LEAKY_OBJECT_GETTER(CodeRangeAddressHint, GetCodeRangeAddressHint)
+ 
+ void FunctionInStaticBinaryForAddressHint() {}
+ 
++#if V8_ENABLE_TXM_DUAL_MAP
++std::atomic<base::BoundedPageAllocator*> g_txm_code_range_allocator{nullptr};
++#endif
++
+ }  // anonymous namespace
+ 
++#if V8_ENABLE_TXM_DUAL_MAP
++// static
++base::BoundedPageAllocator* CodeRange::GetGlobalTxmPageAllocator() {
++  return g_txm_code_range_allocator.load(std::memory_order_acquire);
++}
++#endif
++
+ void RedZones::Initialize(base::BoundedPageAllocator* allocator) {
+   allocator_ = allocator;
+ }
+@@ -158,6 +171,14 @@ bool CodeRange::InitReservation(v8::PageAllocator* page_allocator,
+   if (requested <= kMinimumCodeRangeSize) {
+     requested = kMinimumCodeRangeSize;
+   }
++#if V8_ENABLE_TXM_DUAL_MAP
++  // On iOS TXM, every executable page in CodeRange must be prepared/blessed by
++  // the debugger before detach. Cap CodeRange at 192 MiB (768 x 256 KiB slots)
++  // so 100% of it is blessed and covers heavy workloads like 146MB Bun daemon.
++  if (requested > 192 * MB) {
++    requested = 192 * MB;
++  }
++#endif
+ 
+   const size_t kPageSize = NormalPage::kPageSize;
+   const size_t allocate_page_size = page_allocator->AllocatePageSize();
+@@ -184,7 +205,8 @@ bool CodeRange::InitReservation(v8::PageAllocator* page_allocator,
+     params.page_freeing_mode = base::PageFreeingMode::kDiscard;
+   }
+ 
+-#if defined(V8_TARGET_OS_IOS) || defined(V8_TARGET_OS_CHROMEOS)
++#if defined(V8_TARGET_OS_IOS) || defined(V8_TARGET_OS_CHROMEOS) || \
++    V8_ENABLE_TXM_DUAL_MAP
+   // iOS:
+   // We only get one shot at doing MAP_JIT on iOS. So we need to make it
+   // the least restrictive so it succeeds otherwise we will terminate the
+@@ -383,7 +405,7 @@ bool CodeRange::InitReservation(v8::PageAllocator* page_allocator,
+ // required for recommit.
+ // iOS cannot adjust page permissions for MAP_JIT'd pages, they are set as RWX
+ // at the start.
+-#if !defined(V8_OS_WIN) && !defined(V8_OS_IOS)
++#if !defined(V8_OS_WIN) && !defined(V8_OS_IOS) && !V8_ENABLE_TXM_DUAL_MAP
+   if (params.page_initialization_mode ==
+       base::PageInitializationMode::kRecommitOnly) {
+     void* base = reinterpret_cast<void*>(page_allocator_->begin() +
+@@ -411,6 +433,11 @@ bool CodeRange::InitReservation(v8::PageAllocator* page_allocator,
+   }
+ #endif  // !defined(V8_OS_WIN)
+ 
++#if V8_ENABLE_TXM_DUAL_MAP
++  g_txm_code_range_allocator.store(page_allocator_.get(),
++                                   std::memory_order_release);
++#endif
++
+   return true;
+ }
+ 
+@@ -609,6 +636,11 @@ uint8_t* CodeRange::RemapEmbeddedBuiltins(Isolate* isolate,
+     }
+   }
+ 
++#if V8_ENABLE_TXM_DUAL_MAP
++  memcpy(base::TxmToWritablePtr(embedded_blob_code_copy), embedded_blob_code,
++         embedded_blob_code_size);
++  FlushInstructionCache(embedded_blob_code_copy, embedded_blob_code_size);
++#else
+   if (V8_HEAP_USE_PTHREAD_JIT_WRITE_PROTECT ||
+       V8_HEAP_USE_BECORE_JIT_WRITE_PROTECT || ThreadIsolation::Enabled()) {
+     // iOS code pages are already RWX and don't need to be modified.
+@@ -638,6 +670,7 @@ uint8_t* CodeRange::RemapEmbeddedBuiltins(Isolate* isolate,
+                                   "Re-embedded builtins: set permissions");
+     }
+   }
++#endif  // V8_ENABLE_TXM_DUAL_MAP
+   embedded_blob_code_copy_.store(embedded_blob_code_copy,
+                                  std::memory_order_release);
+   return embedded_blob_code_copy;
+diff --git a/src/heap/code-range.h b/src/heap/code-range.h
+index b42081b8..bf04a35b 100644
+--- a/src/heap/code-range.h
++++ b/src/heap/code-range.h
+@@ -146,6 +146,10 @@ class CodeRange final : public VirtualMemoryCage {
+   bool InitReservation(v8::PageAllocator* page_allocator, size_t requested,
+                        bool immutable);
+ 
++#if V8_ENABLE_TXM_DUAL_MAP
++  static base::BoundedPageAllocator* GetGlobalTxmPageAllocator();
++#endif
++
+   V8_EXPORT_PRIVATE void Free();
+ 
+   // Remap and copy the embedded builtins into this CodeRange. This method is
+diff --git a/src/heap/memory-allocator.cc b/src/heap/memory-allocator.cc
+index 8aa85306..cee4dfda 100644
+--- a/src/heap/memory-allocator.cc
++++ b/src/heap/memory-allocator.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "src/base/address-region.h"
+ #include "src/base/macros.h"
++#include "src/base/platform/ios-txm-jit.h"
+ #include "src/common/globals.h"
+ #include "src/execution/isolate.h"
+ #include "src/flags/flags.h"
+@@ -261,7 +262,7 @@ void MemoryAllocator::PartialFreeMemory(BasePage* chunk, Address start_free,
+     DCHECK_EQ(chunk->ChunkAddress() + chunk->size(), chunk->area_end());
+ 
+     if ((V8_HEAP_USE_PTHREAD_JIT_WRITE_PROTECT ||
+-         V8_HEAP_USE_BECORE_JIT_WRITE_PROTECT) &&
++         V8_HEAP_USE_BECORE_JIT_WRITE_PROTECT || V8_ENABLE_TXM_DUAL_MAP) &&
+         !isolate_->jitless()) {
+       DCHECK(isolate_->RequiresCodeRange());
+       DiscardSealedMemoryScope discard_scope("Partially free memory.");
+@@ -458,7 +459,9 @@ NormalPage* MemoryAllocator::AllocatePage(
+       &trusted_flags);
+   if (executable) {
+     RwxMemoryWriteScope scope("Initialize a new MemoryChunk.");
+-    new (chunk_info->chunk) MemoryChunk(trusted_flags, metadata);
++    new (base::TxmToWritablePtr(chunk_info->chunk))
++        MemoryChunk(reinterpret_cast<Address>(chunk_info->chunk), trusted_flags,
++                    metadata);
+ #ifdef DEBUG
+     RegisterExecutableMemoryChunk(metadata);
+ #endif  // DEBUG
+@@ -540,7 +543,9 @@ LargePage* MemoryAllocator::AllocateLargePage(LargeObjectSpace* space,
+                 std::move(chunk_info->reservation), executable, &trusted_flags);
+   if (executable) {
+     RwxMemoryWriteScope scope("Initialize a new MemoryChunk.");
+-    new (chunk_info->chunk) MemoryChunk(trusted_flags, metadata);
++    new (base::TxmToWritablePtr(chunk_info->chunk))
++        MemoryChunk(reinterpret_cast<Address>(chunk_info->chunk), trusted_flags,
++                    metadata);
+ #ifdef DEBUG
+     RegisterExecutableMemoryChunk(metadata);
+ #endif  // DEBUG
+diff --git a/src/heap/memory-chunk.cc b/src/heap/memory-chunk.cc
+index c2bb1970..49da81d7 100644
+--- a/src/heap/memory-chunk.cc
++++ b/src/heap/memory-chunk.cc
+@@ -44,6 +44,10 @@ constexpr MemoryChunk::MainThreadFlags
+     MemoryChunk::kSkipEvacuationSlotsRecordingMask;
+ 
+ MemoryChunk::MemoryChunk(MainThreadFlags flags, BasePage* metadata)
++    : MemoryChunk(address(), flags, metadata) {}
++
++MemoryChunk::MemoryChunk(Address chunk_address, MainThreadFlags flags,
++                         BasePage* metadata)
+     : untrusted_main_thread_flags_(flags)
+ #ifndef V8_ENABLE_SANDBOX
+       ,
+@@ -51,7 +55,7 @@ MemoryChunk::MemoryChunk(MainThreadFlags flags, BasePage* metadata)
+ #endif
+ {
+ #ifdef V8_ENABLE_SANDBOX
+-  auto metadata_index = MetadataTableIndex(address());
++  auto metadata_index = MetadataTableIndex(chunk_address);
+   IsolateGroup::BasePageTableEntry* metadata_pointer_table =
+       MetadataTableAddress();
+   DCHECK_IMPLIES(metadata_pointer_table[metadata_index].metadata() != nullptr,
+@@ -59,6 +63,8 @@ MemoryChunk::MemoryChunk(MainThreadFlags flags, BasePage* metadata)
+   metadata_pointer_table[metadata_index].SetMetadata(
+       metadata, Isolate::FromHeap(metadata->heap()));
+   metadata_index_ = metadata_index;
++#else
++  USE(chunk_address);
+ #endif
+ }
+ 
+diff --git a/src/heap/memory-chunk.h b/src/heap/memory-chunk.h
+index b3be665e..1c2b073d 100644
+--- a/src/heap/memory-chunk.h
++++ b/src/heap/memory-chunk.h
+@@ -181,6 +181,7 @@ class V8_EXPORT_PRIVATE MemoryChunk final {
+   }
+ 
+   MemoryChunk(MainThreadFlags flags, BasePage* metadata);
++  MemoryChunk(Address chunk_address, MainThreadFlags flags, BasePage* metadata);
+ 
+   V8_INLINE Address address() const { return reinterpret_cast<Address>(this); }
+ 
+diff --git a/src/heap/mutable-page-inl.h b/src/heap/mutable-page-inl.h
+index d5e99637..0435cd41 100644
+--- a/src/heap/mutable-page-inl.h
++++ b/src/heap/mutable-page-inl.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_HEAP_MUTABLE_PAGE_INL_H_
+ #define V8_HEAP_MUTABLE_PAGE_INL_H_
+ 
++#include "src/base/platform/ios-txm-jit.h"
+ #include "src/heap/mutable-page.h"
+ // Include the non-inl header before the rest of the headers.
+ 
+@@ -80,7 +81,8 @@ V8_INLINE void MutablePage::RawSetTrustedAndUntrustedFlags(
+   SBXCHECK_EQ(untrusted_main_thread_flags, trusted_main_thread_flags_);
+ #endif  // V8_ENABLE_SANDBOX
+   trusted_main_thread_flags_ = new_flags;
+-  Chunk()->untrusted_main_thread_flags_ = trusted_main_thread_flags_;
++  base::TxmToWritablePtr(Chunk())->untrusted_main_thread_flags_ =
++      trusted_main_thread_flags_;
+ }
+ 
+ void MutablePage::SetFlagsUnlocked(MemoryChunk::MainThreadFlags flags,
+diff --git a/src/heap/sweeper.cc b/src/heap/sweeper.cc
+index 7195f390..501935d5 100644
+--- a/src/heap/sweeper.cc
++++ b/src/heap/sweeper.cc
+@@ -12,6 +12,7 @@
+ 
+ #include "src/base/atomic-utils.h"
+ #include "src/base/logging.h"
++#include "src/base/platform/ios-txm-jit.h"
+ #include "src/common/globals.h"
+ #include "src/common/synchronization-point-support.h"
+ #include "src/execution/isolate-inl.h"
+@@ -1085,15 +1086,17 @@ void Sweeper::ZeroOrDiscardUnusedMemory(NormalPage* page, Address addr,
+     if (v8_flags.zero_unused_memory) {
+       // Now zero unused memory right before and after the discarded OS pages to
+       // help with OS page compression.
+-      memset(reinterpret_cast<void*>(unused_start), 0,
+-             discard_area->begin() - unused_start);
+-      memset(reinterpret_cast<void*>(discard_area->end()), 0,
+-             unused_end - discard_area->end());
++      memset(reinterpret_cast<void*>(base::TxmToWritableAddress(unused_start)),
++             0, discard_area->begin() - unused_start);
++      memset(reinterpret_cast<void*>(
++                 base::TxmToWritableAddress(discard_area->end())),
++             0, unused_end - discard_area->end());
+     }
+   } else if (v8_flags.zero_unused_memory) {
+     // Unused memory does not span a full OS page. Simply clear all of the
+     // unused memory. This helps with OS page compression.
+-    memset(reinterpret_cast<void*>(unused_start), 0, unused_end - unused_start);
++    memset(reinterpret_cast<void*>(base::TxmToWritableAddress(unused_start)), 0,
++           unused_end - unused_start);
+   }
+ }
+ 
+diff --git a/src/wasm/wasm-code-manager.cc b/src/wasm/wasm-code-manager.cc
+index 16f8ee84..30d56e0a 100644
+--- a/src/wasm/wasm-code-manager.cc
++++ b/src/wasm/wasm-code-manager.cc
+@@ -64,10 +64,10 @@
+ #include "src/diagnostics/unwinding-info-win64.h"
+ #endif  // V8_OS_WIN64
+ 
+-#if defined(V8_OS_IOS)
++#if defined(V8_OS_IOS) || V8_ENABLE_TXM_DUAL_MAP
+ #include "src/heap/code-range.h"
+ #include "src/init/isolate-group.h"
+-#endif  // V8_OS_IOS
++#endif  // V8_OS_IOS || V8_ENABLE_TXM_DUAL_MAP
+ #define TRACE_HEAP(...)                                       \
+   do {                                                        \
+     if (v8_flags.trace_wasm_native_heap) PrintF(__VA_ARGS__); \
+@@ -2193,9 +2193,8 @@ NativeModule::~NativeModule() {
+ 
+ namespace {
+ v8::PageAllocator* GetPageAllocator() {
+-#ifdef V8_OS_IOS
+-  // On iOS, MAP_JIT can only be used once per process, and the CodeRange
+-  // already uses it. Therefore, Wasm code must be allocated from the
++#if defined(V8_OS_IOS) || V8_ENABLE_TXM_DUAL_MAP
++  // On iOS / TXM dual-map, Wasm code must be allocated from the
+   // CodeRange's page allocator instead of the platform page allocator.
+   if (internal::IsolateGroup* isolate_group =
+           internal::IsolateGroup::current()) {
+@@ -2206,26 +2205,29 @@ v8::PageAllocator* GetPageAllocator() {
+       }
+     }
+   }
+-  // On iOS, the CodeRange must be initialized and provide a valid page
+-  // allocator. Falling through to GetPlatformPageAllocator() would fail
+-  // because MAP_JIT can only be called once per process.
++#if V8_ENABLE_TXM_DUAL_MAP
++  if (base::BoundedPageAllocator* allocator =
++          internal::CodeRange::GetGlobalTxmPageAllocator()) {
++    return allocator;
++  }
++#endif
+   UNREACHABLE();
+ #else
+   return GetPlatformPageAllocator();
+-#endif  // V8_OS_IOS
++#endif  // V8_OS_IOS || V8_ENABLE_TXM_DUAL_MAP
+ }
+ }  // namespace
+ WasmCodeManager::WasmCodeManager()
+     : max_committed_code_space_(v8_flags.wasm_max_committed_code_mb * MB),
+       critical_committed_code_space_(max_committed_code_space_ / 2),
+-#ifdef V8_OS_IOS
++#if defined(V8_OS_IOS) || V8_ENABLE_TXM_DUAL_MAP
+       // On iOS, the CodeRange is not yet initialized when WasmCodeManager is
+       // constructed, so we cannot query it for a hint address.
+       next_code_space_hint_(kNullAddress)
+ #else
+       next_code_space_hint_(reinterpret_cast<Address>(
+           GetPlatformPageAllocator()->GetRandomMmapAddr()))
+-#endif  // V8_OS_IOS
++#endif  // V8_OS_IOS || V8_ENABLE_TXM_DUAL_MAP
+ {
+   // Check that --wasm-max-code-space-size-mb is not set bigger than the default
+   // value. Otherwise we run into DCHECKs or other crashes later.
+@@ -2293,7 +2295,7 @@ void WasmCodeManager::Decommit(base::AddressRegion region) {
+   DCHECK_LE(region.size(), old_committed);
+   TRACE_HEAP("Decommitting system pages 0x%" PRIxPTR ":0x%" PRIxPTR "\n",
+              region.begin(), region.end());
+-#ifdef V8_OS_IOS
++#if defined(V8_OS_IOS) || V8_ENABLE_TXM_DUAL_MAP
+   // iOS devices do not support toggling the page permissions after a MAP_JIT
+   // call. See https://developer.apple.com/forums/thread/672804
+   // Use DiscardSystemPages instead, which uses madvise() to release
+@@ -2357,7 +2359,7 @@ VirtualMemory WasmCodeManager::TryAllocate(size_t size) {
+   // required for recommit.
+   // iOS cannot adjust page permissions for MAP_JIT'd pages, they are set as RWX
+   // at the start.
+-#if !defined(V8_OS_WIN) && !defined(V8_OS_IOS)
++#if !defined(V8_OS_WIN) && !defined(V8_OS_IOS) && !V8_ENABLE_TXM_DUAL_MAP
+   bool success = false;
+   if (MemoryProtectionKeysEnabled()) {
+ #if V8_HAS_PKU_JIT_WRITE_PROTECT
