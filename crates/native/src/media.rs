@@ -65,6 +65,18 @@ impl MediaError {
     }
 }
 
+/// Report whether the active `self` desktop backend carries system audio.
+pub async fn audio_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    if crate::android_scrcpy::is_configured() {
+        return false;
+    }
+    if matches!(crate::screen_bridge::supported().await, Ok(Some(_))) {
+        return false;
+    }
+    cfg!(target_os = "macos")
+}
+
 /// Video codec support is probed only when explicitly requested.
 pub async fn supported_video_codecs(display_id: u32) -> Result<Vec<String>, MediaError> {
     tokio::task::spawn_blocking(move || {
@@ -72,9 +84,8 @@ pub async fn supported_video_codecs(display_id: u32) -> Result<Vec<String>, Medi
         if crate::android_scrcpy::is_configured() {
             return crate::android_scrcpy::supported_video_codecs_sync(display_id);
         }
-        #[cfg(target_os = "linux")]
-        if crate::ios_screen::is_configured() {
-            return crate::ios_screen::supported_video_codecs_sync(display_id);
+        if let Some(codecs) = crate::screen_bridge::supported_video_codecs_sync(display_id)? {
+            return Ok(codecs);
         }
         #[cfg(windows)]
         if let Some(mut client) = crate::windows_desktop::Client::connect()? {
@@ -98,7 +109,7 @@ pub async fn supported_video_codecs(display_id: u32) -> Result<Vec<String>, Medi
 pub async fn displays() -> Result<Vec<Display>, MediaError> {
     #[cfg(target_os = "linux")]
     if !crate::android_scrcpy::is_configured()
-        && !crate::ios_screen::is_configured()
+        && !crate::screen_bridge::has_self_bridge_candidate()
         && deskfleet_linux_desktop::backend() == deskfleet_linux_desktop::Backend::Wayland
     {
         deskfleet_wayland::restore_access()
@@ -110,9 +121,8 @@ pub async fn displays() -> Result<Vec<Display>, MediaError> {
         if crate::android_scrcpy::is_configured() {
             return Ok(crate::android_scrcpy::displays_sync()?);
         }
-        #[cfg(target_os = "linux")]
-        if crate::ios_screen::is_configured() {
-            return Ok(crate::ios_screen::displays_sync()?);
+        if let Some(displays) = crate::screen_bridge::displays_sync()? {
+            return Ok(displays);
         }
         #[cfg(windows)]
         if let Some(mut client) = crate::windows_desktop::Client::connect()? {
@@ -130,6 +140,12 @@ pub async fn displays() -> Result<Vec<Display>, MediaError> {
 /// # Errors
 /// Returns an error if the permission worker fails.
 pub async fn check_screen_capture_access() -> Result<Option<bool>, MediaError> {
+    if let Some(access) = crate::screen_bridge::check_access()
+        .await
+        .map_err(CaptureError::Platform)?
+    {
+        return Ok(Some(access.screen_capture));
+    }
     Ok(tokio::task::spawn_blocking(deskfleet_capture::check_screen_capture_access).await?)
 }
 
@@ -142,6 +158,12 @@ pub async fn check_screen_capture_access() -> Result<Option<bool>, MediaError> {
 ///
 /// Returns an error if the permission worker or System Settings fails.
 pub async fn request_screen_capture_access() -> Result<Option<bool>, MediaError> {
+    if let Some(access) = crate::screen_bridge::check_access()
+        .await
+        .map_err(CaptureError::Platform)?
+    {
+        return Ok(Some(access.screen_capture));
+    }
     tokio::task::spawn_blocking(|| {
         let granted = deskfleet_capture::request_screen_capture_access();
         #[cfg(target_os = "macos")]
@@ -227,8 +249,7 @@ enum CaptureSource {
     Local(Box<CapturePipeline>),
     #[cfg(target_os = "linux")]
     Android(crate::android_scrcpy::ScrcpyCapture),
-    #[cfg(target_os = "linux")]
-    Ios(crate::ios_screen::IosScreenCapture),
+    Bridge(crate::screen_bridge::ScreenBridgeCapture),
     #[cfg(windows)]
     Service(crate::windows_desktop::Client),
 }
@@ -241,11 +262,10 @@ impl CaptureSource {
                 config, codec, audio,
             )?));
         }
-        #[cfg(target_os = "linux")]
-        if crate::ios_screen::is_configured() {
-            return Ok(Self::Ios(crate::ios_screen::IosScreenCapture::open(
-                config, codec, audio,
-            )?));
+        if let Some(bridge) =
+            crate::screen_bridge::ScreenBridgeCapture::open_self(&config, codec, audio)?
+        {
+            return Ok(Self::Bridge(bridge));
         }
         #[cfg(windows)]
         if let Some(mut client) = crate::windows_desktop::Client::connect()? {
@@ -277,8 +297,7 @@ impl CaptureSource {
             }
             #[cfg(target_os = "linux")]
             Self::Android(client) => client.poll(keyframe, video_paused),
-            #[cfg(target_os = "linux")]
-            Self::Ios(client) => client.poll(keyframe, estimate_bps, video_paused),
+            Self::Bridge(client) => client.poll(keyframe, estimate_bps, video_paused),
             #[cfg(windows)]
             Self::Service(client) => {
                 let target = estimate_bps.map(|estimate| estimate as u32);
@@ -292,8 +311,7 @@ impl CaptureSource {
             Self::Local(pipeline) => (*pipeline).stop(),
             #[cfg(target_os = "linux")]
             Self::Android(client) => client.stop(),
-            #[cfg(target_os = "linux")]
-            Self::Ios(client) => client.stop(),
+            Self::Bridge(client) => client.stop(),
             #[cfg(windows)]
             Self::Service(mut client) => client.stop(),
         }

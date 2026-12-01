@@ -2,8 +2,6 @@
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod android_scrcpy;
-#[cfg(any(target_os = "linux", test))]
-pub(crate) mod ios_screen;
 pub mod desktop_access;
 pub mod filesystem_permissions;
 pub mod input;
@@ -16,6 +14,7 @@ pub mod notification_permissions;
 #[cfg(target_os = "macos")]
 mod permission_settings;
 pub mod rtc;
+pub(crate) mod screen_bridge;
 pub mod speech;
 pub mod system_status;
 pub mod terminal;

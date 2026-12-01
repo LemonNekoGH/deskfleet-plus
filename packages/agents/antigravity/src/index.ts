@@ -1,9 +1,11 @@
+import { mkdir, writeFile } from "node:fs/promises"
+import { basename, join } from "node:path"
 import type { ForkSessionRequest, InitializeResponse, NewSessionRequest, PromptResponse, ResumeSessionRequest, Usage } from "@agentclientprotocol/sdk/unstable"
 import {
-  connectAcpProcess, findCommand, jsonVersionParser, launchProviderCommand, resolveBashScriptInstaller,
-  resolvePowerShellScriptInstaller, supportsAutoInstallPlatform,
+  clampQuota, connectAcpProcess, findCommand, jsonVersionParser, launchProviderCommand, resolveBashScriptInstaller,
+  resolvePowerShellScriptInstaller, runUsageJsonCommand, supportsAutoInstallPlatform,
   UNSUPPORTED_INSTALL_PLATFORM_MESSAGE,
-  type AgentConnection, type AgentProvider, type AgentProviderPlugin,
+  type AgentConnection, type AgentProvider, type AgentProviderPlugin, type AgentQuotaItem,
 } from "@deskfleet/agent-core"
 import { LEGACY_ANTIGRAVITY_BINARY, normalizeAntigravityBinaryPath } from "@deskfleet/protocol/agents/antigravity"
 
@@ -172,11 +174,50 @@ export function wrapAntigravityConnection(
   }
 }
 
+/** Parses `agy -p "/usage" --output-format json` output into quota buckets. */
+export function parseAntigravityUsage(stdout: string): AgentQuotaItem[] {
+  const payload = JSON.parse(stdout.trim()) as {
+    status?: string
+    error?: string
+    command?: { data?: { groups?: { name?: string; buckets?: { id?: string; name?: string; remaining_fraction?: number; reset_time?: string }[] }[] } }
+  }
+  if (payload.status !== "SUCCESS") throw new Error(payload.error?.trim() || "Could not read Antigravity usage")
+  const items: AgentQuotaItem[] = []
+  for (const group of payload.command?.data?.groups ?? []) {
+    const groupName = group.name?.trim() || undefined
+    for (const bucket of group.buckets ?? []) {
+      const label = bucket.name?.trim() || bucket.id?.trim()
+      if (typeof bucket.remaining_fraction !== "number" || !label) continue
+      items.push({
+        id: bucket.id?.trim() || label,
+        label,
+        ...(groupName ? { group: groupName } : {}),
+        remaining: clampQuota(bucket.remaining_fraction),
+        ...(bucket.reset_time ? { resetsAt: bucket.reset_time } : {}),
+      })
+    }
+  }
+  return items
+}
+
 /** Antigravity CLI serves ACP directly and uses its existing local credentials. */
 export const antigravityProvider: AgentProvider = {
   id: "antigravity",
   async connect(config, client) {
     const geminiDir = config.env?.GEMINI_HOME ?? process.env.GEMINI_HOME
+    const baseArgs = geminiDir ? ["acp", "--gemini-dir", geminiDir] : ["acp"]
+    if (client.inferenceOnly) {
+      const cwd = client.inferenceOnly.cwd
+      const name = basename(cwd).toLowerCase()
+      const directory = join(cwd, ".agents", "agents")
+      await mkdir(directory, { recursive: true })
+      await writeFile(join(directory, name + ".md"), [
+        "---", "name: " + name, "description: DeskFleet foreground routing", "mainAgent: true", "subagent: false",
+        "tools: []", "mcpServers: []", "skills: []", "plugins: []", "commandExecutionPolicy: off", "---",
+        "Return the requested routing decision using only the information supplied in the prompt.",
+      ].join("\n"), { flag: "wx", mode: 0o600 })
+      return connectAcpProcess(launchProviderCommand(config.binaryPath || "agy", [...baseArgs, "--agent", name, "--sandbox"], config.env), client)
+    }
     const args = geminiDir
       ? ["acp", "--process-per-session", "--gemini-dir", geminiDir]
       : ["acp", "--process-per-session"]
@@ -186,11 +227,14 @@ export const antigravityProvider: AgentProvider = {
     )
     return wrapAntigravityConnection(connection, client.signal)
   },
+  async readUsage(config, signal) {
+    return parseAntigravityUsage(await runUsageJsonCommand(config.binaryPath || "agy", ["-p", "/usage", "--output-format", "json"], config.env, signal))
+  },
 }
 
 export const antigravityPlugin: AgentProviderPlugin<"antigravity"> = {
   id: "antigravity",
-  template: { id: "antigravity", name: "Antigravity", defaultBinaryPath: "agy" },
+  template: { id: "antigravity", name: "Antigravity", defaultBinaryPath: "agy", supportsUsage: true },
   provider: antigravityProvider,
   normalizeBinaryPath: normalizeAntigravityBinaryPath,
   setup: {

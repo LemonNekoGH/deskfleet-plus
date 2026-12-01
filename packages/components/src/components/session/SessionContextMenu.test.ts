@@ -1,8 +1,11 @@
+import { useWorkspaceAgentMode } from "../../services/workspace-agent-navigation.ts"
 import { DOMWrapper, flushPromises, mount, type VueWrapper } from "@vue/test-utils"
 import { createPinia, disposePinia, setActivePinia } from "pinia"
 import { afterEach, beforeEach, expect, test, vi } from "vitest"
 import { h } from "vue"
 import { createMemoryHistory, createRouter, RouterLink } from "vue-router"
+import { getClient } from "@deskfleet/client/platform"
+import { platformClientKey } from "../../composables/usePlatformClient.ts"
 import { i18n } from "../../i18n/index.ts"
 import { agentSnapshot } from "../../test/agent.ts"
 import { useAgentSessionsStore } from "../../stores/agent-sessions.ts"
@@ -21,7 +24,7 @@ afterEach(async () => {
   await flushPromises()
 })
 
-async function render(selected = false, disabled = false, archiveState: "active" | "archiving" | "archived" = "active") {
+async function render(selected = false, disabled = false, archiveState: "active" | "archiving" | "archived" = "active", registered = false) {
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: "/sessions/:sessionId", name: "session", component: { template: "<div />" } },
   ] })
@@ -34,20 +37,62 @@ async function render(selected = false, disabled = false, archiveState: "active"
     attachTo: document.body,
     props: { sessionId: "30", title: "Investigate failing checks", context: "directory", archiveState, disabled },
     slots: { default: () => h(RouterLink, { to: "/sessions/30" }, () => "Investigate failing checks") },
-    global: { plugins: [pinia, router, i18n] },
+    global: { plugins: [pinia, router, i18n], provide: registered
+      ? { [platformClientKey as symbol]: { ...getClient(), target: { id: "registered-machine", teamId: "registered-team", local: true } } } : {} },
   })
   return { router, rename, archive, restore, row: wrapper.get("a") }
 }
 
 test.each([false, true])("right-click opens a session menu without navigating (selected: %s)", async selected => {
   const { router, row } = await render(selected)
-  await row.trigger("contextmenu", { button: 2, clientX: 30, clientY: 40 }); await flushPromises()
+  const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 30, clientY: 40 })
+  row.element.dispatchEvent(event)
+  await flushPromises()
+  expect(event.defaultPrevented).toBe(true)
+  const exposed = wrapper!.vm as unknown as { cursor?: { x: number; y: number }; pointerReference?: { getBoundingClientRect(): DOMRect } }
+  expect(exposed.cursor).toEqual({ x: 30, y: 40 })
+  expect(exposed.pointerReference?.getBoundingClientRect()).toMatchObject({ left: 30, top: 40, right: 30, bottom: 40 })
   expect(page().get('[role="menu"]').attributes("aria-label")).toBe("Session actions")
   expect(page().findAll('[role="menuitem"]').map(item => item.text())).toEqual(["Open in new window", "Pin session", "Rename session", "Archive session"])
   expect(router.currentRoute.value.params.sessionId).toBe(selected ? "30" : "31")
   await page().get('[role="menu"]').trigger("keydown", { key: "Escape" }); await flushPromises()
   expect(page().find('[role="menu"]').exists()).toBe(false)
+  expect(exposed.cursor).toBeUndefined()
+  expect(exposed.pointerReference).toBeNull()
   await vi.waitFor(() => expect(document.activeElement).toBe(row.element))
+})
+
+test("touch long-press opens the session menu without overriding Reka's touch anchor", async () => {
+  vi.useFakeTimers()
+  try {
+    const { row } = await render()
+    row.element.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerType: "touch", clientX: 52, clientY: 84 }))
+    await vi.advanceTimersByTimeAsync(750)
+    await flushPromises()
+    expect(page().find('[role="menu"]').exists()).toBe(true)
+    const exposed = wrapper!.vm as unknown as { cursor?: { x: number; y: number }; pointerReference?: unknown }
+    expect(exposed.cursor).toBeUndefined()
+    expect(exposed.pointerReference).toBeNull()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+test("registered project sessions copy a scoped Worker ID only while active and on the bound machine", async () => {
+  useWorkspaceAgentMode().value = true
+  const { row } = await render(false, false, "active", true)
+  const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue()
+  try {
+    await wrapper!.setProps({ projectWorker: true, machineId: "registered-machine" })
+    await row.trigger("keydown", { key: "ContextMenu" }); await flushPromises()
+    await item("Copy ID").trigger("click"); await flushPromises()
+    expect(write).toHaveBeenCalledExactlyOnceWith("@worker[registered-team/registered-machine/30]")
+    await row.trigger("keydown", { key: "ContextMenu" }); await flushPromises()
+    await wrapper!.setProps({ machineId: "another-machine" })
+    expect(page().get('[role="menu"]').find("[data-session-action=copy-id]").exists()).toBe(false)
+    await wrapper!.setProps({ machineId: "registered-machine", archiveState: "archiving" })
+    expect(page().get('[role="menu"]').find("[data-session-action=copy-id]").exists()).toBe(false)
+  } finally { write.mockRestore() }
 })
 
 test("offline sessions can be pinned while session mutations remain disabled", async () => {
@@ -219,3 +264,5 @@ test.each([
   expect(router.currentRoute.value.params.sessionId).toBe("31")
   await vi.waitFor(() => expect(document.activeElement).toBe(row.element))
 })
+
+afterEach(() => { useWorkspaceAgentMode().value = false })

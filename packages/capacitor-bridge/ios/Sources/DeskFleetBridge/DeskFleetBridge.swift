@@ -95,6 +95,7 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
     private lazy var impactFeedback = UIImpactFeedbackGenerator(style: .light)
     private lazy var selectionFeedback = UISelectionFeedbackGenerator()
     private let localFiles = LocalFilesBridge()
+    private let secondaryClickBridge = WebViewSecondaryClickBridge()
     private var rvvmDaemon: RvvmDaemonManager?
     private var screenBridgeServer: IosScreenBridgeServer?
     private var pendingScreenShareCall: CAPPluginCall?
@@ -136,6 +137,10 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
 
     public override func load() {
         super.load()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let webView = self.bridge?.webView else { return }
+            self.secondaryClickBridge.install(on: webView)
+        }
         daemon().autoStartIfEnabled()
     }
 
@@ -884,6 +889,12 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
 
     deinit {
         localFiles.dispose()
+        let secondaryClick = secondaryClickBridge
+        if Thread.isMainThread {
+            secondaryClick.remove()
+        } else {
+            DispatchQueue.main.async { secondaryClick.remove() }
+        }
         let speech = speechInput
         DispatchQueue.main.async { speech?.dispose() }
         pollTimer?.cancel()

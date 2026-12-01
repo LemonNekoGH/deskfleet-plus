@@ -45,13 +45,14 @@ pub async fn secure_attention_supported() -> Result<bool, String> {
 /// Discover capture and encoding without requesting OS authorization.
 pub async fn supported() -> Result<bool, String> {
     #[cfg(target_os = "linux")]
+    if crate::android_scrcpy::is_configured() {
+        return crate::android_scrcpy::supported().await;
+    }
+    if let Some(supported) = crate::screen_bridge::supported().await? {
+        return Ok(supported);
+    }
+    #[cfg(target_os = "linux")]
     {
-        if crate::android_scrcpy::is_configured() {
-            return crate::android_scrcpy::supported().await;
-        }
-        if crate::ios_screen::is_configured() {
-            return crate::ios_screen::supported().await;
-        }
         let selected = backend();
         if selected == Backend::Unavailable {
             return Ok(false);
@@ -93,9 +94,9 @@ pub async fn request_linux(
             let _ = directory;
             return crate::android_scrcpy::check_access().await;
         }
-        if crate::ios_screen::is_configured() {
+        if let Some(access) = crate::screen_bridge::check_access().await? {
             let _ = directory;
-            return crate::ios_screen::check_access().await;
+            return Ok(access);
         }
         match backend() {
             Backend::Wayland => {
@@ -134,8 +135,8 @@ pub async fn check_linux() -> Result<DesktopAccess, String> {
         if crate::android_scrcpy::is_configured() {
             return crate::android_scrcpy::check_access().await;
         }
-        if crate::ios_screen::is_configured() {
-            return crate::ios_screen::check_access().await;
+        if let Some(access) = crate::screen_bridge::check_access().await? {
+            return Ok(access);
         }
         match backend() {
             Backend::Wayland => {
@@ -167,7 +168,7 @@ pub async fn check_linux() -> Result<DesktopAccess, String> {
 pub async fn wait_linux(seen: u32) -> Option<u32> {
     #[cfg(target_os = "linux")]
     if !crate::android_scrcpy::is_configured()
-        && !crate::ios_screen::is_configured()
+        && !crate::screen_bridge::has_self_bridge_candidate()
         && backend() == Backend::Wayland
     {
         return deskfleet_wayland::wait_for_access_change(seen).await;
@@ -181,7 +182,7 @@ pub async fn wait_linux(seen: u32) -> Option<u32> {
 pub async fn close_linux() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     if !crate::android_scrcpy::is_configured()
-        && !crate::ios_screen::is_configured()
+        && !crate::screen_bridge::has_self_bridge_candidate()
         && backend() == Backend::Wayland
     {
         return deskfleet_wayland::shutdown()

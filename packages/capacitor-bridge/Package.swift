@@ -11,7 +11,7 @@ let package = Package(
         )
     ],
     dependencies: [
-        .package(url: "https://github.com/ionic-team/capacitor-swift-pm.git", from: "8.6.2"),
+        .package(url: "https://github.com/ionic-team/capacitor-swift-pm.git", from: "8.6.3"),
         .package(url: "https://github.com/firebase/firebase-ios-sdk.git", exact: "13.2.0")
     ],
     targets: [
@@ -78,6 +78,7 @@ let package = Package(
                 .linkedFramework("UniformTypeIdentifiers"),
                 .linkedFramework("UserNotifications"),
                 .linkedFramework("VideoToolbox"),
+                .linkedFramework("WebKit"),
                 .linkedLibrary("c++"),
                 .linkedLibrary("resolv")
             ]

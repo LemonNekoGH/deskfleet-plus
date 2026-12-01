@@ -179,6 +179,17 @@ change. [Super Agent setup](../../apps/super-agent/README.md) describes
 runtime configuration and the API, and [billing](identity-billing.md#monthly-credits)
 defines the allowance.
 
+The Team conversation list includes active and archived Super Agent Sessions.
+For hosted conversations, the Team binding records the archive flag. Archive
+requests cancellation in Eve and preserves read access. Restore reopens the
+same conversation. Delete ends the Eve Session and tombstones its Team binding.
+The tombstone acknowledges repeated deletion by the owning Team and blocks
+transcript access and replay of create and message receipts. The meter can
+still settle previously accepted work. Eve retains its workflow data.
+For BYOA conversations the owning Machine executes archive, restore, and
+delete. The Team list reads archive state from that registration's synchronized
+Session summary and observes deletions from its inventory.
+
 ### Multiple API instances
 
 API instances share one PostgreSQL database and the same public service origin.
@@ -1020,11 +1031,12 @@ daemon consumers use that directory. Standalone headless daemons default to
 ignores that environment variable and does not import data from the headless
 directory.
 
-On Linux and Windows default profiles, the desktop host stores Session
+On macOS, Linux, and Windows default profiles, the desktop host stores Session
 attachments and default Session worktrees under
-`$XDG_DATA_HOME/deskfleet/daemon` (or `~/.local/share/deskfleet/daemon`) and
-`%LOCALAPPDATA%\deskfleet\daemon`. This layout keeps agent files outside
-configuration directories that terminal sandboxes block. Profiles started with
+`$XDG_DATA_HOME/deskfleet/daemon` (or `~/.local/share/deskfleet/daemon`) on
+macOS and Linux, and `%LOCALAPPDATA%\deskfleet\daemon` on Windows. This layout
+keeps agent files outside configuration directories that terminal sandboxes
+block and avoids spaces in default macOS worktree paths. Profiles started with
 `--user-data-dir` keep all files inside `<userData>/daemon`.
 
 Desktop first-run setup uses a welcome page: account sign-in, a choice to allow

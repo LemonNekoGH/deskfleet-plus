@@ -6,8 +6,10 @@
 	<string>$(CAPACITOR_DEBUG)</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
+	<key>DeskFleetAppGroupIdentifier</key>
+	<string>group.moe.remon.deskfleet.plus</string>
 	<key>CFBundleDisplayName</key>
-        <string>DeskFleet Plus</string>
+	<string>DeskFleet Plus</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>

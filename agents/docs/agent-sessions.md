@@ -481,13 +481,6 @@ Antigravity CLI 1.5.15 and later keep `session/prompt` open natively while
 non-daemon background tasks and subagents run. Earlier CLI versions can complete
 a turn before those background tasks finish.
 
-Users can check their account quota with `/usage` in the Antigravity CLI.
-DeskFleet omits the Antigravity quota menu because Google does not support
-wrapping `agy -p` in third-party applications on consumer plans. The former
-menu used this headless mode to run `/usage` when the user opened the agent
-selector. See the [Antigravity FAQ](https://antigravity.google/docs/faq/)
-and [Additional Terms of Service, section 6](https://antigravity.google/terms).
-
 The ACP template
 runs an ACP-compatible executable directly over stdio, with `acp-agent` as its
 default binary. Blank paths use the template default. Overrides are added to the
@@ -597,7 +590,14 @@ the daemon reconciles those same receipts against durable Session outcomes.
 Every mutation has a client-generated UUID `operationId` and a daemon-assigned
 command ID. Its actor comes from the authenticated connection, never request
 parameters or `_meta`. The actor contains `kind`, optional `userId`, an optional
-qualified `sourceMachine`, and optional `deviceId`. Input authors and the people selecting
+qualified `sourceMachine`, and optional `deviceId`. For Session creation and
+prompt submission through local or remote MCP tools, the target daemon marks
+the actor with `via: "mcp"` for a regular Agent or `via: "super_agent_mcp"`
+for a Super Agent. The issuing Session determines this attribution. The
+Session's `createdBy` records the creator
+even when creation has no initial prompt. Each input records its own author,
+so a human and an Agent can send messages under the same account in one Session.
+Earlier records can lack provenance. Input authors and the people selecting
 those inputs for steering are recorded separately. Default backlog dispatch is
 a system action. The target machine is the daemon's catalog identity.
 
@@ -926,6 +926,12 @@ the provider answers. Competing delivery attempts fail and leave the unconsumed
 input available for explicit retry.
 
 ### Strict steering boundary
+
+Project conversations can pass `requireUnshared: true` to `_deskfleet/turn/cancel`.
+The daemon verifies the named turn inside the journal transaction and rejects
+this request if another input is joining or already shares that turn. Clients
+stopping an explicitly selected whole turn omit the flag. A steer arriving
+after cancellation starts uses the existing next-turn fallback.
 
 The pinned `@agentclientprotocol/codex-acp` 2.3.0 package has a repository patch
 for strict steering. The bundled `@agentclientprotocol/claude-agent-acp` 0.107.0

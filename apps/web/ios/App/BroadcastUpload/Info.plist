@@ -4,6 +4,8 @@
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>DeskFleetAppGroupIdentifier</key>
+	<string>group.moe.remon.deskfleet.plus</string>
 	<key>CFBundleDisplayName</key>
 	<string>DeskFleet Plus</string>
 	<key>CFBundleExecutable</key>
