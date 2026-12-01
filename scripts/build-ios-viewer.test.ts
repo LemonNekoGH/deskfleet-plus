@@ -255,7 +255,7 @@ test("pinned iOS unkernel + V8 TXM artifacts, build.rs, CI workflow, Xcode wirin
   assert.match(UNKERNEL_CORE_MJS_SHA256, /^[0-9a-f]{64}$/)
   assert.match(STIKJIT_SPEC.sha256, /^[0-9a-f]{64}$/)
 
-  const patchPath = join(repoRoot, "packages/capacitor-bridge/ios/unkernel-v8/patches/v8-ios-txm-dual-map.patch")
+  const patchPath = join(repoRoot, "packages/capacitor-bridge/unkernel-v8/patches/v8-ios-txm-dual-map.patch")
   assert.equal(existsSync(patchPath), true)
   const patchText = readFileSync(patchPath, "utf8")
   assert.match(patchText, /v8_txm_jit_detach/)
@@ -264,11 +264,11 @@ test("pinned iOS unkernel + V8 TXM artifacts, build.rs, CI workflow, Xcode wirin
 
   // unkernel-core.js must be generated at build time via build.rs, not vendored in git.
   assert.equal(
-    existsSync(join(repoRoot, "packages/capacitor-bridge/ios/unkernel-v8/build.rs")),
+    existsSync(join(repoRoot, "packages/capacitor-bridge/unkernel-v8/build.rs")),
     true,
   )
   assert.equal(
-    existsSync(join(repoRoot, "packages/capacitor-bridge/ios/unkernel-v8/assets/unkernel-core.js")),
+    existsSync(join(repoRoot, "packages/capacitor-bridge/unkernel-v8/assets/unkernel-core.js")),
     false,
   )
 

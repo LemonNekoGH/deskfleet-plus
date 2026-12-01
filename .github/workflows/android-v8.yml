@@ -1,0 +1,68 @@
+name: Build Android V8 Archive
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish rusty_v8-152.2.0-android-arm64.tar.gz to a GitHub Release tag
+        type: boolean
+        required: false
+        default: false
+      release_tag:
+        description: GitHub Release tag to create or update when publish_release is true
+        type: string
+        required: false
+        default: android-v8-152.2.0
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build rusty_v8 (aarch64-linux-android)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up build environment
+        uses: ./.github/actions/setup-build
+        with:
+          github-token: ${{ github.token }}
+          tools: node rust ninja python
+          install-native-deps: "false"
+
+      - name: Build librusty_v8.a for Android arm64
+        run: node scripts/build-android-v8.ts
+
+      - name: Upload Android V8 archive artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rusty-v8-android-arm64
+          path: |
+            target/android-v8-dist/rusty_v8-152.2.0-android-arm64.tar.gz
+            target/android-v8-dist/rusty_v8-152.2.0-android-arm64.tar.gz.sha256
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="target/android-v8-dist/rusty_v8-152.2.0-android-arm64.tar.gz"
+          SHA_FILE="${ARCHIVE}.sha256"
+          NOTES="Prebuilt unpatched JIT-enabled \`rusty_v8 v152.2.0\` static archive (\`librusty_v8.a\` + \`src_binding.rs\`) for \`aarch64-linux-android\`, built via \`scripts/build-android-v8.ts\`."
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$ARCHIVE" "$SHA_FILE" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$ARCHIVE" "$SHA_FILE" \
+              --title "Android V8 Archive (${RELEASE_TAG})" \
+              --notes "$NOTES" \
+              --prerelease \
+              --latest=false
+          fi

@@ -83,10 +83,10 @@ internal final class IosScreenBridgeServer: @unchecked Sendable {
 
     // MARK: - Server Lifecycle
 
-    func ensureStarted() -> UnkernelDaemonCommands.ScreenBridgeConfig? {
+    func ensureStarted() -> IosScreenShareProtocol.ScreenBridgeConfig? {
         lock.lock()
         if boundPort > 0 && listenFd >= 0 && !stopped {
-            let cfg = UnkernelDaemonCommands.ScreenBridgeConfig(
+            let cfg = IosScreenShareProtocol.ScreenBridgeConfig(
                 host: IosScreenShareProtocol.guestBridgeHost,
                 port: boundPort,
                 token: authToken
@@ -146,7 +146,7 @@ internal final class IosScreenBridgeServer: @unchecked Sendable {
             _ = self?.refreshStatus(probeCoreDevice: true)
         }
 
-        return UnkernelDaemonCommands.ScreenBridgeConfig(
+        return IosScreenShareProtocol.ScreenBridgeConfig(
             host: IosScreenShareProtocol.guestBridgeHost,
             port: port,
             token: authToken

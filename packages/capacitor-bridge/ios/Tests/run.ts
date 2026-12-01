@@ -13,17 +13,13 @@ try {
   copyFileSync(new URL("../Sources/DeskFleetBridge/RemoteDesktopModifiers.swift", import.meta.url), join(workspace, "Sources", "DeskFleetLocalFiles", "RemoteDesktopModifiers.swift"))
   copyFileSync(new URL("../Sources/DeskFleetBridge/RemoteDesktopInputState.swift", import.meta.url), join(workspace, "Sources", "DeskFleetLocalFiles", "RemoteDesktopInputState.swift"))
   copyFileSync(new URL("../Sources/DeskFleetBridge/RemoteDesktopControlState.swift", import.meta.url), join(workspace, "Sources", "DeskFleetLocalFiles", "RemoteDesktopControlState.swift"))
-  copyFileSync(new URL("../Sources/DeskFleetBridge/UnkernelDaemonCommands.swift", import.meta.url), join(workspace, "Sources", "DeskFleetLocalFiles", "UnkernelDaemonCommands.swift"))
   copyFileSync(new URL("../Sources/DeskFleetBridge/UnkernelJitRouting.swift", import.meta.url), join(workspace, "Sources", "DeskFleetLocalFiles", "UnkernelJitRouting.swift"))
-  copyFileSync(new URL("../Sources/DeskFleetBridge/UnkernelLocalDaemonLifecycle.swift", import.meta.url), join(workspace, "Sources", "DeskFleetLocalFiles", "UnkernelLocalDaemonLifecycle.swift"))
   copyFileSync(new URL("../Sources/DeskFleetBridge/IosScreenShareShared.swift", import.meta.url), join(workspace, "Sources", "DeskFleetLocalFiles", "IosScreenShareShared.swift"))
   copyFileSync(new URL("./LocalFilesEndpointTests.swift", import.meta.url), join(workspace, "Tests", "DeskFleetLocalFilesTests", "LocalFilesEndpointTests.swift"))
   copyFileSync(new URL("./RemoteDesktopModifiersTests.swift", import.meta.url), join(workspace, "Tests", "DeskFleetLocalFilesTests", "RemoteDesktopModifiersTests.swift"))
   copyFileSync(new URL("./RemoteDesktopInputStateTests.swift", import.meta.url), join(workspace, "Tests", "DeskFleetLocalFilesTests", "RemoteDesktopInputStateTests.swift"))
   copyFileSync(new URL("./RemoteDesktopControlStateTests.swift", import.meta.url), join(workspace, "Tests", "DeskFleetLocalFilesTests", "RemoteDesktopControlStateTests.swift"))
-  copyFileSync(new URL("./UnkernelDaemonCommandsTests.swift", import.meta.url), join(workspace, "Tests", "DeskFleetLocalFilesTests", "UnkernelDaemonCommandsTests.swift"))
   copyFileSync(new URL("./UnkernelJitRoutingTests.swift", import.meta.url), join(workspace, "Tests", "DeskFleetLocalFilesTests", "UnkernelJitRoutingTests.swift"))
-  copyFileSync(new URL("./UnkernelLocalDaemonLifecycleTests.swift", import.meta.url), join(workspace, "Tests", "DeskFleetLocalFilesTests", "UnkernelLocalDaemonLifecycleTests.swift"))
   copyFileSync(new URL("./IosScreenShareTests.swift", import.meta.url), join(workspace, "Tests", "DeskFleetLocalFilesTests", "IosScreenShareTests.swift"))
   writeFileSync(join(workspace, "Package.swift"), `// swift-tools-version: 5.9
 import PackageDescription

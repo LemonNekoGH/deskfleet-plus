@@ -9,10 +9,39 @@ use crate::disk;
 use crate::net::{NetCommand, NetEvent, NetRuntime};
 use crate::{VmConfigOwned, VmShared};
 
+#[cfg(target_vendor = "apple")]
 unsafe extern "C" {
     fn v8_txm_jit_detach();
-    #[cfg(target_vendor = "apple")]
     fn arc4random_buf(buf: *mut libc::c_void, nbytes: libc::size_t);
+}
+
+#[cfg(target_os = "android")]
+unsafe extern "C" {
+    fn __android_log_write(
+        prio: libc::c_int,
+        tag: *const libc::c_char,
+        text: *const libc::c_char,
+    ) -> libc::c_int;
+}
+
+fn host_stderr_log(msg: &str) {
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(c_msg) = std::ffi::CString::new(msg.replace('\0', " ")) {
+            const ANDROID_LOG_INFO: libc::c_int = 4;
+            unsafe {
+                __android_log_write(
+                    ANDROID_LOG_INFO,
+                    c"DeskFleetUnkernel".as_ptr(),
+                    c_msg.as_ptr(),
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        eprintln!("{msg}");
+    }
 }
 
 static V8_PLATFORM: OnceLock<v8::SharedRef<v8::Platform>> = OnceLock::new();
@@ -50,13 +79,9 @@ fn fn_now_ms(
     rv.set(v8::Number::new(scope, ms).into());
 }
 
-fn fn_log(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue,
-) {
+fn fn_log(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let msg = args.get(0).to_rust_string_lossy(scope);
-    eprintln!("{msg}");
+    host_stderr_log(&msg);
     CTX.with(|c| {
         if let Some(env) = c.borrow().as_ref() {
             let mut line = msg.into_bytes();
@@ -108,7 +133,23 @@ fn fn_random_fill(
     unsafe {
         arc4random_buf(slice.as_mut_ptr().cast(), slice.len());
     }
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut offset = 0;
+        while offset < slice.len() {
+            let n = unsafe {
+                libc::getrandom(slice[offset..].as_mut_ptr().cast(), slice.len() - offset, 0)
+            };
+            if n > 0 {
+                offset += n as usize;
+            } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
     {
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15
             ^ CTX.with(|c| {
@@ -159,11 +200,7 @@ fn fn_clear_timer(
     });
 }
 
-fn fn_exit(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue,
-) {
+fn fn_exit(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let code = args.get(0).int32_value(scope).unwrap_or(0);
     CTX.with(|c| {
         if let Some(env) = c.borrow_mut().as_mut() {
@@ -240,54 +277,90 @@ fn view_to_vec(val: v8::Local<v8::Value>) -> Vec<u8> {
     }
 }
 
-fn fn_net_tcp_connect(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+fn fn_net_tcp_connect(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let host = args.get(1).to_rust_string_lossy(scope);
     let port = args.get(2).uint32_value(scope).unwrap_or(0) as u16;
     send_net_cmd(NetCommand::TcpConnect { id, host, port });
 }
 
-fn fn_net_tcp_write(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+fn fn_net_tcp_write(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let data = view_to_vec(args.get(1));
     send_net_cmd(NetCommand::TcpWrite { id, data });
 }
 
-fn fn_net_tcp_end(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+fn fn_net_tcp_end(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     send_net_cmd(NetCommand::TcpEnd { id });
 }
 
-fn fn_net_tcp_destroy(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+fn fn_net_tcp_destroy(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     send_net_cmd(NetCommand::TcpDestroy { id });
 }
 
-fn fn_net_tcp_pause(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+fn fn_net_tcp_pause(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let paused = args.get(1).boolean_value(scope);
     send_net_cmd(NetCommand::TcpPause { id, paused });
 }
 
-fn fn_net_udp_open(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+fn fn_net_udp_open(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let host = args.get(1).to_rust_string_lossy(scope);
     let port = args.get(2).uint32_value(scope).unwrap_or(0) as u16;
     send_net_cmd(NetCommand::UdpOpen { id, host, port });
 }
 
-fn fn_net_udp_send(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+fn fn_net_udp_send(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let data = view_to_vec(args.get(1));
     send_net_cmd(NetCommand::UdpSend { id, data });
 }
 
-fn fn_net_udp_close(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+fn fn_net_udp_close(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     send_net_cmd(NetCommand::UdpClose { id });
 }
 
-fn fn_net_dns_lookup(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+fn fn_net_dns_lookup(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let name = args.get(1).to_rust_string_lossy(scope);
     send_net_cmd(NetCommand::DnsLookup { id, name });
@@ -328,7 +401,10 @@ fn run_script(scope: &mut v8::PinScope, name: &str, code: &str) -> Result<(), St
     Ok(())
 }
 
-fn bytes_to_u8array<'s>(scope: &mut v8::PinScope<'s, '_>, data: Vec<u8>) -> v8::Local<'s, v8::Uint8Array> {
+fn bytes_to_u8array<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    data: Vec<u8>,
+) -> v8::Local<'s, v8::Uint8Array> {
     let len = data.len();
     let store = v8::ArrayBuffer::new_backing_store_from_vec(data).make_shared();
     let ab = v8::ArrayBuffer::with_backing_store(scope, &store);
@@ -408,7 +484,11 @@ fn dispatch_net_event(
             let v_id = v8::Integer::new_from_unsigned(&tc, id);
             let v_code = v8::String::new(&tc, &code).unwrap();
             let v_msg = v8::String::new(&tc, &msg).unwrap();
-            let _ = cb.call(&mut tc, undef, &[k.into(), v_id.into(), v_code.into(), v_msg.into()]);
+            let _ = cb.call(
+                &mut tc,
+                undef,
+                &[k.into(), v_id.into(), v_code.into(), v_msg.into()],
+            );
         }
     }
     tc.perform_microtask_checkpoint();
@@ -458,11 +538,14 @@ pub fn run_vm_thread(
     let params = v8::CreateParams::default();
     let mut isolate = v8::Isolate::new(params);
 
+    #[cfg(target_vendor = "apple")]
     if cfg.detach_jit_after_init {
         unsafe {
             v8_txm_jit_detach();
         }
     }
+    #[cfg(not(target_vendor = "apple"))]
+    let _ = cfg.detach_jit_after_init;
 
     let init_and_loop = (|| -> Result<(), String> {
         let scope = std::pin::pin!(v8::HandleScope::new(&mut isolate));
@@ -519,8 +602,11 @@ pub fn run_vm_thread(
             name: &str,
         ) -> Result<v8::Local<'s, v8::Function>, String> {
             let k = v8::String::new(scope, name).unwrap();
-            let v = global.get(scope, k.into()).ok_or_else(|| format!("missing global {name}"))?;
-            v.try_into().map_err(|_| format!("global {name} is not a function"))
+            let v = global
+                .get(scope, k.into())
+                .ok_or_else(|| format!("missing global {name}"))?;
+            v.try_into()
+                .map_err(|_| format!("global {name} is not a function"))
         }
         let fire_timer_fn = get_global_fn(scope, global, "__fire_timer")?;
         let on_channel_fn = get_global_fn(scope, global, "__on_channel_data")?;
@@ -614,7 +700,10 @@ pub fn run_vm_thread(
                     let mut tc = tc.init();
                     if fire_timer_fn.call(&mut tc, undef, &[arg.into()]).is_none() {
                         if let Some(ex) = tc.exception() {
-                            eprintln!("[unkernel-v8] timer exception: {}", ex.to_rust_string_lossy(&mut tc));
+                            eprintln!(
+                                "[unkernel-v8] timer exception: {}",
+                                ex.to_rust_string_lossy(&mut tc)
+                            );
                         }
                     }
                     tc.perform_microtask_checkpoint();

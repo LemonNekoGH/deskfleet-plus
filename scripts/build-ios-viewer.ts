@@ -1,21 +1,42 @@
 import { execFileSync } from "node:child_process"
-import { createHash } from "node:crypto"
 import {
   chmodSync,
   copyFileSync,
-  createReadStream,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import { Script } from "node:vm"
 import { inflateRawSync } from "node:zlib"
+import {
+  type BinaryArtifactSpec,
+  downloadCachedArtifact,
+  ensurePrebuiltRustyV8Archive,
+  resolveRustyV8ArchiveEnv,
+  sha256File,
+  stageUnkernelCoreJs,
+  TXM_V8_ARCHIVE_DEFAULT_URL,
+  TXM_V8_ARCHIVE_FILENAME,
+  UNKERNEL_CORE_MJS_SHA256,
+  UNKERNEL_PACKAGE_SPEC,
+  wrapUnkernelCoreMjsToClassicScript,
+} from "./unkernel-v8-common.ts"
+
+export {
+  type BinaryArtifactSpec,
+  downloadCachedArtifact,
+  sha256File,
+  stageUnkernelCoreJs,
+  TXM_V8_ARCHIVE_DEFAULT_URL,
+  TXM_V8_ARCHIVE_FILENAME,
+  UNKERNEL_CORE_MJS_SHA256,
+  UNKERNEL_PACKAGE_SPEC,
+  wrapUnkernelCoreMjsToClassicScript,
+}
 
 export const ALL_IOS_VIEWER_TARGETS = ["aarch64-apple-ios", "aarch64-apple-ios-sim"] as const
 export type IosViewerTarget = (typeof ALL_IOS_VIEWER_TARGETS)[number]
@@ -57,14 +78,6 @@ export function iosViewerTargets(
   return selected
 }
 
-export interface BinaryArtifactSpec {
-  readonly name: string
-  readonly version: string
-  readonly filename: string
-  readonly url: string
-  readonly sha256: string
-}
-
 /**
  * StikJIT v1.9.0 (MPL-2.0) used by DeskFleetJITHelper.appex for on-device Pure JIT.
  */
@@ -75,30 +88,6 @@ export const STIKJIT_SPEC: BinaryArtifactSpec = {
   url: "https://github.com/StikDebug/StikJIT/releases/download/1.9.0/StikJIT.xcframework.zip",
   sha256: "806664393770c68e75f2b6429955bfdd88cfaad09fec2ba70f8ed615ff90c060",
 }
-
-/**
- * Pinned pithings/unkernel npm tarball from which only the MIT-licensed JS host SDK
- * (`package/dist/_chunks/core.mjs`) is extracted at build time. The GPL-2.0-only
- * `unkernel.wasm` kernel is NEVER staged into the iOS app bundle; devices download it
- * directly from pithings/unkernel releases on first setup.
- */
-export const UNKERNEL_PACKAGE_SPEC: BinaryArtifactSpec = {
-  name: "unkernel npm package (MIT JS SDK)",
-  version: "0.2.0-261128-df6d726",
-  filename: "unkernel-0.2.0-261128-df6d726.tgz",
-  url: "https://registry.npmjs.org/unkernel/-/unkernel-0.2.0-261128-df6d726.tgz",
-  sha256: "0ebeec77c56961336cf2714de33e24566aaf940d55ea3b19fa4b08f642c16dfd",
-}
-
-export const UNKERNEL_CORE_MJS_SHA256 = "09bb0ae3503da2f85ccd1df7ea1a29ef27552cbaf4ea5762e4fcdbfd3a8dae3a"
-
-/**
- * Default prebuilt TXM-patched `rusty_v8 v152.2.0` archive URL produced by
- * `.github/workflows/ios-v8-txm.yml` (`scripts/build-ios-v8-txm.ts`).
- */
-export const TXM_V8_ARCHIVE_FILENAME = "rusty_v8-152.2.0-ios-txm-arm64.tar.gz"
-export const TXM_V8_ARCHIVE_DEFAULT_URL =
-  `https://github.com/LemonNekoGH/deskfleet-plus/releases/download/ios-v8-txm-152.2.0/${TXM_V8_ARCHIVE_FILENAME}`
 
 /**
  * Legacy GPL QEMU/iSH+, retired RVVM/arm64emu, and GPL-2.0 guest kernel binaries
@@ -193,16 +182,6 @@ function readZipEntryData(zipBuffer: Buffer, entry: ZipCentralEntry): Buffer {
   throw new Error(`Unsupported zip compression method ${entry.compressionMethod} for ${entry.name}`)
 }
 
-export async function sha256File(filePath: string): Promise<string> {
-  return new Promise((resolveHash, rejectHash) => {
-    const hash = createHash("sha256")
-    const stream = createReadStream(filePath)
-    stream.on("data", chunk => hash.update(chunk))
-    stream.on("error", rejectHash)
-    stream.on("end", () => resolveHash(hash.digest("hex")))
-  })
-}
-
 function iosCargoTargetEnv(target: string): Record<string, string> {
   const sdk = target.endsWith("-sim") ? "iphonesimulator" : "iphoneos"
   const sdkRoot = execFileSync("xcrun", ["--sdk", sdk, "--show-sdk-path"], { encoding: "utf8" }).trim()
@@ -212,67 +191,6 @@ function iosCargoTargetEnv(target: string): Record<string, string> {
     SDKROOT: sdkRoot,
     [`CARGO_TARGET_${targetEnv.toUpperCase()}_LINKER`]: clang,
     [`CC_${targetEnv}`]: clang,
-  }
-}
-
-async function fetchWithRetry(
-  url: string,
-  fetcher: typeof fetch = fetch,
-  maxAttempts: number = 3,
-): Promise<Response> {
-  let lastError: unknown
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      const response = await fetcher(url)
-      if (response.status >= 500 && attempt < maxAttempts) {
-        lastError = new Error(`HTTP ${response.status} from ${url}`)
-        continue
-      }
-      return response
-    } catch (error) {
-      lastError = error
-      if (attempt < maxAttempts) {
-        // Retry stale undici keep-alive sockets (UND_ERR_SOCKET) and transient CDN drops.
-        await new Promise(resolveTimer => setTimeout(resolveTimer, attempt * 500))
-      }
-    }
-  }
-  throw lastError
-}
-
-export async function downloadCachedArtifact(
-  spec: BinaryArtifactSpec,
-  cacheDir: string,
-  fetcher: typeof fetch = fetch,
-): Promise<string> {
-  mkdirSync(cacheDir, { recursive: true })
-  const cachedPath = join(cacheDir, spec.filename)
-  if (existsSync(cachedPath)) {
-    const digest = await sha256File(cachedPath)
-    if (digest === spec.sha256) {
-      return cachedPath
-    }
-    rmSync(cachedPath, { force: true })
-  }
-
-  const partPath = `${cachedPath}.part`
-  rmSync(partPath, { force: true })
-  try {
-    const response = await fetchWithRetry(spec.url, fetcher)
-    if (!response.ok) {
-      throw new Error(`Failed to download ${spec.name} (${spec.url}): HTTP ${response.status}`)
-    }
-    const payload = Buffer.from(await response.arrayBuffer())
-    const digest = createHash("sha256").update(payload).digest("hex")
-    if (digest !== spec.sha256) {
-      throw new Error(`SHA-256 mismatch for ${spec.name}: expected ${spec.sha256}, got ${digest}`)
-    }
-    writeFileSync(partPath, payload)
-    renameSync(partPath, cachedPath)
-    return cachedPath
-  } catch (error) {
-    rmSync(partPath, { force: true })
-    throw error
   }
 }
 
@@ -516,71 +434,6 @@ export function purgeForbiddenStagedArtifacts(frameworksDir: string): void {
   }
 }
 
-/**
- * Converts pithings/unkernel's self-contained ESM bundle (`package/dist/_chunks/core.mjs`, MIT)
- * into a classic script assigning `globalThis.UnkernelCore` without requiring an external bundler.
- */
-export function wrapUnkernelCoreMjsToClassicScript(esmSource: string): string {
-  if (/^\s*import\s+/m.test(esmSource)) {
-    throw new Error("Expected self-contained core.mjs without top-level import statements")
-  }
-  const match = esmSource.match(/\nexport\s*\{([^}]+)\}\s*;?\s*$/)
-  if (!match || match.index === undefined) {
-    throw new Error("Expected a single trailing `export { ... };` statement in core.mjs")
-  }
-  const body = esmSource
-    .slice(0, match.index)
-    .replace(/\bimport\.meta\.url\b/g, '"file:///unkernel-core.js"')
-  const fields = match[1]!
-    .split(",")
-    .map(item => item.trim())
-    .filter(Boolean)
-    .map(item => {
-      const alias = item.match(/^([A-Za-z0-9_$]+)\s+as\s+([A-Za-z0-9_$]+)$/)
-      return alias ? `${alias[2]}: ${alias[1]}` : item
-    })
-  const classic = `// Generated at build time from pithings/unkernel core.mjs (MIT License).\n(() => {\n${body}\nglobalThis.UnkernelCore = { ${fields.join(", ")} };\n})();\n`
-  // Validate classic-script syntax with V8 at build time so ESM-only constructs (like import.meta)
-  // can never reach the embedded iOS V8 runtime.
-  new Script(classic, { filename: "unkernel-core.js" })
-  return classic
-}
-
-/**
- * Extracts the MIT-licensed `package/dist/_chunks/core.mjs` SDK from the verified
- * `unkernel` npm tarball, verifies its SHA-256, and writes the classic script for
- * embedding into `deskfleet-unkernel-v8`.
- */
-export function stageUnkernelCoreJs(
-  unkernelTarballPath: string,
-  outputPath: string,
-  expectedSha256: string = UNKERNEL_CORE_MJS_SHA256,
-): string {
-  const extractDir = mkdtempSync(join(tmpdir(), "deskfleet-unkernel-core-"))
-  try {
-    execFileSync(
-      "tar",
-      ["-xzf", unkernelTarballPath, "-C", extractDir, "package/dist/_chunks/core.mjs"],
-      { stdio: "inherit" },
-    )
-    const extracted = join(extractDir, "package/dist/_chunks/core.mjs")
-    if (!existsSync(extracted)) {
-      throw new Error(`unkernel archive ${unkernelTarballPath} did not contain package/dist/_chunks/core.mjs`)
-    }
-    const rawBytes = readFileSync(extracted)
-    const actualSha = createHash("sha256").update(rawBytes).digest("hex")
-    if (expectedSha256 && actualSha !== expectedSha256) {
-      throw new Error(`SHA-256 mismatch for unkernel core.mjs: expected ${expectedSha256}, got ${actualSha}`)
-    }
-    const wrapped = wrapUnkernelCoreMjsToClassicScript(rawBytes.toString("utf8"))
-    mkdirSync(dirname(outputPath), { recursive: true })
-    writeFileSync(outputPath, wrapped, "utf8")
-    return outputPath
-  } finally {
-    rmSync(extractDir, { recursive: true, force: true })
-  }
-}
-
 function ensureRustTargetsInstalled(repoRoot: string, targets: readonly IosViewerTarget[]): void {
   const installed = execFileSync("rustup", ["target", "list", "--installed"], {
     cwd: repoRoot,
@@ -603,82 +456,37 @@ export function resolveTxmV8ArchiveEnv(
   repoRoot: string,
   env: NodeJS.ProcessEnv = process.env,
 ): { readonly archivePath: string; readonly bindingPath?: string } {
-  const candidates = [
-    env.RUSTY_V8_ARCHIVE?.trim(),
-    join(repoRoot, "target/ios-unkernel-v8-cache/librusty_v8.a"),
-  ].filter((p): p is string => Boolean(p))
-  const archivePath = candidates.find(p => existsSync(p))
-  if (!archivePath) {
-    throw new Error(
+  return resolveRustyV8ArchiveEnv({
+    cacheArchivePath: join(repoRoot, "target/ios-unkernel-v8-cache/librusty_v8.a"),
+    missingMessage:
       "Missing TXM-patched iOS arm64 librusty_v8.a. Set RUSTY_V8_ARCHIVE (and optionally RUSTY_V8_SRC_BINDING_PATH), " +
       "or publish rusty_v8-152.2.0-ios-txm-arm64.tar.gz via .github/workflows/ios-v8-txm.yml.",
-    )
-  }
-  const bindingCandidates = [
-    env.RUSTY_V8_SRC_BINDING_PATH?.trim(),
-    join(dirname(archivePath), "src_binding.rs"),
-    join(dirname(dirname(archivePath)), "src_binding.rs"),
-  ].filter((p): p is string => Boolean(p))
-  const bindingPath = bindingCandidates.find(p => existsSync(p))
-  return bindingPath ? { archivePath, bindingPath } : { archivePath }
+    env,
+  })
 }
 
-/**
- * Ensures the TXM-patched `librusty_v8.a` (and `src_binding.rs`) exists locally:
- * prefers explicit `RUSTY_V8_ARCHIVE` or an existing cache under `target/ios-unkernel-v8-cache/`,
- * and otherwise downloads `rusty_v8-152.2.0-ios-txm-arm64.tar.gz` from GitHub Releases.
- */
 export async function ensureTxmV8Archive(
   repoRoot: string,
   cacheDir: string,
   env: NodeJS.ProcessEnv = process.env,
   fetcher: typeof fetch = fetch,
 ): Promise<{ readonly archivePath: string; readonly bindingPath?: string }> {
-  try {
-    return resolveTxmV8ArchiveEnv(repoRoot, env)
-  } catch {
-    // Fall through to remote fetch from the fork's TXM V8 release archive.
-  }
-
-  const url = env.DESKFLEET_IOS_V8_ARCHIVE_URL?.trim() || TXM_V8_ARCHIVE_DEFAULT_URL
-  const expectedSha = env.DESKFLEET_IOS_V8_ARCHIVE_SHA256?.trim() || ""
-  mkdirSync(cacheDir, { recursive: true })
-  const tarballPath = join(cacheDir, TXM_V8_ARCHIVE_FILENAME)
-
-  let needDownload = true
-  if (existsSync(tarballPath)) {
-    if (!expectedSha || (await sha256File(tarballPath)) === expectedSha) {
-      needDownload = false
-    } else {
-      rmSync(tarballPath, { force: true })
-    }
-  }
-  if (needDownload) {
-    console.log(`Downloading prebuilt TXM-patched V8 archive from ${url}...`)
-    const response = await fetchWithRetry(url, fetcher)
-    if (!response.ok) {
-      throw new Error(
-        `Failed to download TXM V8 archive (${url}): HTTP ${response.status}. ` +
-        "Build it with `node scripts/build-ios-v8-txm.ts` (or `.github/workflows/ios-v8-txm.yml`), " +
-        "or set RUSTY_V8_ARCHIVE locally.",
-      )
-    }
-    const payload = Buffer.from(await response.arrayBuffer())
-    if (expectedSha) {
-      const actualSha = createHash("sha256").update(payload).digest("hex")
-      if (actualSha !== expectedSha) {
-        throw new Error(`SHA-256 mismatch for ${TXM_V8_ARCHIVE_FILENAME}: expected ${expectedSha}, got ${actualSha}`)
-      }
-    }
-    const partPath = `${tarballPath}.part`
-    writeFileSync(partPath, payload)
-    renameSync(partPath, tarballPath)
-  }
-
-  const extractDir = join(repoRoot, "target/ios-unkernel-v8-cache")
-  mkdirSync(extractDir, { recursive: true })
-  execFileSync("tar", ["-xzf", tarballPath, "-C", extractDir], { stdio: "inherit" })
-  return resolveTxmV8ArchiveEnv(repoRoot, env)
+  return ensurePrebuiltRustyV8Archive({
+    extractDir: join(repoRoot, "target/ios-unkernel-v8-cache"),
+    cacheDir,
+    archiveFilename: TXM_V8_ARCHIVE_FILENAME,
+    defaultUrl: TXM_V8_ARCHIVE_DEFAULT_URL,
+    urlEnvKey: "DESKFLEET_IOS_V8_ARCHIVE_URL",
+    sha256EnvKey: "DESKFLEET_IOS_V8_ARCHIVE_SHA256",
+    label: "TXM-patched iOS V8",
+    missingMessage:
+      "Missing TXM-patched iOS arm64 librusty_v8.a. Set RUSTY_V8_ARCHIVE (and optionally RUSTY_V8_SRC_BINDING_PATH), " +
+      "or publish rusty_v8-152.2.0-ios-txm-arm64.tar.gz via .github/workflows/ios-v8-txm.yml.",
+    buildHint:
+      "Build it with `node scripts/build-ios-v8-txm.ts` (or `.github/workflows/ios-v8-txm.yml`), or set RUSTY_V8_ARCHIVE locally.",
+    env,
+    fetcher,
+  })
 }
 
 export function buildUnkernelV8Xcframework(
@@ -687,7 +495,7 @@ export function buildUnkernelV8Xcframework(
   targets: readonly IosViewerTarget[] = ALL_IOS_VIEWER_TARGETS,
   options: { readonly coreJsPath?: string } = {},
 ): string {
-  const crateDir = join(repoRoot, "packages/capacitor-bridge/ios/unkernel-v8")
+  const crateDir = join(repoRoot, "packages/capacitor-bridge/unkernel-v8")
   const targetDir = join(repoRoot, "target/unkernel-v8")
   const xcframeworkDir = join(frameworksDir, "UnkernelV8Runtime.xcframework")
   const includeDevice = targets.includes("aarch64-apple-ios")
@@ -743,24 +551,32 @@ export function buildUnkernelV8Xcframework(
     }
 
     if (includeSim) {
-      const simObj = join(stagingDir, "simulator.o")
-      const simLib = join(stagingDir, "libdeskfleet_unkernel_v8.a")
+      ensureRustTargetsInstalled(repoRoot, ["aarch64-apple-ios-sim"])
       execFileSync(
-        "xcrun",
+        "cargo",
         [
-          "--sdk",
-          "iphonesimulator",
-          "clang",
-          "-c",
-          "-target",
-          "arm64-apple-ios16.0-simulator",
-          join(crateDir, "simulator.c"),
-          "-o",
-          simObj,
+          "build",
+          "--manifest-path",
+          join(crateDir, "Cargo.toml"),
+          "--target",
+          "aarch64-apple-ios-sim",
+          "--no-default-features",
+          "--release",
+          "--locked",
+          "--target-dir",
+          targetDir,
         ],
-        { cwd: repoRoot, stdio: "inherit" },
+        {
+          cwd: repoRoot,
+          stdio: "inherit",
+          env: {
+            ...process.env,
+            ...iosCargoTargetEnv("aarch64-apple-ios-sim"),
+            IPHONEOS_DEPLOYMENT_TARGET: "16.0",
+          },
+        },
       )
-      execFileSync("ar", ["rcs", simLib, simObj], { cwd: repoRoot, stdio: "inherit" })
+      const simLib = join(targetDir, "aarch64-apple-ios-sim/release/libdeskfleet_unkernel_v8.a")
       const simFw = buildStaticFrameworkBundle({
         outputDir: join(stagingDir, "simulator"),
         frameworkName: "UnkernelV8Runtime",

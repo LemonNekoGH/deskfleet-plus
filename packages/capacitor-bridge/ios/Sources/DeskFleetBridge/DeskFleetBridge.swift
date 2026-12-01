@@ -285,13 +285,13 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
         let manager = daemon()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
-                let credentialsJson = try UnkernelDaemonCommands.credentialsJson(
+                let enrolled = try manager.enroll(
+                    serverUrl: serverUrl,
                     machineId: machineId,
                     teamId: teamId,
                     token: token,
                     originId: originId
-                )
-                let enrolled = try manager.enroll(serverUrl: serverUrl, credentialsJson: credentialsJson) { [weak self] in
+                ) { [weak self] in
                     self?.bridge?.viewController
                 }
                 guard let coerced = JSTypes.coerceDictionaryToJSObject(enrolled) else {

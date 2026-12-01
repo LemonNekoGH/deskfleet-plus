@@ -2,12 +2,10 @@
 #include "UnkernelHostBridge.h"
 
 #include <TargetConditionals.h>
-#include <UnkernelV8Runtime/unkernel_v8_host.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <resolv.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -18,13 +16,6 @@
 #define DESKFLEET_CS_DEBUGGED 0x10000000U
 
 extern int csops(pid_t pid, unsigned int ops, void* useraddr, size_t usersize);
-
-static void set_error(char* buf, size_t len, const char* msg) {
-    if (!buf || len == 0) {
-        return;
-    }
-    snprintf(buf, len, "%s", msg ? msg : "unknown error");
-}
 
 bool unkernel_host_check_jit_enabled(void) {
 #if TARGET_OS_SIMULATOR
@@ -48,100 +39,6 @@ bool unkernel_host_is_traced(void) {
     }
     return (info.kp_proc.p_flag & P_TRACED) != 0;
 }
-
-// ---------------------------------------------------------------------------
-// unkernel-v8 VM wrapper
-// ---------------------------------------------------------------------------
-
-struct unkernel_host_vm {
-    unkernel_v8_vm_t* inner;
-};
-
-unkernel_host_vm_t* unkernel_host_start(const unkernel_host_config_t* config, char* error_buf, size_t error_buf_len) {
-    if (!config) {
-        set_error(error_buf, error_buf_len, "unkernel-v8 config is NULL");
-        return NULL;
-    }
-    if (!config->kernel_wasm_path || config->kernel_wasm_path[0] == '\0') {
-        set_error(error_buf, error_buf_len, "unkernel.wasm path is required");
-        return NULL;
-    }
-    if (config->enable_jit && !unkernel_host_check_jit_enabled()) {
-        set_error(error_buf, error_buf_len, "JIT is not enabled for this process");
-        return NULL;
-    }
-
-    uint32_t mem_mib = (uint32_t)(config->memory_bytes / (1024ULL * 1024ULL));
-    if (mem_mib == 0) {
-        mem_mib = 512;
-    }
-    uint32_t code_range_mib = (uint32_t)(config->code_range_bytes / (1024ULL * 1024ULL));
-    if (code_range_mib == 0) {
-        code_range_mib = 192;
-    }
-
-    unkernel_v8_config_t v8_cfg;
-    memset(&v8_cfg, 0, sizeof(v8_cfg));
-    v8_cfg.memory_mib            = mem_mib;
-    v8_cfg.code_range_mib        = code_range_mib;
-    v8_cfg.enable_trap_handler   = config->enable_trap_handler;
-    v8_cfg.detach_jit_after_init = config->detach_jit_after_init;
-    v8_cfg.enable_network        = config->enable_network;
-    v8_cfg.kernel_wasm_path      = config->kernel_wasm_path;
-    v8_cfg.distro_disk_path      = config->distro_disk_path;
-    v8_cfg.data_disk_path        = config->data_disk_path;
-    v8_cfg.console_log_path      = config->console_log_path;
-
-    unkernel_v8_vm_t* inner = unkernel_v8_start(&v8_cfg, error_buf, error_buf_len);
-    if (!inner) {
-        return NULL;
-    }
-
-    unkernel_host_vm_t* vm = (unkernel_host_vm_t*)calloc(1, sizeof(unkernel_host_vm_t));
-    if (!vm) {
-        unkernel_v8_stop(inner);
-        set_error(error_buf, error_buf_len, "Out of memory");
-        return NULL;
-    }
-    vm->inner = inner;
-    return vm;
-}
-
-bool unkernel_host_is_running(unkernel_host_vm_t* vm) {
-    if (!vm || !vm->inner) {
-        return false;
-    }
-    return unkernel_v8_is_running(vm->inner);
-}
-
-size_t unkernel_host_channel_write(unkernel_host_vm_t* vm, const uint8_t* data, size_t len) {
-    if (!vm || !vm->inner || !data || len == 0) {
-        return 0;
-    }
-    return unkernel_v8_channel_write(vm->inner, data, len);
-}
-
-int64_t unkernel_host_channel_read(unkernel_host_vm_t* vm, uint8_t* buf, size_t max_len, uint32_t timeout_ms) {
-    if (!vm || !vm->inner || !buf || max_len == 0) {
-        return -1;
-    }
-    return unkernel_v8_channel_read(vm->inner, buf, max_len, timeout_ms);
-}
-
-void unkernel_host_stop(unkernel_host_vm_t* vm) {
-    if (!vm) {
-        return;
-    }
-    if (vm->inner) {
-        unkernel_v8_stop(vm->inner);
-        vm->inner = NULL;
-    }
-    free(vm);
-}
-
-// ---------------------------------------------------------------------------
-// iOS DNS resolver helper
-// ---------------------------------------------------------------------------
 
 size_t unkernel_host_copy_ipv4_dns_servers(char* out_buf, size_t out_buf_len) {
     if (!out_buf || out_buf_len == 0) {

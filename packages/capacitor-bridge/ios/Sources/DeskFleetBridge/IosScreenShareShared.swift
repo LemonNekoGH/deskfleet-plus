@@ -33,6 +33,12 @@ internal enum IosScreenShareProtocol {
         let codecs: [String]
     }
 
+    struct ScreenBridgeConfig: Equatable {
+        let host: String
+        let port: UInt16
+        let token: String
+    }
+
     static func replayKitSocketPath(containerURL: URL? = FileManager.default.containerURL(
         forSecurityApplicationGroupIdentifier: appGroupId
     )) -> String? {

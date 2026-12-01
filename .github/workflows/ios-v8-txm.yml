@@ -56,7 +56,7 @@ jobs:
           set -euo pipefail
           ARCHIVE="target/ios-v8-txm-dist/rusty_v8-152.2.0-ios-txm-arm64.tar.gz"
           SHA_FILE="${ARCHIVE}.sha256"
-          NOTES="Prebuilt TXM-patched \`rusty_v8 v152.2.0\` static archive (\`librusty_v8.a\` + \`src_binding.rs\`) for \`aarch64-apple-ios\`, built with \`packages/capacitor-bridge/ios/unkernel-v8/patches/v8-ios-txm-dual-map.patch\`."
+          NOTES="Prebuilt TXM-patched \`rusty_v8 v152.2.0\` static archive (\`librusty_v8.a\` + \`src_binding.rs\`) for \`aarch64-apple-ios\`, built with \`packages/capacitor-bridge/unkernel-v8/patches/v8-ios-txm-dual-map.patch\`."
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "$ARCHIVE" "$SHA_FILE" --clobber
           else

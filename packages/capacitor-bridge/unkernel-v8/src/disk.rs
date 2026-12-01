@@ -218,7 +218,10 @@ pub fn fn_disk_pread_into(
                 let avail = (entry.size - off).min(len as u64) as usize;
                 let mut done = 0;
                 while done < avail {
-                    match entry.file.read_at(&mut slice[done..avail], off + done as u64) {
+                    match entry
+                        .file
+                        .read_at(&mut slice[done..avail], off + done as u64)
+                    {
                         Ok(0) => break,
                         Ok(n) => done += n,
                         Err(_) => break,
@@ -320,7 +323,19 @@ pub fn fn_disk_discard(
                     libc::fcntl(entry.file.as_raw_fd(), libc::F_PUNCHHOLE, &mut punch);
                 }
             }
-            #[cfg(not(target_vendor = "apple"))]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                // Best-effort ext4/f2fs hole punch to keep the sparse data disk compact.
+                unsafe {
+                    libc::fallocate(
+                        entry.file.as_raw_fd(),
+                        libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                        off as libc::off_t,
+                        len as libc::off_t,
+                    );
+                }
+            }
+            #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
             {
                 let _ = (off, len);
             }

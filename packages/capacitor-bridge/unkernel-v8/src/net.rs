@@ -12,6 +12,11 @@ const TCP_READ_BUF_SIZE: usize = 64 * 1024;
 const UDP_READ_BUF_SIZE: usize = 65535;
 const TCP_DRAIN_WATERMARK: usize = 64 * 1024;
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SEND_FLAGS: c_int = libc::MSG_NOSIGNAL;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const SEND_FLAGS: c_int = 0;
+
 pub enum NetCommand {
     TcpConnect { id: u32, host: String, port: u16 },
     TcpWrite { id: u32, data: Vec<u8> },
@@ -82,7 +87,9 @@ impl NetRuntime {
             .spawn(move || {
                 run_io_loop(wake_read_fd, cmd_q, ev_q, vm_wake);
                 if wake_read_fd >= 0 {
-                    unsafe { libc::close(wake_read_fd); }
+                    unsafe {
+                        libc::close(wake_read_fd);
+                    }
                 }
             })
             .expect("spawn net io thread");
@@ -127,13 +134,19 @@ impl NetRuntime {
             let _ = h.join();
         }
         if self.wake_write_fd >= 0 {
-            unsafe { libc::close(self.wake_write_fd); }
+            unsafe {
+                libc::close(self.wake_write_fd);
+            }
             self.wake_write_fd = -1;
         }
     }
 }
 
-fn push_event(ev_q: &Arc<Mutex<VecDeque<NetEvent>>>, vm_wake: &Arc<dyn Fn() + Send + Sync>, ev: NetEvent) {
+fn push_event(
+    ev_q: &Arc<Mutex<VecDeque<NetEvent>>>,
+    vm_wake: &Arc<dyn Fn() + Send + Sync>,
+    ev: NetEvent,
+) {
     if let Ok(mut q) = ev_q.lock() {
         q.push_back(ev);
     }
@@ -217,21 +230,36 @@ fn run_io_loop(
             match cmd {
                 NetCommand::Shutdown => {
                     for (_, st) in tcps.drain() {
-                        unsafe { libc::close(st.fd); }
+                        unsafe {
+                            libc::close(st.fd);
+                        }
                     }
                     for (_, st) in udps.drain() {
-                        unsafe { libc::close(st.fd); }
+                        unsafe {
+                            libc::close(st.fd);
+                        }
                     }
                     return;
                 }
                 NetCommand::TcpConnect { id, host, port } => {
                     let Ok(ip) = host.parse::<Ipv4Addr>() else {
-                        push_event(&ev_q, &vm_wake, NetEvent::TcpClose(id, Some(format!("invalid IPv4 host: {host}"))));
+                        push_event(
+                            &ev_q,
+                            &vm_wake,
+                            NetEvent::TcpClose(id, Some(format!("invalid IPv4 host: {host}"))),
+                        );
                         continue;
                     };
                     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
                     if fd < 0 {
-                        push_event(&ev_q, &vm_wake, NetEvent::TcpClose(id, Some(format!("socket failed: errno {}", last_errno()))));
+                        push_event(
+                            &ev_q,
+                            &vm_wake,
+                            NetEvent::TcpClose(
+                                id,
+                                Some(format!("socket failed: errno {}", last_errno())),
+                            ),
+                        );
                         continue;
                     }
                     set_nonblock_cloexec(fd);
@@ -287,8 +315,17 @@ fn run_io_loop(
                                 },
                             );
                         } else {
-                            unsafe { libc::close(fd); }
-                            push_event(&ev_q, &vm_wake, NetEvent::TcpClose(id, Some(format!("connect failed: {}", errno_code_name(err)))));
+                            unsafe {
+                                libc::close(fd);
+                            }
+                            push_event(
+                                &ev_q,
+                                &vm_wake,
+                                NetEvent::TcpClose(
+                                    id,
+                                    Some(format!("connect failed: {}", errno_code_name(err))),
+                                ),
+                            );
                         }
                     }
                 }
@@ -302,7 +339,9 @@ fn run_io_loop(
                             if let Err(err_msg) = flush_tcp_writes(id, st, &ev_q, &vm_wake) {
                                 let fd = st.fd;
                                 tcps.remove(&id);
-                                unsafe { libc::close(fd); }
+                                unsafe {
+                                    libc::close(fd);
+                                }
                                 push_event(&ev_q, &vm_wake, NetEvent::TcpClose(id, Some(err_msg)));
                             }
                         }
@@ -313,13 +352,17 @@ fn run_io_loop(
                         st.half_close_wanted = true;
                         if !st.connecting && st.write_queue.is_empty() && !st.half_closed {
                             st.half_closed = true;
-                            unsafe { libc::shutdown(st.fd, libc::SHUT_WR); }
+                            unsafe {
+                                libc::shutdown(st.fd, libc::SHUT_WR);
+                            }
                         }
                     }
                 }
                 NetCommand::TcpDestroy { id } => {
                     if let Some(st) = tcps.remove(&id) {
-                        unsafe { libc::close(st.fd); }
+                        unsafe {
+                            libc::close(st.fd);
+                        }
                     }
                 }
                 NetCommand::TcpPause { id, paused } => {
@@ -329,16 +372,34 @@ fn run_io_loop(
                 }
                 NetCommand::UdpOpen { id, host, port } => {
                     let Ok(ip) = host.parse::<Ipv4Addr>() else {
-                        push_event(&ev_q, &vm_wake, NetEvent::UdpClose(id, Some(("EINVAL".into(), format!("invalid IPv4: {host}")))));
+                        push_event(
+                            &ev_q,
+                            &vm_wake,
+                            NetEvent::UdpClose(
+                                id,
+                                Some(("EINVAL".into(), format!("invalid IPv4: {host}"))),
+                            ),
+                        );
                         continue;
                     };
                     if port == 0 {
-                        push_event(&ev_q, &vm_wake, NetEvent::UdpClose(id, Some(("EINVAL".into(), "UDP port 0".into()))));
+                        push_event(
+                            &ev_q,
+                            &vm_wake,
+                            NetEvent::UdpClose(id, Some(("EINVAL".into(), "UDP port 0".into()))),
+                        );
                         continue;
                     }
                     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
                     if fd < 0 {
-                        push_event(&ev_q, &vm_wake, NetEvent::UdpClose(id, Some(("EIO".into(), "udp socket failed".into()))));
+                        push_event(
+                            &ev_q,
+                            &vm_wake,
+                            NetEvent::UdpClose(
+                                id,
+                                Some(("EIO".into(), "udp socket failed".into())),
+                            ),
+                        );
                         continue;
                     }
                     set_nonblock_cloexec(fd);
@@ -352,29 +413,57 @@ fn run_io_loop(
                     };
                     if rc != 0 {
                         let err = last_errno();
-                        unsafe { libc::close(fd); }
-                        push_event(&ev_q, &vm_wake, NetEvent::UdpClose(id, Some((errno_code_name(err).into(), format!("udp connect errno {err}")))));
+                        unsafe {
+                            libc::close(fd);
+                        }
+                        push_event(
+                            &ev_q,
+                            &vm_wake,
+                            NetEvent::UdpClose(
+                                id,
+                                Some((
+                                    errno_code_name(err).into(),
+                                    format!("udp connect errno {err}"),
+                                )),
+                            ),
+                        );
                         continue;
                     }
                     udps.insert(id, UdpState { fd });
                 }
                 NetCommand::UdpSend { id, data } => {
                     if let Some(st) = udps.get(&id) {
-                        let rc = unsafe { libc::send(st.fd, data.as_ptr().cast(), data.len(), 0) };
+                        let rc = unsafe {
+                            libc::send(st.fd, data.as_ptr().cast(), data.len(), SEND_FLAGS)
+                        };
                         if rc < 0 {
                             let err = last_errno();
                             if err != libc::EAGAIN && err != libc::EWOULDBLOCK {
                                 let fd = st.fd;
                                 udps.remove(&id);
-                                unsafe { libc::close(fd); }
-                                push_event(&ev_q, &vm_wake, NetEvent::UdpClose(id, Some((errno_code_name(err).into(), format!("udp send errno {err}")))));
+                                unsafe {
+                                    libc::close(fd);
+                                }
+                                push_event(
+                                    &ev_q,
+                                    &vm_wake,
+                                    NetEvent::UdpClose(
+                                        id,
+                                        Some((
+                                            errno_code_name(err).into(),
+                                            format!("udp send errno {err}"),
+                                        )),
+                                    ),
+                                );
                             }
                         }
                     }
                 }
                 NetCommand::UdpClose { id } => {
                     if let Some(st) = udps.remove(&id) {
-                        unsafe { libc::close(st.fd); }
+                        unsafe {
+                            libc::close(st.fd);
+                        }
                     }
                 }
                 NetCommand::DnsLookup { id, name } => {
@@ -394,13 +483,25 @@ fn run_io_loop(
                                     }
                                 }
                                 if ips.is_empty() {
-                                    push_event(&ev_q2, &wake2, NetEvent::DnsErr(id, "ENOTFOUND".into(), format!("no IPv4 records for {name}")));
+                                    push_event(
+                                        &ev_q2,
+                                        &wake2,
+                                        NetEvent::DnsErr(
+                                            id,
+                                            "ENOTFOUND".into(),
+                                            format!("no IPv4 records for {name}"),
+                                        ),
+                                    );
                                 } else {
                                     push_event(&ev_q2, &wake2, NetEvent::DnsOk(id, ips));
                                 }
                             }
                             Err(e) => {
-                                push_event(&ev_q2, &wake2, NetEvent::DnsErr(id, "ENOTFOUND".into(), e.to_string()));
+                                push_event(
+                                    &ev_q2,
+                                    &wake2,
+                                    NetEvent::DnsErr(id, "ENOTFOUND".into(), e.to_string()),
+                                );
                             }
                         }
                     });
@@ -445,8 +546,14 @@ fn run_io_loop(
         }
         for id in timed_out_tcps {
             if let Some(st) = tcps.remove(&id) {
-                unsafe { libc::close(st.fd); }
-                push_event(&ev_q, &vm_wake, NetEvent::TcpClose(id, Some("connect timeout".into())));
+                unsafe {
+                    libc::close(st.fd);
+                }
+                push_event(
+                    &ev_q,
+                    &vm_wake,
+                    NetEvent::TcpClose(id, Some("connect timeout".into())),
+                );
             }
         }
         for (&id, st) in &udps {
@@ -458,7 +565,11 @@ fn run_io_loop(
             pfd_map.push((false, id));
         }
 
-        let timeout_ms: c_int = if tcps.values().any(|s| s.connecting) { 100 } else { 500 };
+        let timeout_ms: c_int = if tcps.values().any(|s| s.connecting) {
+            100
+        } else {
+            500
+        };
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
         if rc <= 0 {
             continue;
@@ -469,7 +580,8 @@ fn run_io_loop(
             if pfds[0].revents & libc::POLLIN != 0 {
                 let mut drain = [0u8; 64];
                 loop {
-                    let n = unsafe { libc::read(wake_read_fd, drain.as_mut_ptr().cast(), drain.len()) };
+                    let n =
+                        unsafe { libc::read(wake_read_fd, drain.as_mut_ptr().cast(), drain.len()) };
                     if n <= 0 {
                         break;
                     }
@@ -505,7 +617,7 @@ fn flush_tcp_writes(
             st.write_queue.make_contiguous();
             continue;
         }
-        let n = unsafe { libc::send(st.fd, front.as_ptr().cast(), front.len(), 0) };
+        let n = unsafe { libc::send(st.fd, front.as_ptr().cast(), front.len(), SEND_FLAGS) };
         if n > 0 {
             st.write_queue.drain(..n as usize);
         } else if n < 0 {
@@ -518,7 +630,10 @@ fn flush_tcp_writes(
             break;
         }
     }
-    if had_pending && (st.write_queue.is_empty() || (st.was_high_water && st.write_queue.len() < TCP_DRAIN_WATERMARK / 2)) {
+    if had_pending
+        && (st.write_queue.is_empty()
+            || (st.was_high_water && st.write_queue.len() < TCP_DRAIN_WATERMARK / 2))
+    {
         if st.write_queue.len() < TCP_DRAIN_WATERMARK / 2 {
             st.was_high_water = false;
         }
@@ -526,7 +641,9 @@ fn flush_tcp_writes(
     }
     if st.half_close_wanted && st.write_queue.is_empty() && !st.half_closed {
         st.half_closed = true;
-        unsafe { libc::shutdown(st.fd, libc::SHUT_WR); }
+        unsafe {
+            libc::shutdown(st.fd, libc::SHUT_WR);
+        }
     }
     Ok(())
 }
@@ -544,13 +661,28 @@ fn handle_tcp_revents(
         let mut so_err: c_int = 0;
         let mut len = std::mem::size_of::<c_int>() as libc::socklen_t;
         unsafe {
-            libc::getsockopt(st.fd, libc::SOL_SOCKET, libc::SO_ERROR, (&mut so_err as *mut c_int).cast(), &mut len);
+            libc::getsockopt(
+                st.fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&mut so_err as *mut c_int).cast(),
+                &mut len,
+            );
         }
         if so_err != 0 {
             let fd = st.fd;
             tcps.remove(&id);
-            unsafe { libc::close(fd); }
-            push_event(ev_q, vm_wake, NetEvent::TcpClose(id, Some(format!("connect failed: {}", errno_code_name(so_err)))));
+            unsafe {
+                libc::close(fd);
+            }
+            push_event(
+                ev_q,
+                vm_wake,
+                NetEvent::TcpClose(
+                    id,
+                    Some(format!("connect failed: {}", errno_code_name(so_err))),
+                ),
+            );
             return;
         }
         st.connecting = false;
@@ -558,7 +690,9 @@ fn handle_tcp_revents(
         if let Err(err_msg) = flush_tcp_writes(id, st, ev_q, vm_wake) {
             let fd = st.fd;
             tcps.remove(&id);
-            unsafe { libc::close(fd); }
+            unsafe {
+                libc::close(fd);
+            }
             push_event(ev_q, vm_wake, NetEvent::TcpClose(id, Some(err_msg)));
             return;
         }
@@ -569,24 +703,35 @@ fn handle_tcp_revents(
         if let Err(err_msg) = flush_tcp_writes(id, st, ev_q, vm_wake) {
             let fd = st.fd;
             tcps.remove(&id);
-            unsafe { libc::close(fd); }
+            unsafe {
+                libc::close(fd);
+            }
             push_event(ev_q, vm_wake, NetEvent::TcpClose(id, Some(err_msg)));
             return;
         }
     }
 
-    if revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 && !st.paused && !st.eof_received {
+    if revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+        && !st.paused
+        && !st.eof_received
+    {
         loop {
             let n = unsafe { libc::recv(st.fd, read_buf.as_mut_ptr().cast(), read_buf.len(), 0) };
             if n > 0 {
-                push_event(ev_q, vm_wake, NetEvent::TcpData(id, read_buf[..n as usize].to_vec()));
+                push_event(
+                    ev_q,
+                    vm_wake,
+                    NetEvent::TcpData(id, read_buf[..n as usize].to_vec()),
+                );
             } else if n == 0 {
                 st.eof_received = true;
                 push_event(ev_q, vm_wake, NetEvent::TcpEnd(id));
                 if st.half_closed {
                     let fd = st.fd;
                     tcps.remove(&id);
-                    unsafe { libc::close(fd); }
+                    unsafe {
+                        libc::close(fd);
+                    }
                     push_event(ev_q, vm_wake, NetEvent::TcpClose(id, None));
                 }
                 return;
@@ -597,8 +742,14 @@ fn handle_tcp_revents(
                 }
                 let fd = st.fd;
                 tcps.remove(&id);
-                unsafe { libc::close(fd); }
-                push_event(ev_q, vm_wake, NetEvent::TcpClose(id, Some(format!("recv failed: {}", errno_code_name(err)))));
+                unsafe {
+                    libc::close(fd);
+                }
+                push_event(
+                    ev_q,
+                    vm_wake,
+                    NetEvent::TcpClose(id, Some(format!("recv failed: {}", errno_code_name(err)))),
+                );
                 return;
             }
         }
@@ -606,8 +757,14 @@ fn handle_tcp_revents(
 
     if revents & libc::POLLERR != 0 {
         if let Some(st) = tcps.remove(&id) {
-            unsafe { libc::close(st.fd); }
-            push_event(ev_q, vm_wake, NetEvent::TcpClose(id, Some("socket error".into())));
+            unsafe {
+                libc::close(st.fd);
+            }
+            push_event(
+                ev_q,
+                vm_wake,
+                NetEvent::TcpClose(id, Some("socket error".into())),
+            );
         }
     }
 }
@@ -625,7 +782,11 @@ fn handle_udp_revents(
         loop {
             let n = unsafe { libc::recv(st.fd, udp_buf.as_mut_ptr().cast(), udp_buf.len(), 0) };
             if n >= 0 {
-                push_event(ev_q, vm_wake, NetEvent::UdpMessage(id, udp_buf[..n as usize].to_vec()));
+                push_event(
+                    ev_q,
+                    vm_wake,
+                    NetEvent::UdpMessage(id, udp_buf[..n as usize].to_vec()),
+                );
             } else {
                 let err = last_errno();
                 if err == libc::EAGAIN || err == libc::EWOULDBLOCK || err == libc::EINTR {
@@ -633,8 +794,17 @@ fn handle_udp_revents(
                 }
                 let fd = st.fd;
                 udps.remove(&id);
-                unsafe { libc::close(fd); }
-                push_event(ev_q, vm_wake, NetEvent::UdpClose(id, Some((errno_code_name(err).into(), format!("udp recv errno {err}")))));
+                unsafe {
+                    libc::close(fd);
+                }
+                push_event(
+                    ev_q,
+                    vm_wake,
+                    NetEvent::UdpClose(
+                        id,
+                        Some((errno_code_name(err).into(), format!("udp recv errno {err}"))),
+                    ),
+                );
                 return;
             }
         }
