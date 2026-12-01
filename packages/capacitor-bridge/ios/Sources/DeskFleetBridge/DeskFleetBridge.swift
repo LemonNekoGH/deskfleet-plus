@@ -96,7 +96,7 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
     private lazy var selectionFeedback = UISelectionFeedbackGenerator()
     private let localFiles = LocalFilesBridge()
     private let secondaryClickBridge = WebViewSecondaryClickBridge()
-    private var rvvmDaemon: RvvmDaemonManager?
+    private var unkernelDaemon: UnkernelDaemonManager?
     private var screenBridgeServer: IosScreenBridgeServer?
     private var pendingScreenShareCall: CAPPluginCall?
     private var screenSharePickerView: RPSystemBroadcastPickerView?
@@ -120,7 +120,7 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
         if let screenBridgeServer { return screenBridgeServer }
         let server = IosScreenBridgeServer(
             pairingFileURLProvider: { [weak self] in
-                self?.rvvmDaemon?.pairingFileURL() ?? Self.defaultPairingFileURL()
+                self?.unkernelDaemon?.pairingFileURL() ?? Self.defaultPairingFileURL()
             },
             sharedStore: sharedStore,
             onStateChanged: { [weak self] state in
@@ -128,7 +128,7 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
                 self?.notifyListeners("iosScreenShareState", data: coerced)
             },
             onCapabilitiesChanged: { [weak self] in
-                self?.rvvmDaemon?.refreshCapabilitiesAsync()
+                self?.unkernelDaemon?.refreshCapabilitiesAsync()
             }
         )
         screenBridgeServer = server
@@ -144,8 +144,8 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
         daemon().autoStartIfEnabled()
     }
 
-    private func daemon() -> RvvmDaemonManager {
-        if let rvvmDaemon { return rvvmDaemon }
+    private func daemon() -> UnkernelDaemonManager {
+        if let unkernelDaemon { return unkernelDaemon }
         let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let versionName = (version?.isEmpty == false) ? version! : "0.0.0"
@@ -153,7 +153,7 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
             ? UIDevice.current.name
             : DispatchQueue.main.sync { UIDevice.current.name }
         let fallbackName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "iOS" : deviceName
-        let manager = RvvmDaemonManager(
+        let manager = UnkernelDaemonManager(
             versionName: versionName,
             fallbackMachineName: fallbackName,
             onLog: { [weak self] chunk in
@@ -167,7 +167,7 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
                 self?.screenBridge().ensureStarted()
             }
         )
-        rvvmDaemon = manager
+        unkernelDaemon = manager
         return manager
     }
 
@@ -285,7 +285,7 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
         let manager = daemon()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
-                let credentialsJson = try RvvmDaemonCommands.credentialsJson(
+                let credentialsJson = try UnkernelDaemonCommands.credentialsJson(
                     machineId: machineId,
                     teamId: teamId,
                     token: token,
@@ -779,8 +779,8 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
     }
 
     @objc func iosScreenShareOpenLocalDevVpn(_ call: CAPPluginCall) {
-        let scheme = RvvmJitRouting.bundleCallbackScheme()
-        let url = RvvmJitRouting.localDevVpnEnableURL(callbackScheme: scheme)
+        let scheme = UnkernelJitRouting.bundleCallbackScheme()
+        let url = UnkernelJitRouting.localDevVpnEnableURL(callbackScheme: scheme)
         DispatchQueue.main.async {
             UIApplication.shared.open(url, options: [:]) { opened in
                 if opened {

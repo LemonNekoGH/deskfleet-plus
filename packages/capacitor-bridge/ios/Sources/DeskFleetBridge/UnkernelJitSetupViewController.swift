@@ -1,19 +1,19 @@
 // Copyright (c) DeskFleet contributors. Licensed under the Apache License, Version 2.0.
 import Foundation
 import Network
-import RvvmRuntime
+import UnkernelRuntime
 import UIKit
 import UniformTypeIdentifiers
 
 /// Clean-room native modal sheet guiding the user through Pure-JIT activation via
-/// DeskFleetJITHelper (StikJIT) before booting the embedded arm64emu Linux runtime.
+/// DeskFleetJITHelper (StikJIT) before booting the embedded unkernel + V8 Linux runtime.
 /// Never offers an interpreter fallback.
-internal final class RvvmJitSetupViewController: UIViewController, UIDocumentPickerDelegate {
+internal final class UnkernelJitSetupViewController: UIViewController, UIDocumentPickerDelegate {
     private let pairingFileURL: URL
     private let onComplete: (Result<Void, Error>) -> Void
 
     private var completed = false
-    private let onDevicePairing = RvvmOnDevicePairing()
+    private let onDevicePairing = UnkernelOnDevicePairing()
     private var vpnReachable = false
     private var isBusy = false
     private var isPairing = false
@@ -63,13 +63,13 @@ internal final class RvvmJitSetupViewController: UIViewController, UIDocumentPic
         timeout: TimeInterval = 1.5,
         completion: @escaping (Bool) -> Void
     ) {
-        guard let port = NWEndpoint.Port(rawValue: RvvmJitRouting.localDevVpnPort) else {
+        guard let port = NWEndpoint.Port(rawValue: UnkernelJitRouting.localDevVpnPort) else {
             completion(false)
             return
         }
         let queue = DispatchQueue(label: "moe.remon.deskfleet.plus.vpn-probe")
         let connection = NWConnection(
-            host: NWEndpoint.Host(RvvmJitRouting.localDevVpnHost),
+            host: NWEndpoint.Host(UnkernelJitRouting.localDevVpnHost),
             port: port,
             using: .tcp
         )
@@ -123,12 +123,12 @@ internal final class RvvmJitSetupViewController: UIViewController, UIDocumentPic
         )
 
         let titleLabel = UILabel()
-        titleLabel.text = "Pure-JIT Linux Runtime (arm64emu)"
+        titleLabel.text = "Pure-JIT Linux Runtime (unkernel + V8)"
         titleLabel.font = .preferredFont(forTextStyle: .headline)
         titleLabel.numberOfLines = 0
 
         let descriptionLabel = UILabel()
-        descriptionLabel.text = "DeskFleet runs an embedded ARM64 Linux daemon using arm64emu with AArch64 JIT. Import or pair your RemotePairing file and enable LocalDevVPN (or CalicoMeow) on 10.7.0.1 to activate JIT."
+        descriptionLabel.text = "DeskFleet runs an embedded ARM64 Linux daemon using unkernel on V8 TXM JIT. Import or pair your RemotePairing file and enable LocalDevVPN (or CalicoMeow) on 10.7.0.1 to activate JIT."
         descriptionLabel.font = .preferredFont(forTextStyle: .subheadline)
         descriptionLabel.textColor = .secondaryLabel
         descriptionLabel.numberOfLines = 0
@@ -151,9 +151,9 @@ internal final class RvvmJitSetupViewController: UIViewController, UIDocumentPic
 
         configureButton(pairButton, title: "Pair On-Device (iOS 27+)", style: .tinted)
         pairButton.addTarget(self, action: #selector(onDevicePairTapped), for: .touchUpInside)
-        pairButton.isHidden = !RvvmOnDevicePairing.isSupportedOnCurrentOS
+        pairButton.isHidden = !UnkernelOnDevicePairing.isSupportedOnCurrentOS
 
-        let devModeTitle = RvvmOnDevicePairing.isSupportedOnCurrentOS
+        let devModeTitle = UnkernelOnDevicePairing.isSupportedOnCurrentOS
             ? "Open Developer Mode (Wireless Pairing)"
             : "Open Developer Mode Settings"
         configureButton(openDeveloperModeButton, title: devModeTitle, style: .tinted)
@@ -273,7 +273,7 @@ internal final class RvvmJitSetupViewController: UIViewController, UIDocumentPic
     }
 
     private func canOpenLocalDevVpn() -> Bool {
-        let probeURL = RvvmJitRouting.localDevVpnEnableURL(callbackScheme: RvvmJitRouting.bundleCallbackScheme())
+        let probeURL = UnkernelJitRouting.localDevVpnEnableURL(callbackScheme: UnkernelJitRouting.bundleCallbackScheme())
         return UIApplication.shared.canOpenURL(probeURL)
     }
 
@@ -348,7 +348,7 @@ internal final class RvvmJitSetupViewController: UIViewController, UIDocumentPic
                     self.statusLabel.text = "LocalDevVPN (10.7.0.1:62078) is still unreachable. Verify LocalDevVPN or CalicoMeow is enabled, then try again."
                     return
                 }
-                if RvvmJitRouting.shouldAutoLaunchLocalDevVpn(
+                if UnkernelJitRouting.shouldAutoLaunchLocalDevVpn(
                     autoTriggerRequested: allowAutoLaunchVpn,
                     hasPairingFile: self.hasPairingFile,
                     vpnReachable: false,
@@ -365,7 +365,7 @@ internal final class RvvmJitSetupViewController: UIViewController, UIDocumentPic
     }
 
     private func triggerAutoActivationIfReady() {
-        guard RvvmJitRouting.shouldAutoActivateJit(
+        guard UnkernelJitRouting.shouldAutoActivateJit(
             hasPairingFile: hasPairingFile,
             vpnReachable: vpnReachable,
             isBusy: isBusy,
@@ -383,8 +383,8 @@ internal final class RvvmJitSetupViewController: UIViewController, UIDocumentPic
     }
 
     private func openLocalDevVpn(automatic: Bool) {
-        let callbackScheme = RvvmJitRouting.bundleCallbackScheme()
-        let url = RvvmJitRouting.localDevVpnEnableURL(callbackScheme: callbackScheme)
+        let callbackScheme = UnkernelJitRouting.bundleCallbackScheme()
+        let url = UnkernelJitRouting.localDevVpnEnableURL(callbackScheme: callbackScheme)
         awaitingVpnReturn = true
         hasAttemptedAutoActivation = false
         statusLabel.text = automatic
@@ -403,7 +403,7 @@ internal final class RvvmJitSetupViewController: UIViewController, UIDocumentPic
     }
 
     @objc private func openDeveloperModeSettingsTapped() {
-        let candidates = RvvmJitRouting.developerModeSettingsURLs(
+        let candidates = UnkernelJitRouting.developerModeSettingsURLs(
             fallbackSettingsURL: UIApplication.openSettingsURLString
         )
         openFirstAvailableURL(candidates, index: 0)
@@ -518,9 +518,9 @@ internal final class RvvmJitSetupViewController: UIViewController, UIDocumentPic
 
     private var isJitReadyForColdStart: Bool {
         if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26 {
-            return rvvm_host_is_traced()
+            return unkernel_host_is_traced()
         }
-        return rvvm_host_check_jit_enabled()
+        return unkernel_host_check_jit_enabled()
     }
 
     private func setActiveJitToken(_ token: UUID?) {
@@ -555,7 +555,7 @@ internal final class RvvmJitSetupViewController: UIViewController, UIDocumentPic
         setActiveJitToken(token)
         setBusy(true, message: "Activating Pure JIT via DeskFleetJITHelper (first run may download Developer Disk Image)...")
 
-        RvvmJitHelperLauncher.activateJit(
+        UnkernelJitHelperLauncher.activateJit(
             withPairingPath: pairingFileURL.path,
             targetPid: getpid(),
             needsScript: needsScript
@@ -572,8 +572,8 @@ internal final class RvvmJitSetupViewController: UIViewController, UIDocumentPic
             }
         }
 
-        // On iOS 26+, StikJIT's universal script keeps the helper request open until arm64emu
-        // allocates JIT caches and invokes arm64emu_ios_jit_detach(), so poll P_TRACED (or CS_DEBUGGED
+        // On iOS 26+, StikJIT's universal script keeps the helper request open until V8
+        // allocates JIT caches and invokes v8_txm_jit_detach(), so poll P_TRACED (or CS_DEBUGGED
         // on iOS 17.4-18). First run may take 30-90s to download and mount the Developer Disk Image.
         let deadline = Date().addingTimeInterval(120.0)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -600,7 +600,7 @@ internal final class RvvmJitSetupViewController: UIViewController, UIDocumentPic
         setActiveJitToken(nil)
         onDevicePairing.cancel()
         finish(.failure(NSError(
-            domain: "RvvmJitSetupViewController",
+            domain: "UnkernelJitSetupViewController",
             code: NSUserCancelledError,
             userInfo: [NSLocalizedDescriptionKey: "JIT activation cancelled by user"]
         )))

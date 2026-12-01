@@ -1,9 +1,9 @@
 // Copyright (c) DeskFleet contributors. Licensed under the Apache License, Version 2.0.
 import Foundation
 
-/// Pure Foundation command builders and framed virtio-console exec helpers for the embedded
-/// ARM64 Linux guest running under arm64emu.
-internal enum RvvmDaemonCommands {
+/// Pure Foundation command builders and framed AF_VSOCK kwtty exec helpers for the embedded
+/// ARM64 Linux guest running under unkernel + V8 TXM JIT on iOS.
+internal enum UnkernelDaemonCommands {
     struct ProxyConfig: Equatable {
         let httpProxy: String?
         let httpsProxy: String?
@@ -22,58 +22,41 @@ internal enum RvvmDaemonCommands {
     static let daemonBinaryPath = "/opt/deskfleet/deskfleet-daemon"
     static let daemonPidFile = "/run/deskfleet-daemon.pid"
     static let daemonEnvFile = "/run/deskfleet-daemon.env"
-    static let daemonServiceName = "deskfleet-daemon.service"
     static let daemonLogFile = "/var/log/deskfleet-daemon.log"
     static let daemonDiscoveryPath = "/root/.deskfleet/daemon.json"
     static let daemonReleaseAsset = "deskfleet-linux-arm64.tar.gz"
-    static let upstreamReleaseRepoBase = "https://github.com/yet-another-ai/deskfleet/releases"
-    static let guestDiskArchiveAsset = "deskfleet-arm64.img.gz"
-    static let guestKernelArchiveAsset = "deskfleet-arm64-kernel.img.gz"
-    static let guestInitrdAsset = "deskfleet-arm64-initrd.img"
+    static let kernelWasmAsset = "unkernel.wasm"
+    static let kernelWasmSha256 = "820bc1d4e6d38f09b4e258de42278f5e02d3bb4ab694961163f8dffc9e4e9f12"
+    static let distroImageAsset = "debian.erofs"
+    static let distroImageSha256 = "220c005af53267f26ab23afe540ca1ae8416463012f9ed1b7de2d19f0e055ab9"
+    static let dataDiskFilename = "deskfleet-data.img"
+    static let defaultUnkernelReleaseBase = "https://github.com/pithings/unkernel/releases/download/v0.2.0-261128-df6d726"
+    static let upstreamDaemonReleaseBase = "https://github.com/yet-another-ai/deskfleet/releases"
 
     static func recommendedMemoryBytes(physicalMemoryBytes: UInt64) -> Int {
         let giB: UInt64 = 1024 * 1024 * 1024
-        if physicalMemoryBytes >= 10 * giB {
-            return 1536 * 1024 * 1024
-        }
         if physicalMemoryBytes >= 7 * giB {
             return 1024 * 1024 * 1024
         }
         return 512 * 1024 * 1024
     }
 
-    static func recommendedJitCacheBytes(physicalMemoryBytes: UInt64) -> Int {
-        let giB: UInt64 = 1024 * 1024 * 1024
-        if physicalMemoryBytes >= 10 * giB {
-            return 64 * 1024 * 1024
-        }
-        if physicalMemoryBytes >= 7 * giB {
-            return 48 * 1024 * 1024
-        }
-        return 32 * 1024 * 1024
+    static func recommendedCodeRangeBytes(physicalMemoryBytes: UInt64) -> Int {
+        let _ = physicalMemoryBytes
+        // Fixed 192 MiB TXM CodeRange (768 x 256 KiB Wasm JIT slots), validated on iOS 27 TXM
+        // with 146 MiB Bun deskfleet-daemon + Node.js V8 JIT at ~304 MiB total phys_footprint.
+        return 192 * 1024 * 1024
     }
 
-    /// Resolves upstream `yet-another-ai/deskfleet` `deskfleet-linux-arm64.tar.gz` download URLs,
-    /// mirroring Android's `build.gradle.kts` (`v<version>` with fallback to `latest`).
-    static func upstreamDaemonReleaseURLs(
-        versionName: String,
-        overrideBaseUrl: String? = nil
-    ) -> (primary: String, fallback: String?) {
-        if let override = overrideBaseUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !override.isEmpty {
-            let trimmed = override.hasSuffix("/") ? String(override.dropLast()) : override
-            return (primary: "\(trimmed)/\(daemonReleaseAsset)", fallback: nil)
+    static func upstreamDaemonReleaseUrls(versionName: String) -> (primary: String, fallback: String) {
+        let trimmed = versionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let latest = "\(upstreamDaemonReleaseBase)/latest/download/\(daemonReleaseAsset)"
+        if trimmed.isEmpty || trimmed == "1.0" || trimmed == "0.0.0" {
+            return (primary: latest, fallback: latest)
         }
-        let latest = "\(upstreamReleaseRepoBase)/latest/download/\(daemonReleaseAsset)"
-        let cleanVersion = versionName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleanVersion.isEmpty || cleanVersion == "1.0" || cleanVersion == "0.0.0" {
-            return (primary: latest, fallback: nil)
-        }
-        let tag = cleanVersion.hasPrefix("v") ? cleanVersion : "v\(cleanVersion)"
-        return (
-            primary: "\(upstreamReleaseRepoBase)/download/\(tag)/\(daemonReleaseAsset)",
-            fallback: latest
-        )
+        let tag = trimmed.hasPrefix("v") ? trimmed : "v\(trimmed)"
+        let versioned = "\(upstreamDaemonReleaseBase)/download/\(tag)/\(daemonReleaseAsset)"
+        return (primary: versioned, fallback: latest)
     }
 
     static func shellQuote(_ value: String) -> String {
@@ -103,7 +86,7 @@ internal enum RvvmDaemonCommands {
         let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
         guard let text = String(data: data, encoding: .utf8) else {
             throw NSError(
-                domain: "RvvmDaemonCommands",
+                domain: "UnkernelDaemonCommands",
                 code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "Failed to encode daemon credentials JSON"]
             )
@@ -112,17 +95,17 @@ internal enum RvvmDaemonCommands {
     }
 
     static func statusCommand() -> String {
-        "if [ -x \(shellQuote(daemonBinaryPath)) ]; then \(shellQuote(daemonBinaryPath)) status; else exit 127; fi"
+        "if [ -x \(shellQuote(daemonBinaryPath)) ]; then HOME=/root \(shellQuote(daemonBinaryPath)) status; else exit 127; fi"
     }
 
     static func prepareEnrollmentCommand(serverUrl: String, teamId: String) -> String {
-        "\(shellQuote(daemonBinaryPath)) prepare-enrollment --server-url \(shellQuote(serverUrl)) --team-id \(shellQuote(teamId))"
+        "HOME=/root \(shellQuote(daemonBinaryPath)) prepare-enrollment --server-url \(shellQuote(serverUrl)) --team-id \(shellQuote(teamId))"
     }
 
     /// Pipes credentials JSON via base64 into stdin so tokens never appear in argv/ps.
     static func enrollCommand(serverUrl: String, credentialsJson: String) -> String {
         let encoded = Data(credentialsJson.utf8).base64EncodedString()
-        return "printf '%s' \(shellQuote(encoded)) | base64 -d | \(shellQuote(daemonBinaryPath)) enroll --server-url \(shellQuote(serverUrl))"
+        return "printf '%s' \(shellQuote(encoded)) | base64 -d | HOME=/root \(shellQuote(daemonBinaryPath)) enroll --server-url \(shellQuote(serverUrl))"
     }
 
     static func settingsCommand(args: [String]) -> String {
@@ -137,16 +120,6 @@ internal enum RvvmDaemonCommands {
             : "--dns-result-order=ipv4first"
     }
 
-    private static func execAgentKillModeDropInLines() -> String {
-        [
-            "mkdir -p /run/systemd/system/deskfleet-exec-agent.service.d",
-            "cat <<'DESKFLEET_KILLMODE_EOF' >/run/systemd/system/deskfleet-exec-agent.service.d/killmode.conf",
-            "[Service]",
-            "KillMode=process",
-            "DESKFLEET_KILLMODE_EOF",
-        ].joined(separator: "\n")
-    }
-
     static func configureGuestNetworkAndClockCommand(unixSeconds: Int64, dnsServers: [String]) -> String {
         var resolvedDns: [String] = []
         for candidate in ["10.0.2.3"] + dnsServers + ["1.1.1.1", "8.8.8.8"] {
@@ -155,16 +128,11 @@ internal enum RvvmDaemonCommands {
             resolvedDns.append(trimmed)
         }
         let resolvLines = resolvedDns.map { "nameserver \($0)" }.joined(separator: "\n")
-        let killModeLines = execAgentKillModeDropInLines()
         return """
         date -u -s '@\(unixSeconds)' >/dev/null 2>&1 || true
         cat <<'EOF' >/etc/resolv.conf
         \(resolvLines)
         EOF
-        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-        \(killModeLines)
-          systemctl daemon-reload >/dev/null 2>&1 || true
-        fi
         iface=$(ip -o link show 2>/dev/null | awk -F': ' '$2 != "lo" {print $2; exit}' | cut -d@ -f1 || true)
         iface=${iface:-eth0}
         i=1
@@ -172,11 +140,8 @@ internal enum RvvmDaemonCommands {
           if ip -4 route show default 2>/dev/null | grep -q default; then
             break
           fi
-          if [ "$i" -eq 5 ]; then
-            (command -v networkctl >/dev/null 2>&1 && networkctl reconfigure "$iface") >/dev/null 2>&1 || ip link set "$iface" up >/dev/null 2>&1 || true
-          fi
           i=$((i + 1))
-          sleep 1
+          sleep 0.5
         done
         ip_summary=$(ip -4 -o addr show dev "$iface" 2>/dev/null | awk '{print $4}' | tr '\\n' ' ' | sed 's/ *$//' || true)
         gw_summary=$(ip -4 route show default 2>/dev/null | awk '{print $3}' | head -n 1 || true)
@@ -210,55 +175,26 @@ internal enum RvvmDaemonCommands {
             if let httpsProxy = proxy.httpsProxy, !httpsProxy.isEmpty {
                 envLines.append("export HTTPS_PROXY=\(shellQuote(stripNewlines(httpsProxy)))")
             }
-            envLines.append("export NO_PROXY='localhost,127.0.0.1,::1'")
+            envLines.append("export NO_PROXY='localhost,127.0.0.1,::1,10.0.2.2'")
         }
         let envBlock = envLines.joined(separator: "\n")
-        let killModeLines = execAgentKillModeDropInLines()
         let qEnv = shellQuote(daemonEnvFile)
-        let qService = shellQuote(daemonServiceName)
         let qPid = shellQuote(daemonPidFile)
         let qDiscovery = shellQuote(daemonDiscoveryPath)
         let qDaemon = shellQuote(daemonBinaryPath)
         let qLog = shellQuote(daemonLogFile)
         return """
-        mkdir -p /run /var/log /opt/deskfleet /root/.deskfleet
+        mkdir -p /run /var/log /opt/deskfleet /root/.deskfleet /root/workspace
         cat <<'DESKFLEET_ENV_EOF' >\(qEnv)
         \(envBlock)
         DESKFLEET_ENV_EOF
         chmod 0600 \(qEnv)
-        if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-        \(killModeLines)
-          cat <<'DESKFLEET_SERVICE_EOF' >/run/systemd/system/\(daemonServiceName)
-        [Unit]
-        Description=DeskFleet Machine Daemon
-        After=network.target
-
-        [Service]
-        Type=simple
-        WorkingDirectory=/root
-        ExecStart=/bin/sh -c '. \(daemonEnvFile); echo $$ >\(daemonPidFile); exec \(daemonBinaryPath)'
-        StandardOutput=append:\(daemonLogFile)
-        StandardError=append:\(daemonLogFile)
-        Restart=always
-        RestartSec=2
-
-        [Install]
-        WantedBy=multi-user.target
-        DESKFLEET_SERVICE_EOF
-          systemctl daemon-reload >/dev/null 2>&1 || true
-          if systemctl is-active --quiet \(qService) || { [ -f \(qPid) ] && kill -0 "$(cat \(qPid) 2>/dev/null)" 2>/dev/null; }; then
-            exit 0
-          fi
-          rm -f \(qDiscovery)
-          systemctl start --no-block \(qService)
-          exit 0
-        fi
         . \(qEnv)
         if [ -f \(qPid) ] && kill -0 "$(cat \(qPid) 2>/dev/null)" 2>/dev/null; then
           exit 0
         fi
         rm -f \(qDiscovery)
-        nohup \(qDaemon) </dev/null >>\(qLog) 2>&1 3>&- &
+        nohup \(qDaemon) </dev/null >>\(qLog) 2>&1 &
         echo $! >\(qPid)
         """
     }
@@ -266,20 +202,17 @@ internal enum RvvmDaemonCommands {
     static func networkDiagnosticCommand(serverUrl: String, proxy: ProxyConfig? = nil) -> String {
         let base = serverUrl.hasSuffix("/") ? String(serverUrl.dropLast()) : serverUrl
         let probeUrl = "\(base)/api/site"
-        let opts = nodeOptions(proxy: proxy)
         var proxyLines: [String] = []
         if let proxy, proxy.hasAny {
-            proxyLines.append("export NODE_USE_ENV_PROXY=1")
             if let httpProxy = proxy.httpProxy, !httpProxy.isEmpty {
                 proxyLines.append("export HTTP_PROXY=\(shellQuote(httpProxy))")
             }
             if let httpsProxy = proxy.httpsProxy, !httpsProxy.isEmpty {
                 proxyLines.append("export HTTPS_PROXY=\(shellQuote(httpsProxy))")
             }
-            proxyLines.append("export NO_PROXY='localhost,127.0.0.1,::1'")
+            proxyLines.append("export NO_PROXY='localhost,127.0.0.1,::1,10.0.2.2'")
         }
         let proxyPrefix = proxyLines.isEmpty ? "" : "\(proxyLines.joined(separator: "\n"))\n"
-        let probeScript = "fetch(process.argv[1]).then(r=>console.log('PROBE_HTTP '+r.status)).catch(e=>{const c=e&&e.cause?e.cause:{};console.log(['PROBE_ERR',e&&e.message||String(e),c.code||'',c.syscall||'',c.message||''].join(' '))})"
         return """
         echo '--- date ---'
         date -u 2>&1 || true
@@ -289,8 +222,8 @@ internal enum RvvmDaemonCommands {
         ip -4 route show 2>&1 || true
         echo '--- resolv.conf ---'
         cat /etc/resolv.conf 2>/dev/null || true
-        echo '--- node fetch probe ---'
-        \(proxyPrefix)timeout 12 node \(opts) -e \(shellQuote(probeScript)) \(shellQuote(probeUrl)) 2>&1 || true
+        echo '--- curl probe ---'
+        \(proxyPrefix)err_out=$(curl -fsS --max-time 12 -o /dev/null -w 'PROBE_HTTP %{http_code}\\n' \(shellQuote(probeUrl)) 2>&1) || printf 'PROBE_ERR %s\\n' "$err_out"
         echo '--- daemon log tail ---'
         tail -n 20 \(shellQuote(daemonLogFile)) 2>/dev/null || true
         """
@@ -315,7 +248,6 @@ internal enum RvvmDaemonCommands {
 
     static func daemonProbeCommand(logOffset: UInt64) -> String {
         let qPid = shellQuote(daemonPidFile)
-        let qService = shellQuote(daemonServiceName)
         let qDiscovery = shellQuote(daemonDiscoveryPath)
         let qLog = shellQuote(daemonLogFile)
         return """
@@ -323,12 +255,6 @@ internal enum RvvmDaemonCommands {
         if [ -f \(qPid) ]; then
           pid=$(cat \(qPid) 2>/dev/null || true)
           if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-            alive=alive
-          fi
-        fi
-        if [ "$alive" = "dead" ] && command -v systemctl >/dev/null 2>&1; then
-          svc_state=$(systemctl is-active \(qService) 2>/dev/null || true)
-          if [ "$svc_state" = "active" ] || [ "$svc_state" = "activating" ] || [ "$svc_state" = "reloading" ]; then
             alive=alive
           fi
         fi
@@ -393,108 +319,73 @@ internal enum RvvmDaemonCommands {
         return String(format: "%.1f MiB", kib / 1024.0)
     }
 
-    /// Ensures the upstream standalone `/opt/deskfleet/deskfleet-daemon` (`linux-arm64`) binary
-    /// exists inside the Linux guest and stays aligned with the app version.
+    /// Ensures the native linux-arm64 standalone Bun `/opt/deskfleet/deskfleet-daemon` exists
+    /// inside the Debian 13 guest, downloading from upstream releases (with latest fallback).
     static func provisionDaemonCommand(
         releaseUrl: String,
         fallbackReleaseUrl: String? = nil,
         versionName: String,
         proxy: ProxyConfig? = nil
     ) -> String {
-        let versionFile = "/opt/deskfleet/.version"
-        let skipVersionMismatch = versionName == "1.0" || versionName == "0.0.0"
-        let versionCheckLines: [String] = skipVersionMismatch
-            ? ["  need_download=0"]
-            : [
-                "  if [ -f \(shellQuote(versionFile)) ] && [ \"$(cat \(shellQuote(versionFile)))\" = \(shellQuote(versionName)) ]; then",
-                "    need_download=0",
-                "  fi",
-            ]
         let stripNewlines: (String) -> String = {
             $0.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
         }
         var proxyLines: [String] = []
         if let proxy, proxy.hasAny {
             if let httpProxy = proxy.httpProxy, !httpProxy.isEmpty {
-                proxyLines.append("export HTTP_PROXY=\(shellQuote(stripNewlines(httpProxy)))")
+                proxyLines.append("  export HTTP_PROXY=\(shellQuote(stripNewlines(httpProxy)))")
             }
             if let httpsProxy = proxy.httpsProxy, !httpsProxy.isEmpty {
-                proxyLines.append("export HTTPS_PROXY=\(shellQuote(stripNewlines(httpsProxy)))")
+                proxyLines.append("  export HTTPS_PROXY=\(shellQuote(stripNewlines(httpsProxy)))")
             }
-            proxyLines.append("export NO_PROXY='localhost,127.0.0.1,::1'")
+            proxyLines.append("  export NO_PROXY='localhost,127.0.0.1,::1,10.0.2.2'")
         }
+        let versionFile = "/opt/deskfleet/.version"
+        let skipVersionMismatch = versionName == "1.0" || versionName == "0.0.0"
+        let versionCheckLines: [String] = skipVersionMismatch
+            ? ["  need_download=0"]
+            : [
+                "  if [ ! -f \(shellQuote(versionFile)) ] || [ \"$(cat \(shellQuote(versionFile)))\" = \(shellQuote(versionName)) ]; then",
+                "    need_download=0",
+                "  fi",
+            ]
         let qDaemon = shellQuote(daemonBinaryPath)
-        let qService = shellQuote(daemonServiceName)
         let qPid = shellQuote(daemonPidFile)
         let qDiscovery = shellQuote(daemonDiscoveryPath)
+        let fallbackUrl = (fallbackReleaseUrl?.isEmpty == false && fallbackReleaseUrl != releaseUrl)
+            ? fallbackReleaseUrl
+            : nil
         let downloadCmd: String
-        if let fallbackReleaseUrl, !fallbackReleaseUrl.isEmpty, fallbackReleaseUrl != releaseUrl {
-            downloadCmd = """
-              if command -v curl >/dev/null 2>&1; then
-                curl -fsSL \(shellQuote(releaseUrl)) -o "$tmp_archive" || curl -fsSL \(shellQuote(fallbackReleaseUrl)) -o "$tmp_archive"
-              elif command -v wget >/dev/null 2>&1; then
-                wget -qO "$tmp_archive" \(shellQuote(releaseUrl)) || wget -qO "$tmp_archive" \(shellQuote(fallbackReleaseUrl))
-              else
-                echo "Neither curl nor wget is installed in guest" >&2
-                exit 1
-              fi
-            """
+        if let fallbackUrl {
+            downloadCmd = "curl -fsSL --retry 2 \(shellQuote(releaseUrl)) -o \"$tmp_archive\" || curl -fsSL --retry 2 \(shellQuote(fallbackUrl)) -o \"$tmp_archive\""
         } else {
-            downloadCmd = """
-              if command -v curl >/dev/null 2>&1; then
-                curl -fsSL \(shellQuote(releaseUrl)) -o "$tmp_archive"
-              elif command -v wget >/dev/null 2>&1; then
-                wget -qO "$tmp_archive" \(shellQuote(releaseUrl))
-              else
-                echo "Neither curl nor wget is installed in guest" >&2
-                exit 1
-              fi
-            """
+            downloadCmd = "curl -fsSL --retry 2 \(shellQuote(releaseUrl)) -o \"$tmp_archive\""
         }
         let lines = [
             "set -eu",
-        ] + proxyLines + [
-            "mkdir -p /opt/deskfleet /var/lib/deskfleet /var/log /run /root/.deskfleet",
+            "mkdir -p /opt/deskfleet /var/lib/deskfleet /var/log /run /root/.deskfleet /root/workspace",
             "need_download=1",
-            "if [ -x \(qDaemon) ] && [ ! -f /opt/deskfleet/daemon.cjs ]; then",
+            "if [ -x \(qDaemon) ]; then",
         ] + versionCheckLines + [
             "fi",
             "if [ \"$need_download\" -eq 1 ]; then",
-            "  tmp_archive=\"/tmp/deskfleet-daemon-arm64.tar.gz\"",
-            "  tmp_dir=\"/tmp/deskfleet-daemon-extract\"",
-            "  rm -rf \"$tmp_archive\" \"$tmp_dir\"",
-            "  mkdir -p \"$tmp_dir\"",
-            downloadCmd,
-            "  tar -xzf \"$tmp_archive\" -C \"$tmp_dir\"",
-            "  rm -f \"$tmp_archive\" \"$tmp_dir/deskfleet-server\"",
-            "  if [ ! -f \"$tmp_dir/deskfleet-daemon\" ]; then",
-            "    echo \"Archive is missing deskfleet-daemon\" >&2",
-            "    rm -rf \"$tmp_dir\"",
-            "    exit 1",
-            "  fi",
-            "  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet \(qService); then",
-            "    systemctl stop \(qService) >/dev/null 2>&1 || true",
-            "  fi",
+        ] + proxyLines + [
+            "  tmp_archive=\"/tmp/deskfleet-linux-arm64.tar.gz\"",
+            "  rm -f \"$tmp_archive\"",
+            "  \(downloadCmd)",
             "  if [ -f \(qPid) ]; then",
             "    old_pid=$(cat \(qPid) 2>/dev/null || true)",
             "    if [ -n \"$old_pid\" ] && kill -0 \"$old_pid\" 2>/dev/null; then",
             "      kill \"$old_pid\" 2>/dev/null || true",
-            "      wait_i=0",
-            "      while [ \"$wait_i\" -lt 10 ] && kill -0 \"$old_pid\" 2>/dev/null; do",
-            "        wait_i=$((wait_i + 1))",
-            "        sleep 0.2",
-            "      done",
-            "      if kill -0 \"$old_pid\" 2>/dev/null; then",
-            "        kill -9 \"$old_pid\" 2>/dev/null || true",
-            "      fi",
+            "      sleep 0.5",
+            "      kill -9 \"$old_pid\" 2>/dev/null || true",
             "    fi",
             "  fi",
-            "  rm -rf /opt/deskfleet/daemon.cjs /opt/deskfleet/deskfleet.node /opt/deskfleet/node /opt/deskfleet/lib /opt/deskfleet/deskfleet-server",
-            "  mv \"$tmp_dir/deskfleet-daemon\" \(qDaemon)",
-            "  rm -rf \"$tmp_dir\"",
+            "  rm -f \(qDaemon) /opt/deskfleet/deskfleet-server \(qPid) \(qDiscovery)",
+            "  tar -xzf \"$tmp_archive\" -C /opt/deskfleet ./deskfleet-daemon 2>/dev/null || tar -xzf \"$tmp_archive\" -C /opt/deskfleet",
+            "  rm -f /opt/deskfleet/deskfleet-server \"$tmp_archive\"",
             "  chmod 0755 \(qDaemon)",
             "  printf '%s' \(shellQuote(versionName)) >\(shellQuote(versionFile))",
-            "  rm -f \(qPid) \(qDiscovery)",
             "  sync >/dev/null 2>&1 || true",
             "fi",
             "",
@@ -502,7 +393,7 @@ internal enum RvvmDaemonCommands {
         return lines.joined(separator: "\n")
     }
 
-    /// Formats a framed host -> guest exec request sent over virtio-console (/dev/hvc0):
+    /// Formats a framed host -> guest exec request:
     /// `<id> <utf8_byte_length>\n<command_utf8>`
     static func formatExecRequest(id: UInt64, command: String) -> Data {
         let body = Data(command.utf8)
@@ -550,14 +441,9 @@ internal enum RvvmDaemonCommands {
         }
 
         throw NSError(
-            domain: "RvvmDaemonCommands",
+            domain: "UnkernelDaemonCommands",
             code: 2,
             userInfo: [NSLocalizedDescriptionKey: "Expected JSON object from guest daemon, got: \(rawOutput.prefix(240))"]
         )
-    }
-
-    /// Default Linux kernel command line when booting an ARM64 Linux kernel `Image` directly.
-    static func guestBootCmdline(rootDevice: String = "/dev/vda") -> String {
-        "console=ttyAMA0 root=\(rootDevice) rw rootwait quiet systemd.mask=serial-getty@hvc0.service"
     }
 }

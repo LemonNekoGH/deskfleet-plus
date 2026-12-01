@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import DeskFleetLocalFiles
 
-final class RvvmLocalDaemonLifecycleTests: XCTestCase {
+final class UnkernelLocalDaemonLifecycleTests: XCTestCase {
     private func makeDefaults(_ suffix: String) -> UserDefaults {
         let suite = "moe.remon.deskfleet.plus.tests.\(suffix).\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -11,14 +11,14 @@ final class RvvmLocalDaemonLifecycleTests: XCTestCase {
     }
 
     func testDefaultsToEnabledWhenExistingSetupPresentAndDisabledOtherwise() {
-        let fresh = RvvmLocalDaemonLifecycle(
+        let fresh = UnkernelLocalDaemonLifecycle(
             defaults: makeDefaults("fresh"),
             hasExistingSetup: { false }
         )
         XCTAssertFalse(fresh.isEnabled)
         XCTAssertEqual(fresh.snapshot().status, .stopped)
 
-        let existing = RvvmLocalDaemonLifecycle(
+        let existing = UnkernelLocalDaemonLifecycle(
             defaults: makeDefaults("existing"),
             hasExistingSetup: { true }
         )
@@ -29,7 +29,7 @@ final class RvvmLocalDaemonLifecycleTests: XCTestCase {
     func testExplicitPreferenceOverridesExistingSetupAndEmitsChanges() {
         let defaults = makeDefaults("override")
         var events: [[String: Any]] = []
-        let lifecycle = RvvmLocalDaemonLifecycle(
+        let lifecycle = UnkernelLocalDaemonLifecycle(
             defaults: defaults,
             hasExistingSetup: { true },
             onChanged: { events.append($0) }
@@ -52,13 +52,13 @@ final class RvvmLocalDaemonLifecycleTests: XCTestCase {
     }
 
     func testLogBufferPreservesRecentOutputAndTruncatesCleanlyOnUtf8Boundary() {
-        let lifecycle = RvvmLocalDaemonLifecycle(defaults: makeDefaults("logs"))
+        let lifecycle = UnkernelLocalDaemonLifecycle(defaults: makeDefaults("logs"))
         lifecycle.appendLog("==> Starting\n")
         let repeated = String(repeating: "日志", count: 8000) // ~48 KiB UTF-8
         lifecycle.appendLog(repeated)
 
         let logs = lifecycle.recentLogs()
-        XCTAssertLessThanOrEqual(logs.utf8.count, RvvmLocalDaemonLifecycle.maxLogBytes)
+        XCTAssertLessThanOrEqual(logs.utf8.count, UnkernelLocalDaemonLifecycle.maxLogBytes)
         XCTAssertTrue(logs.hasSuffix("日志"))
 
         lifecycle.resetLogBuffer()

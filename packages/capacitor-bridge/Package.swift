@@ -24,20 +24,20 @@ let package = Package(
             path: "ios/Frameworks/IshPlusRPPairing.xcframework"
         ),
         .binaryTarget(
-            name: "Arm64Emu",
-            path: "ios/Frameworks/Arm64Emu.xcframework"
+            name: "UnkernelV8Runtime",
+            path: "ios/Frameworks/UnkernelV8Runtime.xcframework"
         ),
         .target(
-            name: "RvvmRuntime",
+            name: "UnkernelRuntime",
             dependencies: [
-                "Arm64Emu"
+                "UnkernelV8Runtime"
             ],
-            path: "ios/Sources/RvvmRuntime",
+            path: "ios/Sources/UnkernelRuntime",
             publicHeadersPath: "include",
             linkerSettings: [
                 .linkedFramework("Foundation"),
-                .linkedLibrary("resolv"),
-                .linkedLibrary("z")
+                .linkedLibrary("c++"),
+                .linkedLibrary("resolv")
             ]
         ),
         .target(
@@ -48,8 +48,8 @@ let package = Package(
                 .product(name: "FirebaseAnalytics", package: "firebase-ios-sdk"),
                 "DeskfleetDesktopViewerFFI",
                 "IshPlusRPPairing",
-                "Arm64Emu",
-                "RvvmRuntime"
+                "UnkernelV8Runtime",
+                "UnkernelRuntime"
             ],
             path: "ios/Sources/DeskFleetBridge",
             resources: [.process("PrivacyInfo.xcprivacy")],

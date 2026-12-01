@@ -222,7 +222,6 @@
 				504EC3011FED79650016851F /* Frameworks */,
 				504EC3021FED79650016851F /* Resources */,
 				DF4770202F00000100477001 /* Stage Optional Firebase Configuration */,
-				DF5880132F00000100588001 /* Bundle RISC-V Guest Firmware */,
 				DF5880122F00000100588001 /* Embed JIT Frameworks */,
 				DF47700F2F00000100477001 /* Embed Foundation Extensions */,
 			);
@@ -369,25 +368,6 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "if [ -f \"$SRCROOT/App/GoogleService-Info.plist\" ]; then\n  cp \"$SRCROOT/App/GoogleService-Info.plist\" \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/GoogleService-Info.plist\"\nfi\n";
-		};
-		DF5880132F00000100588001 /* Bundle RISC-V Guest Firmware */ = {
-			isa = PBXShellScriptBuildPhase;
-			alwaysOutOfDate = 1;
-			buildActionMask = 2147483647;
-			files = (
-			);
-			inputFileListPaths = (
-			);
-			inputPaths = (
-			);
-			name = "Bundle Optional ARM64 Guest Overrides";
-			outputFileListPaths = (
-			);
-			outputPaths = (
-			);
-			runOnlyForDeploymentPostprocessing = 0;
-			shellPath = /bin/sh;
-			shellScript = "set -eu\nGUEST_SRC=\"$SRCROOT/../../../../packages/capacitor-bridge/ios/Frameworks/Guest\"\nGUEST_DST=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Guest\"\nrm -rf \"$GUEST_DST\"\nif [ ! -d \"$GUEST_SRC\" ]; then\n  exit 0\nfi\nmkdir -p \"$GUEST_DST\"\nfor f in Image initrd.img; do\n  if [ -f \"$GUEST_SRC/$f\" ]; then\n    cp \"$GUEST_SRC/$f\" \"$GUEST_DST/$f\"\n  fi\ndone\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

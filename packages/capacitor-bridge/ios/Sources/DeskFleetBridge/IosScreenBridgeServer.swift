@@ -5,7 +5,7 @@ import IshPlusRPPairing
 import Security
 import UIKit
 
-/// Local TCP bridge (`127.0.0.1:<ephemeral>`) accessed from the embedded arm64emu Linux guest
+/// Local TCP bridge (`127.0.0.1:<ephemeral>`) accessed from the embedded unkernel Linux guest
 /// via `10.0.2.2:<port>`. Routes guest screen streaming and input control requests to:
 ///   1. Apple CoreDevice (`displayservice` HEVC + `universalhidservice`/`indigo` + `pasteboard`),
 ///      when LocalDevVPN (`10.7.0.1`) and a lockdown `pairingFile.plist` are active.
@@ -83,10 +83,10 @@ internal final class IosScreenBridgeServer: @unchecked Sendable {
 
     // MARK: - Server Lifecycle
 
-    func ensureStarted() -> RvvmDaemonCommands.ScreenBridgeConfig? {
+    func ensureStarted() -> UnkernelDaemonCommands.ScreenBridgeConfig? {
         lock.lock()
         if boundPort > 0 && listenFd >= 0 && !stopped {
-            let cfg = RvvmDaemonCommands.ScreenBridgeConfig(
+            let cfg = UnkernelDaemonCommands.ScreenBridgeConfig(
                 host: IosScreenShareProtocol.guestBridgeHost,
                 port: boundPort,
                 token: authToken
@@ -146,7 +146,7 @@ internal final class IosScreenBridgeServer: @unchecked Sendable {
             _ = self?.refreshStatus(probeCoreDevice: true)
         }
 
-        return RvvmDaemonCommands.ScreenBridgeConfig(
+        return UnkernelDaemonCommands.ScreenBridgeConfig(
             host: IosScreenShareProtocol.guestBridgeHost,
             port: port,
             token: authToken
@@ -191,7 +191,7 @@ internal final class IosScreenBridgeServer: @unchecked Sendable {
         if probeCoreDevice {
             runCoreDeviceProbe(pairingPath: pairingPath, hasPairing: hasPairing)
         } else if hasPairing {
-            let vpnUp = RvvmJitSetupViewController.probeLocalDevVpnSync(timeout: 0.6)
+            let vpnUp = UnkernelJitSetupViewController.probeLocalDevVpnSync(timeout: 0.6)
             lock.lock()
             let shouldAutoProbe = vpnUp && (!localDevVpnReachable || !coreDeviceAvailable)
             localDevVpnReachable = vpnUp
@@ -215,7 +215,7 @@ internal final class IosScreenBridgeServer: @unchecked Sendable {
     private func runCoreDeviceProbe(pairingPath: String, hasPairing: Bool) {
         guard hasPairing else {
             lock.lock()
-            localDevVpnReachable = RvvmJitSetupViewController.probeLocalDevVpnSync(timeout: 0.6)
+            localDevVpnReachable = UnkernelJitSetupViewController.probeLocalDevVpnSync(timeout: 0.6)
             coreDeviceAvailable = false
             coreDeviceControl = false
             coreDevicePasteboard = false
@@ -225,7 +225,7 @@ internal final class IosScreenBridgeServer: @unchecked Sendable {
             return
         }
 
-        let vpnUp = RvvmJitSetupViewController.probeLocalDevVpnSync(timeout: 0.9)
+        let vpnUp = UnkernelJitSetupViewController.probeLocalDevVpnSync(timeout: 0.9)
         guard vpnUp else {
             lock.lock()
             localDevVpnReachable = false

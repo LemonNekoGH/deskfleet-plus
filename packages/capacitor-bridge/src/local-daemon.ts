@@ -132,7 +132,7 @@ function diffLeaves(prefix: string, prev: Record<string, unknown>, next: Record<
 
 /**
  * Exposes CLI-backed local daemon host settings (`deskfleet-daemon settings`)
- * across mobile hosts (Android proot, iOS RVVM) via a single native bridge call.
+ * across mobile hosts (Android proot, iOS unkernel) via a single native bridge call.
  */
 export function createLocalDaemonHostSettings(
   plugin: LocalDaemonSettingsBridgePlugin,
@@ -177,7 +177,7 @@ export function createLocalDaemonHostSettings(
 /**
  * Attach local-machine enrollment to a mobile CentralApi using the embedded
  * Linux runtime managed by the native Capacitor bridge (proot on Android,
- * arm64emu on iOS).
+ * unkernel + V8 on iOS).
  */
 export function attachLocalEnrollment(
   central: CentralApi,

@@ -5,7 +5,7 @@ import IshPlusRPPairing
 import UIKit
 import UserNotifications
 
-internal final class RvvmOnDevicePairing: NSObject, NetServiceDelegate {
+internal final class UnkernelOnDevicePairing: NSObject, NetServiceDelegate {
     enum Event {
         case listening(hostName: String, port: UInt16)
         case published(hostName: String, port: UInt16)
@@ -15,7 +15,7 @@ internal final class RvvmOnDevicePairing: NSObject, NetServiceDelegate {
     private let advertisedHostName = "DeskFleet Plus"
     private let workQueue = DispatchQueue(label: "moe.remon.deskfleet.plus.rppairing")
     private let stateLock = NSLock()
-    private let keepAlive = RvvmBackgroundKeepAlive()
+    private let keepAlive = UnkernelBackgroundKeepAlive()
 
     private var advertisedService: NetService?
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
@@ -57,7 +57,7 @@ internal final class RvvmOnDevicePairing: NSObject, NetServiceDelegate {
             stateLock.unlock()
             DispatchQueue.main.async {
                 completion(.failure(NSError(
-                    domain: "RvvmOnDevicePairing",
+                    domain: "UnkernelOnDevicePairing",
                     code: 1,
                     userInfo: [NSLocalizedDescriptionKey: "On-device pairing is already running"]
                 )))
@@ -86,7 +86,7 @@ internal final class RvvmOnDevicePairing: NSObject, NetServiceDelegate {
 
             let readyCb: ishplus_pairing_ready_cb = { rawCtx, serviceNamePtr, port, keysPtr, valuesPtr, count in
                 guard let rawCtx, let serviceNamePtr else { return }
-                let pairing = Unmanaged<RvvmOnDevicePairing>.fromOpaque(rawCtx).takeUnretainedValue()
+                let pairing = Unmanaged<UnkernelOnDevicePairing>.fromOpaque(rawCtx).takeUnretainedValue()
                 let serviceName = String(cString: serviceNamePtr)
                 var txtRecords: [String: Data] = [:]
                 if let keysPtr, let valuesPtr, count > 0 {
@@ -105,10 +105,10 @@ internal final class RvvmOnDevicePairing: NSObject, NetServiceDelegate {
                 guard let pinPtr else { return }
                 let pin = String(cString: pinPtr)
                 if let rawCtx {
-                    let pairing = Unmanaged<RvvmOnDevicePairing>.fromOpaque(rawCtx).takeUnretainedValue()
+                    let pairing = Unmanaged<UnkernelOnDevicePairing>.fromOpaque(rawCtx).takeUnretainedValue()
                     pairing.emitEvent(.pinReceived(pin))
                 }
-                RvvmOnDevicePairing.postPinNotification(pin: pin)
+                UnkernelOnDevicePairing.postPinNotification(pin: pin)
             }
 
             var outFile: UnsafeMutablePointer<UInt8>?
@@ -174,7 +174,7 @@ internal final class RvvmOnDevicePairing: NSObject, NetServiceDelegate {
                 }
                 DispatchQueue.main.async {
                     completion(.failure(NSError(
-                        domain: "RvvmOnDevicePairing",
+                        domain: "UnkernelOnDevicePairing",
                         code: Int(rc),
                         userInfo: [NSLocalizedDescriptionKey: errMsg]
                     )))

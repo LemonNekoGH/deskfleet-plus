@@ -1,10 +1,10 @@
 // Copyright (c) DeskFleet contributors. Licensed under the Apache License, Version 2.0.
-#import "RvvmJitHelperLauncher.h"
+#import "UnkernelJitHelperLauncher.h"
 #import <objc/message.h>
 
 static NSString *const kDeskFleetJitHelperSuffix = @".jit-helper";
 
-@implementation RvvmJitHelperLauncher
+@implementation UnkernelJitHelperLauncher
 
 + (void)activateJitWithPairingPath:(NSString *)pairingPath
                          targetPid:(pid_t)pid

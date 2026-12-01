@@ -1,9 +1,9 @@
 // Copyright (c) DeskFleet contributors. Licensed under the Apache License, Version 2.0.
 import Foundation
 
-/// Pure-Foundation state machine and preference store for the iOS embedded RVVM
+/// Pure-Foundation state machine and preference store for the iOS embedded unkernel + V8
 /// local daemon, mirroring Electron's `LocalAgentController` (`LocalAgentState`).
-internal final class RvvmLocalDaemonLifecycle {
+internal final class UnkernelLocalDaemonLifecycle {
     enum Status: String {
         case stopped
         case starting
@@ -44,7 +44,7 @@ internal final class RvvmLocalDaemonLifecycle {
 
     init(
         defaults: UserDefaults = .standard,
-        preferenceKey: String = RvvmLocalDaemonLifecycle.defaultPreferenceKey,
+        preferenceKey: String = UnkernelLocalDaemonLifecycle.defaultPreferenceKey,
         hasExistingSetup: @escaping () -> Bool = { false },
         onChanged: @escaping ([String: Any]) -> Void = { _ in }
     ) {

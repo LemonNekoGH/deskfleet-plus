@@ -2,7 +2,7 @@
 import Foundation
 
 /// Pure-Foundation URL routing and auto-activation predicates for the iOS Pure-JIT setup flow.
-internal enum RvvmJitRouting {
+internal enum UnkernelJitRouting {
     static let defaultCallbackScheme = "moe.remon.deskfleet.plus"
     static let localDevVpnHost = "10.7.0.1"
     static let localDevVpnPort: UInt16 = 62078

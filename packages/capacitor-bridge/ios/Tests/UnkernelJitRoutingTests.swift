@@ -3,9 +3,9 @@ import Foundation
 import XCTest
 @testable import DeskFleetLocalFiles
 
-final class RvvmJitRoutingTests: XCTestCase {
+final class UnkernelJitRoutingTests: XCTestCase {
     func testPreferredCallbackSchemePrefersForkBundleIdentifierOverUpstream() {
-        let scheme = RvvmJitRouting.preferredCallbackScheme(
+        let scheme = UnkernelJitRouting.preferredCallbackScheme(
             registeredSchemes: ["ai.yetanother.deskfleet", "moe.remon.deskfleet.plus"],
             bundleIdentifier: "moe.remon.deskfleet.plus"
         )
@@ -13,30 +13,30 @@ final class RvvmJitRoutingTests: XCTestCase {
 
         // Re-signed sideloaded builds may rewrite bundleIdentifier to include a Team ID suffix,
         // while keeping DeskFleet Plus's URL scheme in Info.plist.
-        let resigned = RvvmJitRouting.preferredCallbackScheme(
+        let resigned = UnkernelJitRouting.preferredCallbackScheme(
             registeredSchemes: ["ai.yetanother.deskfleet", "moe.remon.deskfleet.plus"],
             bundleIdentifier: "moe.remon.deskfleet.plus.TEAM123"
         )
         XCTAssertEqual(resigned, "moe.remon.deskfleet.plus")
 
         // Fallback when no URL types are registered.
-        let fallback = RvvmJitRouting.preferredCallbackScheme(
+        let fallback = UnkernelJitRouting.preferredCallbackScheme(
             registeredSchemes: [],
             bundleIdentifier: nil
         )
-        XCTAssertEqual(fallback, RvvmJitRouting.defaultCallbackScheme)
+        XCTAssertEqual(fallback, UnkernelJitRouting.defaultCallbackScheme)
     }
 
     func testLocalDevVpnEnableURLIncludesCallbackScheme() {
-        let url = RvvmJitRouting.localDevVpnEnableURL(callbackScheme: "moe.remon.deskfleet.plus")
+        let url = UnkernelJitRouting.localDevVpnEnableURL(callbackScheme: "moe.remon.deskfleet.plus")
         XCTAssertEqual(url.absoluteString, "localdevvpn://enable?scheme=moe.remon.deskfleet.plus")
 
-        let noCallback = RvvmJitRouting.localDevVpnEnableURL(callbackScheme: "  ")
+        let noCallback = UnkernelJitRouting.localDevVpnEnableURL(callbackScheme: "  ")
         XCTAssertEqual(noCallback.absoluteString, "localdevvpn://enable")
     }
 
     func testDeveloperModeSettingsURLsProvideOrderedFallbackChain() {
-        let urls = RvvmJitRouting.developerModeSettingsURLs(fallbackSettingsURL: "app-settings:")
+        let urls = UnkernelJitRouting.developerModeSettingsURLs(fallbackSettingsURL: "app-settings:")
         XCTAssertEqual(
             urls.map(\.absoluteString),
             [
@@ -47,7 +47,7 @@ final class RvvmJitRoutingTests: XCTestCase {
             ]
         )
 
-        let deduplicated = RvvmJitRouting.developerModeSettingsURLs(fallbackSettingsURL: "App-Prefs:Privacy")
+        let deduplicated = UnkernelJitRouting.developerModeSettingsURLs(fallbackSettingsURL: "App-Prefs:Privacy")
         XCTAssertEqual(
             deduplicated.map(\.absoluteString),
             [
@@ -59,42 +59,42 @@ final class RvvmJitRoutingTests: XCTestCase {
     }
 
     func testShouldAutoActivateJitRequiresPairingVpnIdleAndSingleAttempt() {
-        XCTAssertTrue(RvvmJitRouting.shouldAutoActivateJit(
+        XCTAssertTrue(UnkernelJitRouting.shouldAutoActivateJit(
             hasPairingFile: true,
             vpnReachable: true,
             isBusy: false,
             isPairing: false,
             hasAttemptedAutoActivation: false
         ))
-        XCTAssertFalse(RvvmJitRouting.shouldAutoActivateJit(
+        XCTAssertFalse(UnkernelJitRouting.shouldAutoActivateJit(
             hasPairingFile: false,
             vpnReachable: true,
             isBusy: false,
             isPairing: false,
             hasAttemptedAutoActivation: false
         ))
-        XCTAssertFalse(RvvmJitRouting.shouldAutoActivateJit(
+        XCTAssertFalse(UnkernelJitRouting.shouldAutoActivateJit(
             hasPairingFile: true,
             vpnReachable: false,
             isBusy: false,
             isPairing: false,
             hasAttemptedAutoActivation: false
         ))
-        XCTAssertFalse(RvvmJitRouting.shouldAutoActivateJit(
+        XCTAssertFalse(UnkernelJitRouting.shouldAutoActivateJit(
             hasPairingFile: true,
             vpnReachable: true,
             isBusy: true,
             isPairing: false,
             hasAttemptedAutoActivation: false
         ))
-        XCTAssertFalse(RvvmJitRouting.shouldAutoActivateJit(
+        XCTAssertFalse(UnkernelJitRouting.shouldAutoActivateJit(
             hasPairingFile: true,
             vpnReachable: true,
             isBusy: false,
             isPairing: true,
             hasAttemptedAutoActivation: false
         ))
-        XCTAssertFalse(RvvmJitRouting.shouldAutoActivateJit(
+        XCTAssertFalse(UnkernelJitRouting.shouldAutoActivateJit(
             hasPairingFile: true,
             vpnReachable: true,
             isBusy: false,
@@ -104,7 +104,7 @@ final class RvvmJitRoutingTests: XCTestCase {
     }
 
     func testShouldAutoLaunchLocalDevVpnPreventsLoopsAndRespectsAvailability() {
-        XCTAssertTrue(RvvmJitRouting.shouldAutoLaunchLocalDevVpn(
+        XCTAssertTrue(UnkernelJitRouting.shouldAutoLaunchLocalDevVpn(
             autoTriggerRequested: true,
             hasPairingFile: true,
             vpnReachable: false,
@@ -113,7 +113,7 @@ final class RvvmJitRoutingTests: XCTestCase {
             isPairing: false,
             hasAttemptedAutoLaunch: false
         ))
-        XCTAssertFalse(RvvmJitRouting.shouldAutoLaunchLocalDevVpn(
+        XCTAssertFalse(UnkernelJitRouting.shouldAutoLaunchLocalDevVpn(
             autoTriggerRequested: false,
             hasPairingFile: true,
             vpnReachable: false,
@@ -122,7 +122,7 @@ final class RvvmJitRoutingTests: XCTestCase {
             isPairing: false,
             hasAttemptedAutoLaunch: false
         ))
-        XCTAssertFalse(RvvmJitRouting.shouldAutoLaunchLocalDevVpn(
+        XCTAssertFalse(UnkernelJitRouting.shouldAutoLaunchLocalDevVpn(
             autoTriggerRequested: true,
             hasPairingFile: true,
             vpnReachable: true,
@@ -131,7 +131,7 @@ final class RvvmJitRoutingTests: XCTestCase {
             isPairing: false,
             hasAttemptedAutoLaunch: false
         ))
-        XCTAssertFalse(RvvmJitRouting.shouldAutoLaunchLocalDevVpn(
+        XCTAssertFalse(UnkernelJitRouting.shouldAutoLaunchLocalDevVpn(
             autoTriggerRequested: true,
             hasPairingFile: true,
             vpnReachable: false,
@@ -140,7 +140,7 @@ final class RvvmJitRoutingTests: XCTestCase {
             isPairing: false,
             hasAttemptedAutoLaunch: false
         ))
-        XCTAssertFalse(RvvmJitRouting.shouldAutoLaunchLocalDevVpn(
+        XCTAssertFalse(UnkernelJitRouting.shouldAutoLaunchLocalDevVpn(
             autoTriggerRequested: true,
             hasPairingFile: true,
             vpnReachable: false,

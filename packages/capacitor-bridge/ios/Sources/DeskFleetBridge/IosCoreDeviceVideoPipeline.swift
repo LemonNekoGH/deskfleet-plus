@@ -251,7 +251,7 @@ internal final class IosCoreDeviceHevcDecoder {
 }
 
 /// Per-viewer hardware VideoToolbox encoder (`h264` or `h265`) streaming framed Annex-B
-/// packets to one connected RVVM guest TCP subscriber.
+/// packets to one connected embedded Linux guest TCP subscriber.
 internal final class IosCoreDeviceVideoSubscriber: @unchecked Sendable {
     let id: UUID
     let fd: Int32
@@ -286,7 +286,7 @@ internal final class IosCoreDeviceVideoSubscriber: @unchecked Sendable {
         self.id = id
         self.fd = fd
         self.request = request
-        // Keep streaming within 30fps so RVVM RISC-V 64 WebRTC SRTP pacing never lags.
+        // Keep streaming within 30fps so embedded Linux guest WebRTC SRTP pacing never lags.
         self.effectiveFps = max(1, min(30, request.fps))
         self.currentBitrateBps = request.bitrateBps
         self.onDisconnect = onDisconnect
