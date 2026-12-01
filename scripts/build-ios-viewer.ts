@@ -215,6 +215,31 @@ function iosCargoTargetEnv(target: string): Record<string, string> {
   }
 }
 
+async function fetchWithRetry(
+  url: string,
+  fetcher: typeof fetch = fetch,
+  maxAttempts: number = 3,
+): Promise<Response> {
+  let lastError: unknown
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const response = await fetcher(url)
+      if (response.status >= 500 && attempt < maxAttempts) {
+        lastError = new Error(`HTTP ${response.status} from ${url}`)
+        continue
+      }
+      return response
+    } catch (error) {
+      lastError = error
+      if (attempt < maxAttempts) {
+        // Retry stale undici keep-alive sockets (UND_ERR_SOCKET) and transient CDN drops.
+        await new Promise(resolveTimer => setTimeout(resolveTimer, attempt * 500))
+      }
+    }
+  }
+  throw lastError
+}
+
 export async function downloadCachedArtifact(
   spec: BinaryArtifactSpec,
   cacheDir: string,
@@ -233,7 +258,7 @@ export async function downloadCachedArtifact(
   const partPath = `${cachedPath}.part`
   rmSync(partPath, { force: true })
   try {
-    const response = await fetcher(spec.url)
+    const response = await fetchWithRetry(spec.url, fetcher)
     if (!response.ok) {
       throw new Error(`Failed to download ${spec.name} (${spec.url}): HTTP ${response.status}`)
     }
@@ -630,7 +655,7 @@ export async function ensureTxmV8Archive(
   }
   if (needDownload) {
     console.log(`Downloading prebuilt TXM-patched V8 archive from ${url}...`)
-    const response = await fetcher(url)
+    const response = await fetchWithRetry(url, fetcher)
     if (!response.ok) {
       throw new Error(
         `Failed to download TXM V8 archive (${url}): HTTP ${response.status}. ` +

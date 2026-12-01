@@ -113,6 +113,18 @@ test("downloadCachedArtifact verifies SHA-256, reuses valid cache, and rejects m
     const badSpec: BinaryArtifactSpec = { ...spec, filename: "bad.bin", sha256: "0".repeat(64) }
     await assert.rejects(() => downloadCachedArtifact(badSpec, workDir, fetcher), /SHA-256 mismatch/)
     assert.equal(existsSync(join(workDir, "bad.bin")), false)
+
+    let flakyAttempts = 0
+    const flakyFetcher = (async () => {
+      flakyAttempts += 1
+      if (flakyAttempts === 1) {
+        throw new TypeError("fetch failed")
+      }
+      return new Response(payload, { status: 200 })
+    }) as typeof fetch
+    const recovered = await downloadCachedArtifact({ ...spec, filename: "flaky.bin" }, workDir, flakyFetcher)
+    assert.equal(flakyAttempts, 2)
+    assert.deepEqual(readFileSync(recovered), payload)
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }
