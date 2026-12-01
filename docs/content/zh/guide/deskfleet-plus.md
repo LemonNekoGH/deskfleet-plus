@@ -14,9 +14,9 @@ DeskFleet Plus 保持桌面端、中心服务端与通信协议和上游完全�
 | **定位与重点** | 桌面端（macOS / Windows / Linux）、无头服务器 Daemon、中心服务端、以及纯远程控制移动端 | 专注移动端（Android / iOS）内置本地 Linux Daemon |
 | **Android 本地 Daemon** | 需要自行安装 Termux（`proot-distro`）并手动部署启动 | 应用内直接嵌入无特权 `proot` + Debian `arm64` 沙箱，内置 `deskfleet-daemon` 与 `scrcpy-server`，带唤醒锁前台守护并随 App 自动升级 |
 | **Android 无线 ADB** | 需要在终端手动执行 `adb pair` / `adb connect` | 内置无线调试自动发现、通知栏直接输入配对码、TLS 自动重连、可选 `tcpip 5555` 保活与设置界面 |
-| **iOS 本地 Daemon** | 不支持（仅作远程客户端） | 进程内嵌入纯 JIT `arm64emu-system` ARM64 虚拟机，静态 Debian 13（`trixie`）`arm64` 基础系统镜像 + 直接拉取上游 `deskfleet-linux-arm64` Daemon，原生支持完整 V8 JIT 与 `linux-arm64` ACP Agent，集成 `StikJIT` 辅助扩展、iOS 27+ 机内 RemotePairing、CoreDevice/ReplayKit 远程投屏操控、共享内存捐赠与静音后台保活 |
+| **iOS 本地 Daemon** | 不支持（仅作远程客户端） | 进程内嵌入纯 JIT V8（`rusty_v8`，iOS 26+ TXM `RX + vm_remap RW` 双映射）托管 `pithings/unkernel`（运行时按需下载 `unkernel.wasm` Linux 7.3.4 与 `debian.erofs` Debian 13 `aarch64` 用户态 + 4 GiB 稀疏 `ext4` 持久盘）并直接拉取上游 `deskfleet-linux-arm64` Daemon，原生支持 `linux-arm64` ACP Agent，集成 `StikJIT` 辅助扩展、iOS 27+ 机内 RemotePairing、CoreDevice/ReplayKit 远程投屏操控与静音后台保活 |
 | **移动端注册与主机设置** | 仅桌面端支持本机注册，移动端隐藏主机设置 | **添加机器 → 此电脑** 内嵌实时终端流式显示部署日志，移动端开放 **远程 Agent** 与 **Worktree** 本机设置 |
-| **构建与发布渠道** | 桌面安装包、DEB/RPM、Nix、AUR、Docker 镜像、Google Play、App Store / TestFlight | 专注移动端 CI 与 GitHub Release（Android APK + 可选签名 iOS IPA）以及 `ios-guest-arm64` 预烘焙镜像 |
+| **构建与发布渠道** | 桌面安装包、DEB/RPM、Nix、AUR、Docker 镜像、Google Play、App Store / TestFlight | 专注移动端 CI 与 GitHub Release（Android APK + 可选签名 iOS IPA） |
 
 ## 什么时候用 DeskFleet Plus，什么时候用上游？
 
@@ -56,12 +56,12 @@ DeskFleet Plus 保持桌面端、中心服务端与通信协议和上游完全�
 1. **侧载安装**：获取 `DeskFleet Plus` IPA（`moe.remon.deskfleet.plus`），通过支持 JIT 的侧载工具（如 SideStore / AltStore）安装到设备。
 2. **登录并开始本机注册**：打开应用并登录团队，进入 **添加机器 → 此电脑**。
 3. **完成 JIT 激活与配对**：
-   - 内置的 `arm64emu-system` 虚拟机需要 JIT 权限，请按应用内向导完成激活：
+   - 内置的 `unkernel + V8` 运行时需要 JIT 权限，请按应用内向导完成激活：
      - **iOS 27+**：可直接在应用内完成**机内 RemotePairing** 配对。
      - **更早支持版本**：导入配对文件供内置 `DeskFleetJITHelper`（`StikJIT`）使用，或通过 StikDebug 附加。
-     - **iOS 26+ TXM 设备**：冷启动 AArch64 JIT 前需确保进程已附加调试器（`P_TRACED`）。
-4. **自动下载基础 Linux 镜像并部署上游 Daemon**：
-   - 首次注册时，应用会自动从本仓库的 `ios-guest-arm64` Release 下载静态 Debian 13（`trixie`）`arm64` 基础系统镜像（内核、initrd 与含 Node.js / systemd 的根文件系统），启动虚拟机、同步宿主机 DNS/代理/时间，并在客机内拉取上游独立的 `deskfleet-linux-arm64` Daemon 二进制后完成注册。
+     - **iOS 26+ TXM 设备**：初始化 V8 TXM JIT 代码空间前需确保进程已附加调试器（`P_TRACED`），初始化完成后会自动分离。
+4. **自动下载只读根文件系统并部署上游 Daemon**：
+   - 首次注册时，应用会自动从 `pithings/unkernel` Release 下载 Linux 7.3.4 客机内核 `unkernel.wasm` 与只读 Debian 13（`trixie`）`aarch64` 用户态镜像 `debian.erofs`（均带 SHA-256 校验），自动初始化 4 GiB 稀疏持久盘 `deskfleet-data.img`，通过 V8 TXM JIT 启动客机，经 `AF_VSOCK` `kwtty` 同步宿主机 DNS/代理/时间，并在客机内拉取上游独立的 `deskfleet-linux-arm64` Daemon 二进制完成注册。
    - 全程日志会在注册弹窗的内嵌终端中实时滚动显示。
 5. **配置 Agent 与本机设置**：
    - 在 **设置 → Agents** 安装和登录原生 `linux-arm64` ACP Agent（包括 Antigravity CLI）。
@@ -69,4 +69,4 @@ DeskFleet Plus 保持桌面端、中心服务端与通信协议和上游完全�
 
 ## 第三方组件与许可证
 
-Android 与 iOS 内置的全部第三方组件（`proot`、`libtalloc`、`libandroid-shmem`、`scrcpy-server`、`arm64emu-system`、`StikJIT` 及 `rppairing`/`idevice`）的源码地址、修改记录与许可证详见 [`THIRD_PARTY_NOTICES.md`](https://github.com/LemonNekoGH/deskfleet-plus/blob/main/THIRD_PARTY_NOTICES.md)。
+Android 与 iOS 内置的全部第三方组件（`proot`、`libtalloc`、`libandroid-shmem`、`scrcpy-server`、`rusty_v8`/V8、`pithings/unkernel`、`StikJIT` 及 `rppairing`/`idevice`）的源码地址、修改记录与许可证详见 [`THIRD_PARTY_NOTICES.md`](https://github.com/LemonNekoGH/deskfleet-plus/blob/main/THIRD_PARTY_NOTICES.md)。

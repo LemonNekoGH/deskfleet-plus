@@ -22,29 +22,28 @@ changing mobile daemon runtimes, mobile CI/release workflows, or syncing upstrea
     `LocalDaemonService.kt`, `WirelessAdbManager.kt`, `WirelessAdbController.kt`) plus
     `scripts/build-android-viewer.ts` bundle unprivileged Termux `proot`, `scrcpy-server`,
     and upstream's `deskfleet-daemon` `linux-arm64` binary.
-  - **iOS**: `packages/capacitor-bridge/ios/` (`RvvmDaemonManager.swift`, `RvvmHostBridge.c`,
-    `RvvmOnDevicePairing.swift`, `RvvmRamDonor.m`, `rppairing/`, `arm64emu/ios-embed.patch`),
+  - **iOS**: `packages/capacitor-bridge/ios/` (`UnkernelDaemonManager.swift`,
+    `UnkernelAssetDownloader.swift`, `UnkernelExecChannel.swift`, `UnkernelHostBridge.c`,
+    `UnkernelOnDevicePairing.swift`, `rppairing/`, `unkernel-v8/`),
     `apps/web/ios/App/DeskFleetJITHelper/`, `scripts/build-ios-viewer.ts`, and
-    `scripts/build-ios-arm64-guest.ts` run a pure-JIT `arm64emu-system` ARM64 Linux guest
-    with a static Debian 13 (`trixie`) `arm64` base OS image, fetch upstream's `deskfleet-daemon`
-    `linux-arm64` binary directly at runtime (just like Android), and connect remote screen
-    control via upstream's `DESKFLEET_SCREEN_BRIDGE_*` TCP bridge (`crates/native/src/screen_bridge.rs`).
+    `scripts/build-ios-v8-txm.ts` / `.github/workflows/ios-v8-txm.yml` run an
+    embedded pure-JIT V8 (`rusty_v8` patched for iOS 26+ TXM `RX + vm_remap RW` dual-mapping)
+    hosting `pithings/unkernel` (MIT JS SDK generated at build time; `unkernel.wasm` Linux 7.3.4
+    + `debian.erofs` `aarch64` userland downloaded on-device with SHA-256 verification +
+    persistent sparse `ext4` data disk) with upstream's native `deskfleet-linux-arm64.tar.gz`
+    daemon binary.
 - **Mobile-only CI & releases**: `.github/workflows/ci.yml`, `test.yml`, `build.yml`, and
   `publish.yml` are intentionally pruned to `preflight` + Android/iOS tests, mobile builds,
   and GitHub Draft Releases (Android APK + optional signed iOS IPA). Desktop installers,
   Linux DEB/RPM/Nix/AUR, Docker images, Google Play, and TestFlight publishing belong to
-  upstream. `.github/workflows/ios-guest-arm64.yml` builds and publishes the static Debian 13 (`trixie`)
-  `arm64` OS base image (kernel, initrd, rootfs, Node.js, and `PACKAGES.txt`) only when the guest builder changes
-  or on manual dispatch, and is decoupled from `publish.yml`.
+  upstream.
 - **Upstream-aligned release cadence**: Cut a DeskFleet Plus stable release `vX.Y.Z`
   whenever upstream `yet-another-ai/deskfleet` publishes a formal stable release `vX.Y.Z`
-  with its `deskfleet-linux-arm64.tar.gz` daemon archive available (consumed by both Android
-  and iOS). Agents and scheduled sync tasks can check readiness with
-  `node scripts/check-upstream-release.ts --check-latest`; `publish.yml` enforces
-  `--require-tag` before building and creates a Draft Release. When editing or publishing the
-  GitHub Release changelog, always separate the notes under two top-level headings:
-  `# DeskFleet Plus` (fork-only mobile changes) and `# Upstream` (upstream changes included
-  in `vX.Y.Z`).
+  with its `deskfleet-linux-arm64.tar.gz` daemon archive available. Agents and scheduled
+  sync tasks can check readiness with `node scripts/check-upstream-release.ts --check-latest`;
+  `publish.yml` enforces `--require-tag` before building and creates a Draft Release. When editing or publishing the GitHub Release
+  changelog, always separate the notes under two top-level headings: `# DeskFleet Plus`
+  (fork-only mobile changes) and `# Upstream` (upstream changes included in `vX.Y.Z`).
 - **Upstream sync & merge exclusions** (see the full playbook in
   [agents/docs/deskfleet-plus.md](agents/docs/deskfleet-plus.md#upstream-merge-policy--conflict-playbook)):
   - **Keep deleted (never restore from upstream)**: `.github/workflows/nix.yml`,
@@ -59,7 +58,7 @@ changing mobile daemon runtimes, mobile CI/release workflows, or syncing upstrea
   - **Always preserve during conflicts**: `moe.remon.deskfleet.plus` /
     `group.moe.remon.deskfleet.plus` / `DeskFleet Plus` branding, default mobile server URL
     (`https://deskfleet.yetanother.ai`), `Cargo.toml` `exclude` for `rppairing`,
-    embedded Android/iOS daemon & Wireless ADB code,
+    `linux/riscv64` Box64 agent adaptations, embedded Android/iOS daemon & Wireless ADB code,
     mobile local-daemon UI hooks, `THIRD_PARTY_NOTICES.md`, and DeskFleet Plus docs.
   - **Keep diffs outside fork-owned files minimal**: accept upstream changes directly for
     `apps/server`, `apps/desktop`, `crates`, `packages/protocol`, `packages/mcp`, `specs`,

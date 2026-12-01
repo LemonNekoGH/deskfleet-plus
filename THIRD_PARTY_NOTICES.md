@@ -94,53 +94,111 @@ Full build scripts and ELF string patching code are provided in `scripts/build-a
 
 ## iOS
 
-When building and distributing the iOS application (IPA), the following third-party components are included or referenced under licenses compatible with Apache-2.0:
+No GPL-2.0 Linux kernel (`unkernel.wasm`) or Debian root filesystem (`debian.erofs`) is bundled inside the distributed iOS IPA. On first setup, the application downloads both pinned runtime assets directly from upstream `pithings/unkernel` GitHub Releases (`v0.2.0-261128-df6d726`) into the app sandbox with SHA-256 verification.
 
-### 1. arm64emu-system
+The distributed iOS IPA includes only Apache-2.0-compatible third-party components:
 
-- **Upstream**: https://github.com/sylirre/arm64emu-system (pinned commit `55c8128cb02d8ba3809f6579f7c6d316537e0546`)
-- **License**: Apache License, Version 2.0 (Apache-2.0)
-- **Scope**: Compiled from source into `Arm64Emu.xcframework` (excluding the CLI entrypoint `src/main.c`).
-- **Modifications**: Our Apache-2.0 modifications for in-process iOS embedding, iOS W^X / TXM dual-mapped
-  AArch64 JIT, custom RAM donor hooks, direct Linux kernel + initrd boot, Apple DNS resolver (`<resolv.h>`),
-  and Darwin `virtio-9p` portability are maintained in `packages/capacitor-bridge/ios/arm64emu/ios-embed.patch`.
-- **License text**: https://www.apache.org/licenses/LICENSE-2.0
-
-### 2. StikJIT
-
-- **Upstream**: https://github.com/StikDebug/StikJIT (`v1.9.0`)
-- **License**: Mozilla Public License, Version 2.0 (MPL-2.0)
-- **Scope**: Embedded unmodified as `StikJIT.xcframework` inside `DeskFleetJITHelper.appex` for
-  on-device JIT activation.
-- **License text**: https://www.mozilla.org/en-US/MPL/2.0/
-
-### 3. rppairing (On-Device RemotePairing) & idevice
+### 1. V8 JavaScript & WebAssembly Engine (`rusty_v8`)
 
 - **Upstream**:
-  - `packages/capacitor-bridge/ios/rppairing/` (MIT License)
-  - `idevice` (https://github.com/jkcoxson/idevice, MIT License)
-  - `tokio` (https://github.com/tokio-rs/tokio, MIT License)
-- **License**: MIT License
-- **Scope**: Compiled into `IshPlusRPPairing.xcframework` for iOS 27+ on-device RemotePairing.
+  - V8 (`https://v8.dev/`, `BSD-3-Clause`)
+  - `rusty_v8` (`v152.2.0`, `https://github.com/denoland/rusty_v8`, `MIT`)
+- **Scope**: Compiled into `UnkernelV8Runtime.xcframework` to execute the embedded `unkernel` WebAssembly Linux guest with full JIT acceleration on iOS.
+- **Modifications**: Our BSD-3-Clause-compatible modifications to V8 for iOS 26+ TXM strict W^X dual-mapping (`RX + vm_remap RW` single `CodeRange` and StikJIT 2.x debugger detach) are published in source form at `packages/capacitor-bridge/ios/unkernel-v8/patches/v8-ios-txm-dual-map.patch`, with reproducible build tooling in `scripts/build-ios-v8-txm.ts` and `.github/workflows/ios-v8-txm.yml`.
 
-### 4. Shared-Memory RAM Donation Technique (Acknowledgment)
+```text
+Copyright 2014, the V8 project authors. All rights reserved.
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
 
-- **Reference**: MeloNX (MIT License)
-- **Scope**: `RvvmRamDonor.m` and `DeskFleetJITHelper/HelperPrincipal.m` are clean-room Apache-2.0
-  implementations of the `xpc_shmem` auxiliary-extension RAM donation technique pioneered by MeloNX.
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above
+      copyright notice, this list of conditions and the following
+      disclaimer in the documentation and/or other materials provided
+      with the distribution.
+    * Neither the name of Google Inc. nor the names of its
+      contributors may be used to endorse or promote products derived
+      from this software without specific prior written permission.
 
-### 5. Separate iOS Guest OS Base Image (`ios-guest-arm64` Release — Not Bundled in IPA)
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
 
-- **Scope**: No Linux kernel or Debian packages are bundled inside the iOS IPA. On first setup, the iOS
-  client downloads a separate static ARM64 Linux VM base image (`deskfleet-arm64.img.gz`,
-  `deskfleet-arm64-kernel.img.gz`, `deskfleet-arm64-initrd.img`) from this fork's `ios-guest-arm64`
-  GitHub Release, and downloads `deskfleet-daemon` (`linux-arm64`) directly from upstream
-  `yet-another-ai/deskfleet` releases.
-- **Base OS & Trademark Notice**: The `ios-guest-arm64` image is an unofficial custom VM image derived
-  from Debian 13 (`trixie`) `arm64` packages and official Node.js (`MIT`) `linux-arm64` binaries via
-  `scripts/build-ios-arm64-guest.ts`. DeskFleet Plus is not affiliated with or endorsed by the Debian
-  Project. Debian is a registered trademark of Software in the Public Interest, Inc.
-- **Corresponding Source Notice**: Every `ios-guest-arm64` release publishes a `PACKAGES.txt` manifest
-  recording the exact Debian binary and source package versions included in the image (Linux kernel
-  `GPL-2.0`, systemd/glibc/coreutils/bash `GPL`/`LGPL`, etc.). Corresponding upstream Debian source
-  packages are archived at `https://snapshot.debian.org/` and `https://sources.debian.org/`.
+```text
+MIT License — rusty_v8
+Copyright (c) 2018-2026 the Deno authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### 2. `pithings/unkernel` JavaScript Host SDK (MIT) & Runtime-Downloaded Guest Assets (GPL-2.0-only)
+
+- **Upstream**: `https://github.com/pithings/unkernel` (`v0.2.0-261128-df6d726`)
+- **Bundled JavaScript Host SDK (`package/dist/_chunks/core.mjs`)**: `MIT` License. Extracted and wrapped into a classic script at build time (`scripts/build-ios-viewer.ts` + `packages/capacitor-bridge/ios/unkernel-v8/build.rs`) from the pinned npm package `unkernel-0.2.0-261128-df6d726.tgz` (`core.mjs` `SHA-256: 09bb0ae3503da2f85ccd1df7ea1a29ef27552cbaf4ea5762e4fcdbfd3a8dae3a`).
+- **Runtime-Downloaded Guest Kernel & Distro (`unkernel.wasm`, `debian.erofs`)**: **Not bundled in the IPA.** Downloaded on-device at runtime directly from `https://github.com/pithings/unkernel/releases/download/v0.2.0-261128-df6d726/` with SHA-256 verification. `unkernel.wasm` (Linux 7.3.4 + BusyBox 1.37.0 compiled to WebAssembly) is licensed under `GPL-2.0-only`; corresponding source code is published upstream at `https://github.com/pithings/unkernel`.
+
+```text
+MIT License — unkernel JavaScript SDK
+Copyright (c) 2026 Pooya Parsa <pooya@pi0.io>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### 3. StikJIT
+
+- **Upstream**: `https://github.com/StikDebug/StikJIT` (`v1.9.0`)
+- **License**: Mozilla Public License, Version 2.0 (`MPL-2.0`)
+- **Scope**: Embedded unmodified as `StikJIT.xcframework` inside `DeskFleetJITHelper.appex` for on-device JIT activation.
+- **License text**: `https://www.mozilla.org/en-US/MPL/2.0/`
+
+### 4. `rppairing` (On-Device RemotePairing) & `idevice`
+
+- **Upstream**:
+  - `packages/capacitor-bridge/ios/rppairing/` (`MIT`)
+  - `idevice` (`https://github.com/jkcoxson/idevice`, `MIT`)
+  - `tokio` (`https://github.com/tokio-rs/tokio`, `MIT`)
+- **License**: `MIT`
+- **Scope**: Compiled into `IshPlusRPPairing.xcframework` for iOS 27+ on-device RemotePairing and CoreDevice screen/HID/pasteboard streaming.

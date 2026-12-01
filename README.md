@@ -29,16 +29,16 @@ Upstream DeskFleet treats mobile apps (Android / iOS) as remote clients: enrolli
 | **Primary focus** | Desktop apps (macOS / Windows / Linux), headless daemons, central server, and remote-only mobile clients | Mobile apps (Android & iOS) with built-in local Linux daemons |
 | **Android local daemon** | Manual setup inside external Termux (`proot-distro`) | Built-in unprivileged `proot` + Debian `arm64` sandbox, bundled `deskfleet-daemon` & `scrcpy-server`, foreground wake-lock service, auto-upgrade on app update |
 | **Android Wireless ADB** | Manual `adb` CLI setup | Built-in Wireless ADB auto-discovery, notification pairing-code reply, TLS reconnect, optional `tcpip 5555` keep-alive, and Settings UI |
-| **iOS local daemon** | Not supported (remote client only) | Embedded pure-JIT `arm64emu-system` ARM64 Linux VM, static Debian 13 (`trixie`) `arm64` base OS image + upstream `deskfleet-linux-arm64` daemon, full V8 JIT and native ARM64 ACP agents, `DeskFleetJITHelper` (`StikJIT`) + iOS 27+ on-device RemotePairing, `xpc_shmem` RAM donation, CoreDevice/ReplayKit remote screen control, and silent-audio background keep-alive |
+| **iOS local daemon** | Not supported (remote client only) | Embedded pure-JIT V8 (`rusty_v8`, iOS 26+ TXM dual-mapping) hosting `pithings/unkernel` (Linux 7.3.4 + Debian 13 `arm64` userland + persistent sparse `ext4` data disk), native `arm64` ACP agents, `DeskFleetJITHelper` (`StikJIT`) + iOS 27+ on-device RemotePairing, CoreDevice/ReplayKit screen control, and silent-audio background keep-alive |
 | **Mobile enrollment & host settings** | Enrollment UI only on desktop; mobile hides host settings | Live setup terminal inside **Add machine → This computer**, plus CLI-backed **Remote Agents** and **Worktrees** settings on mobile |
-| **CI & Releases** | Desktop installers, DEB/RPM, Nix, AUR, Docker images, Google Play, TestFlight | Mobile-only CI (`preflight` + Android/iOS tests & builds) and GitHub Draft Releases (Android APK + optional signed iOS IPA) plus pre-baked iOS `arm64` guest image releases |
+| **CI & Releases** | Desktop installers, DEB/RPM, Nix, AUR, Docker images, Google Play, TestFlight | Mobile-only CI (`preflight` + Android/iOS tests & builds) and GitHub Draft Releases (Android APK + optional signed iOS IPA) |
 
 ## When to Use DeskFleet Plus vs Upstream
 
 - **Use DeskFleet Plus when:**
   - You want an **Android phone or tablet** to enroll itself as a DeskFleet machine in one tap without root or maintaining Termux manually.
   - You want built-in **Android Wireless ADB** pairing and `tcpip 5555` management for `scrcpy` remote screen control.
-  - You want to run a real Linux **`deskfleet-daemon` and native ARM64 ACP agents directly on iOS / iPadOS** via sideloading + JIT (`arm64emu-system`).
+  - You want to run a real Linux **`deskfleet-daemon` and native `arm64` ACP agents directly on iOS / iPadOS** via sideloading + JIT (`unkernel` + V8 TXM JIT).
 - **Use upstream [DeskFleet](https://github.com/yet-another-ai/deskfleet) when:**
   - You need the **desktop app** (macOS, Windows, Linux), **headless server daemon**, or **self-hosted backend / Docker / Nix / AUR packages**.
   - You only want an official **Google Play / App Store** mobile client to control your existing desktop or server machines.
@@ -63,8 +63,8 @@ Full user guides: [English](docs/content/guide/deskfleet-plus.md) · [简体中�
 1. Sideload the `DeskFleet Plus` IPA (`moe.remon.deskfleet.plus`) onto your device (e.g., via SideStore or AltStore with JIT support).
 2. Sign in and open **Add machine → This computer**.
 3. Complete JIT activation when prompted (on-device RemotePairing on iOS 27+, or import a pairing file with the embedded `DeskFleetJITHelper` / `StikJIT`; iOS 26+ TXM devices require debugger attach `P_TRACED` before cold-starting the VM).
-4. On first run, the app downloads the static Debian 13 (`trixie`) `arm64` base OS image (kernel, initrd, rootfs) from this fork's `ios-guest-arm64` release, boots `arm64emu-system`, syncs host DNS/proxy/clock, installs upstream's standalone `deskfleet-linux-arm64` daemon binary, and enrolls the guest `deskfleet-daemon`.
-5. Manage installed native `linux-arm64` ACP agents (including Antigravity CLI) and local daemon settings directly from **Settings**.
+4. On first run, the app downloads the pinned Linux 7.3.4 kernel (`unkernel.wasm`) and Debian 13 `arm64` `erofs` distro image (`debian.erofs`) with SHA-256 verification, boots `unkernel` on embedded V8 TXM JIT with a persistent sparse `ext4` data disk, syncs host DNS/proxy/clock, installs upstream's native `deskfleet-linux-arm64` daemon, and enrolls with your Team.
+5. Manage installed native `arm64` ACP agents and local daemon settings directly from **Settings**.
 
 ## Mobile Development
 
@@ -98,4 +98,4 @@ For full product overview, desktop installers (macOS / Windows / Linux), headles
 
 ## License & Third-Party Notices
 
-DeskFleet Plus is licensed under the [Apache-2.0 License](LICENSE). Bundled Android and iOS runtime components (`proot`, `libtalloc`, `libandroid-shmem`, `scrcpy-server`, `arm64emu-system`, `StikJIT`, and `rppairing`/`idevice`) and their licenses are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+DeskFleet Plus is licensed under the [Apache-2.0 License](LICENSE). Bundled Android and iOS runtime components (`proot`, `libtalloc`, `libandroid-shmem`, `scrcpy-server`, `rusty_v8`/V8, `pithings/unkernel` MIT JS SDK, `StikJIT`, and `rppairing`/`idevice`) and their licenses are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

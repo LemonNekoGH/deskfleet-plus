@@ -22,22 +22,27 @@ without root access, external Termux setup, or a separate desktop host.
     reconnection, optional `tcpip 5555` keep-alive, and daemon capability refresh
     (`WirelessAdbManager.kt`, `WirelessAdbController.kt`, `packages/client/src/wireless-adb.ts`,
     `packages/components/src/components/settings/AndroidWirelessAdbSettings.vue`).
-  - **iOS embedded runtime**: Pure-JIT `arm64emu-system` ARM64 Linux guest with iOS W^X / TXM
-    AArch64 JIT, RAM-donor hooks, and host-loopback TCP routing (`10.0.2.2` → host `127.0.0.1`)
-    (`packages/capacitor-bridge/ios/arm64emu/ios-embed.patch`, `RvvmHostBridge.c`,
-    `RvvmDaemonManager.swift`, `RvvmDaemonCommands.swift`), `virtio-console` (`/dev/hvc0`) framed
-    command channel, host DNS/proxy/clock sync, `DeskFleetJITHelper.appex` (`StikJIT.xcframework` +
-    `xpc_shmem` RAM donation via `RvvmRamDonor.m` / `HelperPrincipal.m`), iOS 27+ on-device
-    RemotePairing and CoreDevice screen/HID/pasteboard streaming
-    (`packages/capacitor-bridge/ios/rppairing/`, `RvvmOnDevicePairing.swift`), ReplayKit
-    VideoToolbox fallback inside `BroadcastUpload.appex` (coexisting with `OutlineAudioSharedStore`),
-    iOS host screen bridge and hardware VideoToolbox transcoding (`IosScreenShareShared.swift`,
-    `IosScreenBridgeServer.swift`, `IosCoreDeviceSessionManager.swift`,
-    `IosCoreDeviceVideoPipeline.swift`, wired to upstream's `DESKFLEET_SCREEN_BRIDGE_*` TCP
-    bridge in `crates/native/src/screen_bridge.rs` with zero `crates/` fork diff),
-    silent-audio background keep-alive (`RvvmBackgroundKeepAlive.swift`), static Debian 13 (`trixie`)
-    `arm64` guest OS base image (`scripts/build-ios-arm64-guest.ts`), and runtime provisioning of
-    upstream's `deskfleet-linux-arm64.tar.gz` daemon binary (matching Android).
+  - **iOS embedded runtime**: Pure-JIT `pithings/unkernel` (ARM64 Linux 7.3.4 over WebAssembly)
+    hosted on embedded V8 (`rusty_v8 v152.2.0` patched for iOS 26+ TXM strict W^X `RX + vm_remap RW`
+    single `CodeRange` dual-mapping and StikJIT 2.x debugger detach in
+    `packages/capacitor-bridge/ios/unkernel-v8/patches/v8-ios-txm-dual-map.patch`, built via
+    `scripts/build-ios-v8-txm.ts` / `.github/workflows/ios-v8-txm.yml`), MIT JS host SDK extracted
+    at build time from the pinned npm package (`scripts/build-ios-viewer.ts` +
+    `unkernel-v8/build.rs`), native BSD socket TCP/UDP/DNS `NetBackend` with host-loopback routing
+    (`10.0.2.2` → host `127.0.0.1`), `AF_VSOCK` `kwtty` framed command channel
+    (`UnkernelHostBridge.c`, `UnkernelExecChannel.swift`, `UnkernelDaemonManager.swift`,
+    `UnkernelDaemonCommands.swift`), runtime-downloaded & SHA-256-verified `unkernel.wasm` +
+    read-only Debian 13 `erofs` (`debian.erofs`) (`UnkernelAssetDownloader.swift`, zero GPL-2.0
+    binaries bundled in the IPA) + persistent sparse `ext4` data disk (`deskfleet-data.img`),
+    upstream native `deskfleet-linux-arm64.tar.gz` daemon binary, host DNS/proxy/clock sync,
+    `DeskFleetJITHelper.appex` (`StikJIT.xcframework`), iOS 27+ on-device RemotePairing and
+    CoreDevice screen/HID/pasteboard streaming (`packages/capacitor-bridge/ios/rppairing/`,
+    `UnkernelOnDevicePairing.swift`), ReplayKit VideoToolbox fallback inside `BroadcastUpload.appex`
+    (coexisting with `OutlineAudioSharedStore`), iOS host screen bridge and hardware VideoToolbox
+    transcoding (`IosScreenShareShared.swift`, `IosScreenBridgeServer.swift`,
+    `IosCoreDeviceSessionManager.swift`, `IosCoreDeviceVideoPipeline.swift`), guest native backend
+    (`crates/native/src/ios_screen.rs`), and silent-audio background keep-alive
+    (`UnkernelBackgroundKeepAlive.swift`).
   - **Shared mobile bridge & UI**: `packages/capacitor-bridge/src/local-daemon.ts` attaches
     `central.localEnrollment`, `central.enrollLocal`, `central.onLocalEnrollmentOutput`, and
     CLI-backed `localDaemonSettings` (`deskfleet-daemon settings get/set`) so mobile clients
@@ -64,12 +69,6 @@ packages, Nix bundles, AUR recipes, container images, Google Play uploads, or Te
   creates/updates a draft GitHub Release with `deskfleet-<version>-android-arm64.apk` and
   `deskfleet-<version>-ios-arm64.ipa` (unsigned sideloadable IPA by default when Apple signing
   secrets are absent, or signed IPA when configured).
-- `.github/workflows/ios-guest-arm64.yml`: Builds and publishes the static Debian 13 (`trixie`)
-  `arm64` base OS image (`deskfleet-arm64.img.gz`, `deskfleet-arm64-kernel.img.gz`,
-  `deskfleet-arm64-initrd.img`, `PACKAGES.txt`, `SHA256SUMS.txt` — containing Debian 13 `trixie`,
-  systemd, `hvc0` exec agent, and official Node.js `linux-arm64`, without `deskfleet-daemon`) to the
-  `ios-guest-arm64` release tag. Triggered only when the guest builder changes or on manual
-  dispatch, and decoupled from `publish.yml`.
 
 ## Upstream-Aligned Release Cadence
 
@@ -84,8 +83,8 @@ stable release `vX.Y.Z`.
    node scripts/check-upstream-release.ts --check-latest
    ```
    Proceed with a synced release only when `readyToRelease` is `true` (upstream published a
-   newer stable tag `vX.Y.Z` **and** `deskfleet-linux-arm64.tar.gz` is attached, which both
-   Android Gradle packaging and iOS runtime provisioning consume directly).
+   newer stable tag `vX.Y.Z` **and** `deskfleet-linux-arm64.tar.gz` is attached, which Android
+   Gradle packaging downloads at build time).
 2. **Merge the upstream release tag** into `main` (e.g., `git fetch upstream --tags && git merge vX.Y.Z`),
    following the merge exclusions below so `package.json`, `apps/desktop/package.json`,
    `apps/web/package.json`, and `Cargo.toml` advance cleanly to `X.Y.Z`.
@@ -166,12 +165,13 @@ fork-specific behavior:
     `attachLocalEnrollment`, `createLocalDaemonHostSettings`, `createCapacitorWirelessAdbApi`,
     `createCapacitorIosScreenShareApi`)
   - `packages/capacitor-bridge/**` (Android `proot` / `LocalDaemonService` / Wireless ADB,
-    iOS `arm64emu` / `DeskFleetJITHelper` / `rppairing` / `RvvmRamDonor` / `IosScreenBridgeServer` /
+    iOS `unkernel-v8` / `UnkernelRuntime` / `DeskFleetJITHelper` / `rppairing` / `IosScreenBridgeServer` /
     `IosCoreDeviceSessionManager` / `IosCoreDeviceVideoPipeline` / `IosScreenShareShared` /
     `local-daemon.ts` / `wireless-adb.ts` / `ios-screen-share.ts`)
-  - `Cargo.toml` (keep `"packages/capacitor-bridge/ios/rppairing"` in workspace `exclude`)
-  - `scripts/build-android-viewer*.ts`, `scripts/build-ios-viewer*.ts`,
-    `scripts/build-ios-arm64-guest*.ts`, `.github/workflows/ios-guest-arm64.yml`
+  - `crates/native/src/ios_screen.rs` (and minimal Linux-only dispatch hooks in
+    `crates/native/src/{lib,media,desktop_access,input}.rs`)
+  - `Cargo.toml` (keep `"packages/capacitor-bridge/ios/rppairing"` and `"packages/capacitor-bridge/ios/unkernel-v8"` in workspace `exclude`)
+  - `scripts/build-android-viewer*.ts`, `scripts/build-ios-viewer*.ts`, `scripts/build-ios-v8-txm.ts`, `.github/workflows/ios-v8-txm.yml`
 - **Mobile UI hooks & docs**:
   - `packages/client/src/{central,desktop-api,wireless-adb,ios-screen-share}.ts`
   - `packages/components/` (`AddMachineDialog.vue`, `LocalDaemonRecoveryDialog.vue`, `PreferencesSettings.vue`,
