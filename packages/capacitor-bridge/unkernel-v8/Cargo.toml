@@ -18,8 +18,9 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.11"
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+takanawa-core = "0.9"
+takanawa-http = { version = "0.9", default-features = false, features = ["tls-rustls"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
 v8 = { version = "=152.2.0", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
