@@ -6,21 +6,15 @@ import test from "node:test"
 import { gunzipSync, gzipSync } from "node:zlib"
 import {
   ARM64_KERNEL_IMAGE_MAGIC,
-  ARM64_RUST_TARGET,
-  buildDaemonWrapperScript,
   buildExecAgentScript,
   buildExecAgentSystemdUnit,
   buildGuestRootfsDockerfile,
-  buildNodeWrapperScript,
-  buildNpmWrapperScript,
-  buildNpxWrapperScript,
   DEFAULT_GUEST_IMAGE_MIB,
   extractKernelAndInitrd,
   nodeArm64DownloadUrl,
 } from "./build-ios-arm64-guest.ts"
 
 test("nodeArm64DownloadUrl targets official nodejs.org linux-arm64 archive", () => {
-  assert.equal(ARM64_RUST_TARGET, "aarch64-unknown-linux-gnu")
   assert.equal(DEFAULT_GUEST_IMAGE_MIB, 3072)
   assert.equal(
     nodeArm64DownloadUrl("24.22.1"),
@@ -32,13 +26,15 @@ test("nodeArm64DownloadUrl targets official nodejs.org linux-arm64 archive", () 
   )
 })
 
-test("guest rootfs Dockerfile bakes virtio modules, hvc0 exec agent, and full-JIT arm64 daemon without Box64", () => {
-  const dockerfile = buildGuestRootfsDockerfile("0.18.2")
+test("guest rootfs Dockerfile bakes static Ubuntu 24.04 arm64 base OS, Node.js, and hvc0 exec agent without daemon or Box64", () => {
+  const dockerfile = buildGuestRootfsDockerfile()
   assert.match(dockerfile, /FROM --platform=linux\/arm64 ubuntu:24\.04 AS rootfs/)
   assert.doesNotMatch(dockerfile, /box64/i)
   assert.doesNotMatch(dockerfile, /extlinux/i)
+  assert.doesNotMatch(dockerfile, /COPY daemon\//)
+  assert.doesNotMatch(dockerfile, /deskfleet\.node/)
   assert.match(dockerfile, /virtio_mmio\\nvirtio_blk\\nvirtio_net\\nvirtio_console\\n9p\\n9pnet\\n9pnet_virtio\\next4/)
-  assert.match(dockerfile, /COPY daemon\/ \/opt\/deskfleet\//)
+  assert.match(dockerfile, /COPY node-runtime\/ \/usr\/local\//)
   assert.match(dockerfile, /\/usr\/local\/bin\/node/)
   assert.match(dockerfile, /\/usr\/local\/bin\/npm/)
   assert.match(dockerfile, /\/usr\/local\/bin\/npx/)
@@ -46,13 +42,6 @@ test("guest rootfs Dockerfile bakes virtio modules, hvc0 exec agent, and full-JI
   assert.match(dockerfile, /20-virtio\.network/)
   assert.match(dockerfile, /serial-getty@hvc0\.service/)
   assert.match(dockerfile, /deskfleet-exec-agent\.service/)
-
-  const wrapper = buildDaemonWrapperScript()
-  assert.doesNotMatch(wrapper, /--jitless|--no-sparkplug|--no-opt/)
-  assert.match(wrapper, /exec "\$DIR\/node" "\$DIR\/daemon\.cjs" "\$@"/)
-  assert.match(buildNodeWrapperScript(), /exec \/opt\/deskfleet\/node "\$@"/)
-  assert.match(buildNpmWrapperScript(), /npm-cli\.js "\$@"/)
-  assert.match(buildNpxWrapperScript(), /npx-cli\.js "\$@"/)
 
   const execScript = buildExecAgentScript()
   assert.match(execScript, /DEV="\/dev\/hvc0"/)

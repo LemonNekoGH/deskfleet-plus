@@ -14,7 +14,7 @@ DeskFleet Plus 保持桌面端、中心服务端与通信协议和上游完全�
 | **定位与重点** | 桌面端（macOS / Windows / Linux）、无头服务器 Daemon、中心服务端、以及纯远程控制移动端 | 专注移动端（Android / iOS）内置本地 Linux Daemon |
 | **Android 本地 Daemon** | 需要自行安装 Termux（`proot-distro`）并手动部署启动 | 应用内直接嵌入无特权 `proot` + Debian `arm64` 沙箱，内置 `deskfleet-daemon` 与 `scrcpy-server`，带唤醒锁前台守护并随 App 自动升级 |
 | **Android 无线 ADB** | 需要在终端手动执行 `adb pair` / `adb connect` | 内置无线调试自动发现、通知栏直接输入配对码、TLS 自动重连、可选 `tcpip 5555` 保活与设置界面 |
-| **iOS 本地 Daemon** | 不支持（仅作远程客户端） | 进程内嵌入纯 JIT `arm64emu-system` ARM64 虚拟机，自动下载预烘焙 Ubuntu 24.04 `arm64` 内核与镜像，原生支持完整 V8 JIT 与 `linux-arm64` ACP Agent，集成 `StikJIT` 辅助扩展、iOS 27+ 机内 RemotePairing、共享内存捐赠与静音后台保活 |
+| **iOS 本地 Daemon** | 不支持（仅作远程客户端） | 进程内嵌入纯 JIT `arm64emu-system` ARM64 虚拟机，静态 Ubuntu 24.04 `arm64` 基础系统镜像 + 直接拉取上游 `deskfleet-linux-arm64` Daemon，原生支持完整 V8 JIT 与 `linux-arm64` ACP Agent，集成 `StikJIT` 辅助扩展、iOS 27+ 机内 RemotePairing、CoreDevice/ReplayKit 远程投屏操控、共享内存捐赠与静音后台保活 |
 | **移动端注册与主机设置** | 仅桌面端支持本机注册，移动端隐藏主机设置 | **添加机器 → 此电脑** 内嵌实时终端流式显示部署日志，移动端开放 **远程 Agent** 与 **Worktree** 本机设置 |
 | **构建与发布渠道** | 桌面安装包、DEB/RPM、Nix、AUR、Docker 镜像、Google Play、App Store / TestFlight | 专注移动端 CI 与 GitHub Release（Android APK + 可选签名 iOS IPA）以及 `ios-guest-arm64` 预烘焙镜像 |
 
@@ -60,8 +60,8 @@ DeskFleet Plus 保持桌面端、中心服务端与通信协议和上游完全�
      - **iOS 27+**：可直接在应用内完成**机内 RemotePairing** 配对。
      - **更早支持版本**：导入配对文件供内置 `DeskFleetJITHelper`（`StikJIT`）使用，或通过 StikDebug 附加。
      - **iOS 26+ TXM 设备**：冷启动 AArch64 JIT 前需确保进程已附加调试器（`P_TRACED`）。
-4. **自动下载并启动预烘焙 Linux 镜像**：
-   - 首次注册时，应用会自动从本仓库的 `ios-guest-arm64` Release 下载预烘焙 Ubuntu 24.04 `arm64` 内核、initrd 与根文件系统镜像（已预装 `deskfleet-daemon`、Node.js 与 systemd），启动虚拟机、同步宿主机 DNS/代理/时间并完成注册。
+4. **自动下载基础 Linux 镜像并部署上游 Daemon**：
+   - 首次注册时，应用会自动从本仓库的 `ios-guest-arm64` Release 下载静态 Ubuntu 24.04 `arm64` 基础系统镜像（内核、initrd 与含 Node.js / systemd 的根文件系统），启动虚拟机、同步宿主机 DNS/代理/时间，并在客机内拉取上游独立的 `deskfleet-linux-arm64` Daemon 二进制后完成注册。
    - 全程日志会在注册弹窗的内嵌终端中实时滚动显示。
 5. **配置 Agent 与本机设置**：
    - 在 **设置 → Agents** 安装和登录原生 `linux-arm64` ACP Agent（包括 Antigravity CLI）。

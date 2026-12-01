@@ -66,17 +66,53 @@ final class RvvmDaemonCommandsTests: XCTestCase {
         XCTAssertEqual(parsed["machineName"] as? String, "iPhone")
     }
 
-    func testProvisionScriptTargetsArm64Asset() {
+    func testUpstreamDaemonReleaseURLsFollowAndroidConvention() {
+        let tagged = RvvmDaemonCommands.upstreamDaemonReleaseURLs(versionName: "0.25.0")
+        XCTAssertEqual(
+            tagged.primary,
+            "https://github.com/yet-another-ai/deskfleet/releases/download/v0.25.0/deskfleet-linux-arm64.tar.gz"
+        )
+        XCTAssertEqual(
+            tagged.fallback,
+            "https://github.com/yet-another-ai/deskfleet/releases/latest/download/deskfleet-linux-arm64.tar.gz"
+        )
+
+        let dev = RvvmDaemonCommands.upstreamDaemonReleaseURLs(versionName: "1.0")
+        XCTAssertEqual(
+            dev.primary,
+            "https://github.com/yet-another-ai/deskfleet/releases/latest/download/deskfleet-linux-arm64.tar.gz"
+        )
+        XCTAssertNil(dev.fallback)
+
+        let custom = RvvmDaemonCommands.upstreamDaemonReleaseURLs(
+            versionName: "0.25.0",
+            overrideBaseUrl: "https://mirror.example/releases/"
+        )
+        XCTAssertEqual(custom.primary, "https://mirror.example/releases/deskfleet-linux-arm64.tar.gz")
+        XCTAssertNil(custom.fallback)
+    }
+
+    func testProvisionScriptTargetsUpstreamArm64BinaryWithFallbackAndProxy() {
         XCTAssertEqual(RvvmDaemonCommands.daemonReleaseAsset, "deskfleet-linux-arm64.tar.gz")
         XCTAssertEqual(RvvmDaemonCommands.guestDiskArchiveAsset, "deskfleet-arm64.img.gz")
         XCTAssertEqual(RvvmDaemonCommands.guestKernelArchiveAsset, "deskfleet-arm64-kernel.img.gz")
         XCTAssertEqual(RvvmDaemonCommands.guestInitrdAsset, "deskfleet-arm64-initrd.img")
         let script = RvvmDaemonCommands.provisionDaemonCommand(
-            releaseUrl: "https://example.invalid/deskfleet-linux-arm64.tar.gz",
-            versionName: "1.2.3"
+            releaseUrl: "https://github.com/yet-another-ai/deskfleet/releases/download/v0.25.0/deskfleet-linux-arm64.tar.gz",
+            fallbackReleaseUrl: "https://github.com/yet-another-ai/deskfleet/releases/latest/download/deskfleet-linux-arm64.tar.gz",
+            versionName: "0.25.0",
+            proxy: RvvmDaemonCommands.ProxyConfig(
+                httpProxy: "http://192.168.1.2:7890",
+                httpsProxy: "http://192.168.1.2:7890"
+            )
         )
         XCTAssertTrue(script.contains("deskfleet-linux-arm64.tar.gz"))
+        XCTAssertTrue(script.contains("|| curl -fsSL 'https://github.com/yet-another-ai/deskfleet/releases/latest/download/deskfleet-linux-arm64.tar.gz'"))
         XCTAssertTrue(script.contains("/opt/deskfleet/deskfleet-daemon"))
+        XCTAssertTrue(script.contains("$tmp_dir/deskfleet-server"))
+        XCTAssertTrue(script.contains("rm -rf /opt/deskfleet/daemon.cjs /opt/deskfleet/deskfleet.node /opt/deskfleet/node /opt/deskfleet/lib /opt/deskfleet/deskfleet-server"))
+        XCTAssertTrue(script.contains("export HTTP_PROXY='http://192.168.1.2:7890'"))
+        XCTAssertTrue(script.contains("export HTTPS_PROXY='http://192.168.1.2:7890'"))
     }
 
     func testGuestBootAndCloudInitHelpers() {
@@ -109,18 +145,17 @@ final class RvvmDaemonCommandsTests: XCTestCase {
         XCTAssertTrue(cmd.contains("KillMode=process"))
     }
 
-    func testProvisionScriptSkipsRedownloadOnDevVersionWhileKeepingAssetUrl() {
+    func testProvisionScriptSkipsRedownloadOnDevVersionWhileUpgradingLegacyJsBundle() {
         let script = RvvmDaemonCommands.provisionDaemonCommand(
             releaseUrl: "https://example.invalid/deskfleet-linux-arm64.tar.gz",
             versionName: "1.0"
         )
         XCTAssertTrue(script.contains("deskfleet-linux-arm64.tar.gz"))
         XCTAssertTrue(script.contains("need_download=0"))
+        XCTAssertTrue(script.contains("[ ! -f /opt/deskfleet/daemon.cjs ]"))
         XCTAssertFalse(script.contains("--jitless"))
         XCTAssertFalse(script.contains("--no-sparkplug"))
-        XCTAssertTrue(script.contains(#"exec "$DIR/node" "$DIR/daemon.cjs" "$@""#))
-        XCTAssertTrue(script.contains("cmp -s"))
-        XCTAssertTrue(script.contains("\nDESKFLEET_WRAPPER_EOF\n"))
+        XCTAssertFalse(script.contains("DESKFLEET_WRAPPER_EOF"))
     }
 
     func testDaemonProbeCommandAndOutputParsing() {
@@ -245,10 +280,12 @@ final class RvvmDaemonCommandsTests: XCTestCase {
         )
     }
 
-    func testEnsureDaemonRunningCommandExportsIosScreenBridgeEnvWhenProvided() {
+    func testEnsureDaemonRunningCommandExportsScreenBridgeEnvWhenProvided() {
         let withoutBridge = RvvmDaemonCommands.ensureDaemonRunningCommand()
+        XCTAssertFalse(withoutBridge.contains("DESKFLEET_SCREEN_BRIDGE_ADDR"))
+        XCTAssertFalse(withoutBridge.contains("DESKFLEET_SCREEN_BRIDGE_TOKEN"))
+        XCTAssertFalse(withoutBridge.contains("DESKFLEET_SCREEN_BRIDGE_SCOPE"))
         XCTAssertFalse(withoutBridge.contains("DESKFLEET_IOS_SCREEN_ADDR"))
-        XCTAssertFalse(withoutBridge.contains("DESKFLEET_IOS_SCREEN_TOKEN"))
 
         let withBridge = RvvmDaemonCommands.ensureDaemonRunningCommand(
             screenBridge: RvvmDaemonCommands.ScreenBridgeConfig(
@@ -257,7 +294,9 @@ final class RvvmDaemonCommandsTests: XCTestCase {
                 token: "deadbeef0123"
             )
         )
-        XCTAssertTrue(withBridge.contains("export DESKFLEET_IOS_SCREEN_ADDR='10.0.2.2:49152'"))
-        XCTAssertTrue(withBridge.contains("export DESKFLEET_IOS_SCREEN_TOKEN='deadbeef0123'"))
+        XCTAssertTrue(withBridge.contains("export DESKFLEET_SCREEN_BRIDGE_ADDR='10.0.2.2:49152'"))
+        XCTAssertTrue(withBridge.contains("export DESKFLEET_SCREEN_BRIDGE_TOKEN='deadbeef0123'"))
+        XCTAssertTrue(withBridge.contains("export DESKFLEET_SCREEN_BRIDGE_SCOPE='self'"))
+        XCTAssertFalse(withBridge.contains("DESKFLEET_IOS_SCREEN_ADDR"))
     }
 }

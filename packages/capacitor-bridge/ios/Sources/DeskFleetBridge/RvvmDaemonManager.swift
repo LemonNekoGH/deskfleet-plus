@@ -627,18 +627,25 @@ internal final class RvvmDaemonManager {
     }
 
     private func guestReleaseBaseURL() -> String {
-        for key in ["DeskFleetGuestImageBaseURL", "DeskFleetDaemonReleaseBaseURL"] {
-            if let configured = (Bundle.main.object(forInfoDictionaryKey: key) as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-               !configured.isEmpty {
-                return configured.hasSuffix("/") ? String(configured.dropLast()) : configured
-            }
+        if let configured = (Bundle.main.object(forInfoDictionaryKey: "DeskFleetGuestImageBaseURL") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !configured.isEmpty {
+            return configured.hasSuffix("/") ? String(configured.dropLast()) : configured
         }
         return Self.defaultForkReleaseBase
     }
 
+    private func daemonReleaseBaseURLOverride() -> String? {
+        if let configured = (Bundle.main.object(forInfoDictionaryKey: "DeskFleetDaemonReleaseBaseURL") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !configured.isEmpty {
+            return configured.hasSuffix("/") ? String(configured.dropLast()) : configured
+        }
+        return nil
+    }
+
     private func isGuestDaemonReady() -> Bool {
-        // Fast pure-shell preflight before spawning Node (`deskfleet-daemon status`) over
+        // Fast pure-shell preflight before spawning `deskfleet-daemon status` over
         // the single-threaded virtio-console exec loop.
         guard let probeOut = try? execInGuest(RvvmDaemonCommands.daemonProbeCommand(logOffset: 0), timeoutSeconds: 10),
               let probe = RvvmDaemonCommands.parseDaemonProbeOutput(probeOut),
@@ -657,9 +664,18 @@ internal final class RvvmDaemonManager {
 
     private func ensureGuestDaemonProvisioned() throws {
         emitStep("Checking /opt/deskfleet/deskfleet-daemon inside guest...")
-        let releaseUrl = "\(guestReleaseBaseURL())/\(RvvmDaemonCommands.daemonReleaseAsset)"
-        let script = RvvmDaemonCommands.provisionDaemonCommand(releaseUrl: releaseUrl, versionName: versionName)
-        _ = try execInGuest(script, timeoutSeconds: 180)
+        let proxy = resolveSystemProxy()
+        let urls = RvvmDaemonCommands.upstreamDaemonReleaseURLs(
+            versionName: versionName,
+            overrideBaseUrl: daemonReleaseBaseURLOverride()
+        )
+        let script = RvvmDaemonCommands.provisionDaemonCommand(
+            releaseUrl: urls.primary,
+            fallbackReleaseUrl: urls.fallback,
+            versionName: versionName,
+            proxy: proxy
+        )
+        _ = try execInGuest(script, timeoutSeconds: 300)
 
         if isGuestDaemonReady() {
             emitSuccess("Local deskfleet-daemon is already running.")
@@ -670,7 +686,6 @@ internal final class RvvmDaemonManager {
         let initialOffset = UInt64(logSizeRaw.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
 
         emitStep("Starting local deskfleet-daemon service...")
-        let proxy = resolveSystemProxy()
         let screenBridge = screenBridgeProvider()
         _ = try execInGuest(
             RvvmDaemonCommands.ensureDaemonRunningCommand(proxy: proxy, screenBridge: screenBridge),

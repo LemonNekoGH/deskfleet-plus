@@ -20,46 +20,12 @@ import { join, resolve } from "node:path"
 import { pipeline } from "node:stream/promises"
 import { createGzip, gunzipSync } from "node:zlib"
 
-export const ARM64_RUST_TARGET = "aarch64-unknown-linux-gnu"
 export const DEFAULT_GUEST_IMAGE_MIB = 3072
 export const ARM64_KERNEL_IMAGE_MAGIC = 0x644d5241 // "ARM\x64" at offset 0x38
 
 export function nodeArm64DownloadUrl(nodeVersion: string = process.version): string {
   const normalized = nodeVersion.startsWith("v") ? nodeVersion : `v${nodeVersion}`
   return `https://nodejs.org/dist/${normalized}/node-${normalized}-linux-arm64.tar.xz`
-}
-
-export function buildDaemonWrapperScript(): string {
-  return [
-    "#!/bin/sh",
-    'DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"',
-    'exec "$DIR/node" "$DIR/daemon.cjs" "$@"',
-    "",
-  ].join("\n")
-}
-
-export function buildNodeWrapperScript(): string {
-  return [
-    "#!/bin/sh",
-    'exec /opt/deskfleet/node "$@"',
-    "",
-  ].join("\n")
-}
-
-export function buildNpmWrapperScript(): string {
-  return [
-    "#!/bin/sh",
-    'exec /usr/local/bin/node /opt/deskfleet/lib/node_modules/npm/bin/npm-cli.js "$@"',
-    "",
-  ].join("\n")
-}
-
-export function buildNpxWrapperScript(): string {
-  return [
-    "#!/bin/sh",
-    'exec /usr/local/bin/node /opt/deskfleet/lib/node_modules/npm/bin/npx-cli.js "$@"',
-    "",
-  ].join("\n")
 }
 
 export function buildExecAgentScript(): string {
@@ -116,7 +82,12 @@ export function buildExecAgentSystemdUnit(): string {
   ].join("\n")
 }
 
-export function buildGuestRootfsDockerfile(version: string): string {
+/**
+ * Builds the static Ubuntu 24.04 ARM64 OS base image (kernel, initrd, virtio drivers,
+ * hvc0 exec agent, and official Node.js runtime for ACP agents). `deskfleet-daemon`
+ * itself is fetched directly from upstream `yet-another-ai/deskfleet` releases at runtime.
+ */
+export function buildGuestRootfsDockerfile(): string {
   return [
     "FROM --platform=linux/arm64 ubuntu:24.04 AS rootfs",
     "ENV DEBIAN_FRONTEND=noninteractive",
@@ -131,16 +102,14 @@ export function buildGuestRootfsDockerfile(version: string): string {
     "  && ln -sf \"$(ls /boot/initrd.img-* | sort -V | tail -n 1)\" /boot/initrd.img \\",
     "  && apt-get clean \\",
     "  && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/*",
-    "COPY daemon/ /opt/deskfleet/",
-    "COPY usr-local-node /usr/local/bin/node",
-    "COPY usr-local-npm /usr/local/bin/npm",
-    "COPY usr-local-npx /usr/local/bin/npx",
+    "COPY node-runtime/ /usr/local/",
     "COPY deskfleet-exec-agent.sh /usr/local/bin/deskfleet-exec-agent.sh",
     "COPY deskfleet-exec-agent.service /etc/systemd/system/deskfleet-exec-agent.service",
     "RUN mkdir -p /opt/deskfleet /var/lib/deskfleet /root/workspace /root/.local/bin /etc/systemd/network \\",
-    "  && chmod 0755 /opt/deskfleet/deskfleet-daemon /opt/deskfleet/node /usr/local/bin/deskfleet-exec-agent.sh /usr/local/bin/node /usr/local/bin/npm /usr/local/bin/npx \\",
-    "  && chmod 0644 /opt/deskfleet/daemon.cjs /opt/deskfleet/deskfleet.node /etc/systemd/system/deskfleet-exec-agent.service \\",
-    `  && printf '%s' '${version.replace(/'/g, "'\\''")}' > /opt/deskfleet/.version \\`,
+    "  && chmod 0755 /usr/local/bin/deskfleet-exec-agent.sh /usr/local/bin/node \\",
+    "  && chmod 0644 /etc/systemd/system/deskfleet-exec-agent.service \\",
+    "  && ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \\",
+    "  && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \\",
     "  && printf 'deskfleet-ios\\n' > /etc/hostname \\",
     "  && printf '/dev/vda / ext4 defaults,noatime 0 1\\n' > /etc/fstab \\",
     "  && printf '[Match]\\nName=en* eth*\\n\\n[Network]\\nDHCP=yes\\n' > /etc/systemd/network/20-virtio.network \\",
@@ -232,79 +201,7 @@ async function downloadFile(url: string, destPath: string): Promise<void> {
   writeFileSync(destPath, payload)
 }
 
-/**
- * Stages a self-contained arm64 daemon directory containing the official Node.js arm64
- * runtime, esbuild daemon bundle, fork-compiled deskfleet.node addon (with iOS screen capture),
- * and launcher script.
- */
-export async function buildArm64DaemonBundle(
-  repoRoot: string,
-  bundleDir: string,
-  nodeVersion: string = process.version,
-): Promise<string> {
-  rmSync(bundleDir, { recursive: true, force: true })
-  mkdirSync(bundleDir, { recursive: true })
-
-  // 1. Ensure Rust aarch64-unknown-linux-gnu target is installed
-  const installed = execFileSync("rustup", ["target", "list", "--installed"], {
-    cwd: repoRoot,
-    encoding: "utf8",
-  })
-    .split(/\r?\n/)
-    .map(line => line.trim())
-    .filter(Boolean)
-  if (!installed.includes(ARM64_RUST_TARGET)) {
-    execFileSync("rustup", ["target", "add", ARM64_RUST_TARGET], {
-      cwd: repoRoot,
-      stdio: "inherit",
-    })
-  }
-
-  // 2. Cross-compile crates/node (deskfleet.node) for aarch64-unknown-linux-gnu
-  const isNativeArm64Linux = process.platform === "linux" && process.arch === "arm64"
-  const crossEnv: NodeJS.ProcessEnv = isNativeArm64Linux
-    ? { ...process.env }
-    : {
-        ...process.env,
-        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: "aarch64-linux-gnu-gcc",
-        CC_aarch64_unknown_linux_gnu: "aarch64-linux-gnu-gcc",
-        CXX_aarch64_unknown_linux_gnu: "aarch64-linux-gnu-g++",
-        AR_aarch64_unknown_linux_gnu: "aarch64-linux-gnu-ar",
-      }
-  execFileSync(
-    "cargo",
-    ["build", "-p", "deskfleet-node", "--release", "--target", ARM64_RUST_TARGET, "--locked"],
-    {
-      cwd: repoRoot,
-      stdio: "inherit",
-      env: crossEnv,
-    },
-  )
-
-  const nativeSo = join(repoRoot, "target", ARM64_RUST_TARGET, "release/libdeskfleet_node.so")
-  if (!existsSync(nativeSo)) {
-    throw new Error(`Expected compiled native addon at ${nativeSo}`)
-  }
-  copyFileSync(nativeSo, join(bundleDir, "deskfleet.node"))
-
-  // 3. Bundle apps/daemon/src/main.ts into a single CJS script
-  const { build: esbuild } = await import("esbuild")
-  await esbuild({
-    absWorkingDir: repoRoot,
-    entryPoints: ["apps/daemon/src/main.ts"],
-    outfile: join(bundleDir, "daemon.cjs"),
-    bundle: true,
-    platform: "node",
-    format: "cjs",
-    target: "node24",
-    define: {
-      "import.meta.dirname": "__dirname",
-      "import.meta.url": "__deskfleet_module_url",
-    },
-    banner: { js: "const __deskfleet_module_url = require('node:url').pathToFileURL(__filename).href;" },
-  })
-
-  // 4. Fetch official Node.js linux-arm64 runtime matching the locked Node version
+async function stageNodeArm64Runtime(destDir: string, nodeVersion: string = process.version): Promise<void> {
   const workDir = mkdtempSync(join(tmpdir(), "deskfleet-arm64-node-"))
   try {
     const nodeTar = join(workDir, "node-arm64.tar.xz")
@@ -315,30 +212,23 @@ export async function buildArm64DaemonBundle(
     mkdirSync(nodeExtract, { recursive: true })
     execFileSync("tar", ["-xJf", nodeTar, "-C", nodeExtract, "--strip-components=1"], { stdio: "inherit" })
 
-    const nodeBin = join(bundleDir, "node")
-    copyFileSync(join(nodeExtract, "bin/node"), nodeBin)
-    chmodSync(nodeBin, 0o755)
+    mkdirSync(join(destDir, "bin"), { recursive: true })
+    copyFileSync(join(nodeExtract, "bin/node"), join(destDir, "bin/node"))
+    chmodSync(join(destDir, "bin/node"), 0o755)
 
     const npmSrc = join(nodeExtract, "lib/node_modules/npm")
     if (existsSync(npmSrc)) {
-      const npmDest = join(bundleDir, "lib/node_modules/npm")
-      mkdirSync(join(bundleDir, "lib/node_modules"), { recursive: true })
-      cpSync(npmSrc, npmDest, { recursive: true })
+      mkdirSync(join(destDir, "lib/node_modules"), { recursive: true })
+      cpSync(npmSrc, join(destDir, "lib/node_modules/npm"), { recursive: true })
     }
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }
-
-  const wrapperPath = join(bundleDir, "deskfleet-daemon")
-  writeFileSync(wrapperPath, buildDaemonWrapperScript(), "utf8")
-  chmodSync(wrapperPath, 0o755)
-  return bundleDir
 }
 
 export async function buildArm64GuestDiskImage(options: {
-  readonly daemonBundleDir: string
   readonly outDir: string
-  readonly version: string
+  readonly nodeVersion?: string
   readonly imageMiB?: number
 }): Promise<{
   readonly rawImagePath: string
@@ -352,40 +242,17 @@ export async function buildArm64GuestDiskImage(options: {
   const workDir = mkdtempSync(join(tmpdir(), "deskfleet-arm64-img-"))
   try {
     const contextDir = join(workDir, "context")
-    const contextDaemonDir = join(contextDir, "daemon")
+    const nodeRuntimeDir = join(contextDir, "node-runtime")
     const rootfsDir = join(workDir, "rootfs")
-    mkdirSync(contextDaemonDir, { recursive: true })
+    mkdirSync(nodeRuntimeDir, { recursive: true })
     mkdirSync(rootfsDir, { recursive: true })
 
-    for (const file of ["deskfleet-daemon", "node", "daemon.cjs", "deskfleet.node"]) {
-      copyFileSync(join(options.daemonBundleDir, file), join(contextDaemonDir, file))
-    }
-    const libSrc = join(options.daemonBundleDir, "lib")
-    if (existsSync(libSrc)) {
-      cpSync(libSrc, join(contextDaemonDir, "lib"), { recursive: true })
-    }
-    chmodSync(join(contextDaemonDir, "deskfleet-daemon"), 0o755)
-    chmodSync(join(contextDaemonDir, "node"), 0o755)
-    writeFileSync(join(contextDir, "usr-local-node"), buildNodeWrapperScript(), "utf8")
-    writeFileSync(join(contextDir, "usr-local-npm"), buildNpmWrapperScript(), "utf8")
-    writeFileSync(join(contextDir, "usr-local-npx"), buildNpxWrapperScript(), "utf8")
+    await stageNodeArm64Runtime(nodeRuntimeDir, options.nodeVersion)
     writeFileSync(join(contextDir, "deskfleet-exec-agent.sh"), buildExecAgentScript(), "utf8")
     writeFileSync(join(contextDir, "deskfleet-exec-agent.service"), buildExecAgentSystemdUnit(), "utf8")
-    writeFileSync(join(contextDir, "Dockerfile"), buildGuestRootfsDockerfile(options.version), "utf8")
+    writeFileSync(join(contextDir, "Dockerfile"), buildGuestRootfsDockerfile(), "utf8")
 
-    // Fast pre-flight verification of the arm64 daemon bundle inside ubuntu:24.04 before
-    // building the full kernel + initramfs rootfs image.
-    const smokeScript = [
-      "set -eu",
-      "echo '--- node --version ---'",
-      "/opt/deskfleet/node --version",
-      "echo '--- ldd deskfleet.node ---'",
-      "ldd /opt/deskfleet/deskfleet.node",
-      "echo '--- smoke test deskfleet-daemon --info ---'",
-      "info_json=$(HOME=/tmp XDG_CONFIG_HOME=/tmp XDG_DATA_HOME=/tmp /opt/deskfleet/deskfleet-daemon --info)",
-      'echo "ARM64 daemon OK: $info_json"',
-      'echo "$info_json" | grep -q \'"native"\'',
-    ].join("\n")
+    // Fast pre-flight verification of the Node.js arm64 runtime inside ubuntu:24.04
     execFileSync(
       "docker",
       [
@@ -394,16 +261,16 @@ export async function buildArm64GuestDiskImage(options: {
         "--platform",
         "linux/arm64",
         "-v",
-        `${contextDaemonDir}:/opt/deskfleet:ro`,
+        `${nodeRuntimeDir}:/usr/local/node-test:ro`,
         "ubuntu:24.04",
         "sh",
         "-c",
-        smokeScript,
+        "/usr/local/node-test/bin/node --version",
       ],
       { stdio: "inherit" },
     )
 
-    // Build and export the complete ARM64 rootfs
+    // Build and export the complete ARM64 base rootfs
     const buildxArgs = [
       "buildx",
       "build",
@@ -463,28 +330,18 @@ export async function buildArm64GuestDiskImage(options: {
 if (import.meta.main) {
   const repoRoot = resolve(import.meta.dirname, "..")
   const outDir = resolve(process.argv[2] || join(repoRoot, "dist/ios-guest-arm64"))
-  const pkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as { version?: string }
-  const version = process.env.DESKFLEET_GUEST_VERSION || pkg.version || "0.0.0"
-
-  const daemonBundleDir = join(outDir, "daemon-bundle")
-  await buildArm64DaemonBundle(repoRoot, daemonBundleDir)
-  const daemonTar = join(outDir, "deskfleet-linux-arm64.tar.gz")
-  execFileSync("tar", ["-czf", daemonTar, "-C", daemonBundleDir, "."], { stdio: "inherit" })
 
   const { rawImagePath, gzImagePath, kernelGzPath, initrdPath } = await buildArm64GuestDiskImage({
-    daemonBundleDir,
     outDir,
-    version,
   })
   rmSync(rawImagePath, { force: true })
-  rmSync(daemonBundleDir, { recursive: true, force: true })
 
   const sums: string[] = []
-  for (const file of [gzImagePath, kernelGzPath, initrdPath, daemonTar]) {
+  for (const file of [gzImagePath, kernelGzPath, initrdPath]) {
     const digest = await sha256File(file)
     const name = file.split(/[\\/]/).pop()!
     sums.push(`${digest}  ${name}`)
   }
   writeFileSync(join(outDir, "SHA256SUMS.txt"), sums.join("\n") + "\n", "utf8")
-  console.log(`Built ARM64 guest artifacts in ${outDir}:\n${sums.join("\n")}`)
+  console.log(`Built ARM64 guest base OS artifacts in ${outDir}:\n${sums.join("\n")}`)
 }

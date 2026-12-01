@@ -29,7 +29,7 @@ Upstream DeskFleet treats mobile apps (Android / iOS) as remote clients: enrolli
 | **Primary focus** | Desktop apps (macOS / Windows / Linux), headless daemons, central server, and remote-only mobile clients | Mobile apps (Android & iOS) with built-in local Linux daemons |
 | **Android local daemon** | Manual setup inside external Termux (`proot-distro`) | Built-in unprivileged `proot` + Debian `arm64` sandbox, bundled `deskfleet-daemon` & `scrcpy-server`, foreground wake-lock service, auto-upgrade on app update |
 | **Android Wireless ADB** | Manual `adb` CLI setup | Built-in Wireless ADB auto-discovery, notification pairing-code reply, TLS reconnect, optional `tcpip 5555` keep-alive, and Settings UI |
-| **iOS local daemon** | Not supported (remote client only) | Embedded pure-JIT `arm64emu-system` ARM64 Linux VM, pre-baked Ubuntu 24.04 `arm64` guest kernel/initrd/rootfs with full V8 JIT and native ARM64 ACP agents, `DeskFleetJITHelper` (`StikJIT`) + iOS 27+ on-device RemotePairing, `xpc_shmem` RAM donation, and silent-audio background keep-alive |
+| **iOS local daemon** | Not supported (remote client only) | Embedded pure-JIT `arm64emu-system` ARM64 Linux VM, static Ubuntu 24.04 `arm64` base OS image + upstream `deskfleet-linux-arm64` daemon, full V8 JIT and native ARM64 ACP agents, `DeskFleetJITHelper` (`StikJIT`) + iOS 27+ on-device RemotePairing, `xpc_shmem` RAM donation, CoreDevice/ReplayKit remote screen control, and silent-audio background keep-alive |
 | **Mobile enrollment & host settings** | Enrollment UI only on desktop; mobile hides host settings | Live setup terminal inside **Add machine → This computer**, plus CLI-backed **Remote Agents** and **Worktrees** settings on mobile |
 | **CI & Releases** | Desktop installers, DEB/RPM, Nix, AUR, Docker images, Google Play, TestFlight | Mobile-only CI (`preflight` + Android/iOS tests & builds) and GitHub Draft Releases (Android APK + optional signed iOS IPA) plus pre-baked iOS `arm64` guest image releases |
 
@@ -63,7 +63,7 @@ Full user guides: [English](docs/content/guide/deskfleet-plus.md) · [简体中�
 1. Sideload the `DeskFleet Plus` IPA (`moe.remon.deskfleet.plus`) onto your device (e.g., via SideStore or AltStore with JIT support).
 2. Sign in and open **Add machine → This computer**.
 3. Complete JIT activation when prompted (on-device RemotePairing on iOS 27+, or import a pairing file with the embedded `DeskFleetJITHelper` / `StikJIT`; iOS 26+ TXM devices require debugger attach `P_TRACED` before cold-starting the VM).
-4. On first run, the app downloads the pre-baked Ubuntu 24.04 `arm64` guest kernel, initrd, and rootfs from this fork's `ios-guest-arm64` release, boots `arm64emu-system`, syncs host DNS/proxy/clock, and enrolls the guest `deskfleet-daemon`.
+4. On first run, the app downloads the static Ubuntu 24.04 `arm64` base OS image (kernel, initrd, rootfs) from this fork's `ios-guest-arm64` release, boots `arm64emu-system`, syncs host DNS/proxy/clock, installs upstream's standalone `deskfleet-linux-arm64` daemon binary, and enrolls the guest `deskfleet-daemon`.
 5. Manage installed native `linux-arm64` ACP agents (including Antigravity CLI) and local daemon settings directly from **Settings**.
 
 ## Mobile Development

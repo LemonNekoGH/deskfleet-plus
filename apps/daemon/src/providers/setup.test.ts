@@ -7,7 +7,6 @@ import { setImmediate as nextTurn } from "node:timers/promises"
 import { bundledDshRuntime, configureDshRuntime, electronDshHost, sourceDshRuntime } from "@deskfleet/dsh-runtime"
 import { createTerminal } from "@deskfleet/native"
 import type { AgentProviderInput } from "@deskfleet/protocol/provider"
-import { getAgentPlugin } from "../acp/registry.ts"
 import { interactiveProviderProcess, launchProviderCommand, runProbeCommand, type ProbeCommand, type ProbeCommandResult } from "./setup-process.ts"
 import { probeProvider, ProviderSetup, resolveProviderInstaller } from "./setup.ts"
 import type { TerminalRun } from "../terminals/terminals.ts"
@@ -18,7 +17,7 @@ const input = (template: AgentProviderInput["template"], overrides: Partial<Agen
 const result = (stdout: string, code = 0): ProbeCommandResult => ({ stdout, stderr: "", code })
 
 function fixture(options: {
-  files?: string[]; platform?: NodeJS.Platform; arch?: string; env?: NodeJS.ProcessEnv
+  files?: string[]; platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv
   directory?: string
   answer?: ProbeCommand
   shellEnvironment?: () => Promise<Record<string, string>>
@@ -29,7 +28,7 @@ function fixture(options: {
     directory: options.directory,
     shellEnvironment: options.shellEnvironment,
     platform: options.platform ?? "linux" as NodeJS.Platform,
-    arch: options.arch ?? "x64", env: options.env ?? { PATH: "/tools" }, home: options.platform === "win32" ? "C:\\Users\\someone" : "/home/someone", cwd: "/working",
+    arch: "x64", env: options.env ?? { PATH: "/tools" }, home: options.platform === "win32" ? "C:\\Users\\someone" : "/home/someone", cwd: "/working",
     executable: async (path: string) => (options.files ?? []).includes(path),
     run: (async (command, args, env, cwd) => {
       calls.push({ command, args, env, cwd })

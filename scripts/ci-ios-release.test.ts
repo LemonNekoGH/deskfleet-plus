@@ -61,7 +61,7 @@ test("the iOS simulator and archive jobs share the pinned Xcode toolchain", () =
 test("draft GitHub release consumes mobile artifacts without store publication jobs", () => {
   const publishYaml = workflow("publish")
   const release = job(publishYaml, "release")
-  assert.match(release, /needs: \[validate, test, build, ios_guest\]/)
+  assert.match(release, /needs: \[validate, test, build\]/)
   assert.match(release, /name: deskfleet-android-apk/)
   assert.match(release, /name: deskfleet-ios/)
   assert.match(release, /deskfleet-\$VERSION-android-arm64\.apk/)

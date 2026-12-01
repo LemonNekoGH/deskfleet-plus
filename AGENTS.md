@@ -26,21 +26,25 @@ changing mobile daemon runtimes, mobile CI/release workflows, or syncing upstrea
     `RvvmOnDevicePairing.swift`, `RvvmRamDonor.m`, `rppairing/`, `arm64emu/ios-embed.patch`),
     `apps/web/ios/App/DeskFleetJITHelper/`, `scripts/build-ios-viewer.ts`, and
     `scripts/build-ios-arm64-guest.ts` run a pure-JIT `arm64emu-system` ARM64 Linux guest
-    directly with native `linux-arm64` Node.js / ACP agents and full V8 JIT.
+    with a static Ubuntu 24.04 `arm64` base OS image, fetch upstream's `deskfleet-daemon`
+    `linux-arm64` binary directly at runtime (just like Android), and connect remote screen
+    control via upstream's `DESKFLEET_SCREEN_BRIDGE_*` TCP bridge (`crates/native/src/screen_bridge.rs`).
 - **Mobile-only CI & releases**: `.github/workflows/ci.yml`, `test.yml`, `build.yml`, and
   `publish.yml` are intentionally pruned to `preflight` + Android/iOS tests, mobile builds,
   and GitHub Draft Releases (Android APK + optional signed iOS IPA). Desktop installers,
   Linux DEB/RPM/Nix/AUR, Docker images, Google Play, and TestFlight publishing belong to
-  upstream. `.github/workflows/ios-guest-arm64.yml` builds and publishes the pre-baked
-  iOS `arm64` guest kernel/initrd/rootfs, and is automatically invoked by `publish.yml` on stable tags.
+  upstream. `.github/workflows/ios-guest-arm64.yml` builds and publishes the static Ubuntu 24.04
+  `arm64` OS base image (kernel, initrd, rootfs, Node.js) only when the guest builder changes
+  or on manual dispatch, and is decoupled from `publish.yml`.
 - **Upstream-aligned release cadence**: Cut a DeskFleet Plus stable release `vX.Y.Z`
   whenever upstream `yet-another-ai/deskfleet` publishes a formal stable release `vX.Y.Z`
-  with its `deskfleet-linux-arm64.tar.gz` daemon archive available. Agents and scheduled
-  sync tasks can check readiness with `node scripts/check-upstream-release.ts --check-latest`;
-  `publish.yml` enforces `--require-tag` before building, refreshes `ios-guest-arm64` on
-  stable tags, and creates a Draft Release. When editing or publishing the GitHub Release
-  changelog, always separate the notes under two top-level headings: `# DeskFleet Plus`
-  (fork-only mobile changes) and `# Upstream` (upstream changes included in `vX.Y.Z`).
+  with its `deskfleet-linux-arm64.tar.gz` daemon archive available (consumed by both Android
+  and iOS). Agents and scheduled sync tasks can check readiness with
+  `node scripts/check-upstream-release.ts --check-latest`; `publish.yml` enforces
+  `--require-tag` before building and creates a Draft Release. When editing or publishing the
+  GitHub Release changelog, always separate the notes under two top-level headings:
+  `# DeskFleet Plus` (fork-only mobile changes) and `# Upstream` (upstream changes included
+  in `vX.Y.Z`).
 - **Upstream sync & merge exclusions** (see the full playbook in
   [agents/docs/deskfleet-plus.md](agents/docs/deskfleet-plus.md#upstream-merge-policy--conflict-playbook)):
   - **Keep deleted (never restore from upstream)**: `.github/workflows/nix.yml`,

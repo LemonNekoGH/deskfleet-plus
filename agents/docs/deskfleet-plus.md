@@ -33,9 +33,11 @@ without root access, external Termux setup, or a separate desktop host.
     VideoToolbox fallback inside `BroadcastUpload.appex` (coexisting with `OutlineAudioSharedStore`),
     iOS host screen bridge and hardware VideoToolbox transcoding (`IosScreenShareShared.swift`,
     `IosScreenBridgeServer.swift`, `IosCoreDeviceSessionManager.swift`,
-    `IosCoreDeviceVideoPipeline.swift`), guest native backend (`crates/native/src/ios_screen.rs`),
-    silent-audio background keep-alive (`RvvmBackgroundKeepAlive.swift`), and pre-baked Ubuntu 24.04
-    `arm64` guest kernel/initrd/rootfs (`scripts/build-ios-arm64-guest.ts`).
+    `IosCoreDeviceVideoPipeline.swift`, wired to upstream's `DESKFLEET_SCREEN_BRIDGE_*` TCP
+    bridge in `crates/native/src/screen_bridge.rs` with zero `crates/` fork diff),
+    silent-audio background keep-alive (`RvvmBackgroundKeepAlive.swift`), static Ubuntu 24.04
+    `arm64` guest OS base image (`scripts/build-ios-arm64-guest.ts`), and runtime provisioning of
+    upstream's `deskfleet-linux-arm64.tar.gz` daemon binary (matching Android).
   - **Shared mobile bridge & UI**: `packages/capacitor-bridge/src/local-daemon.ts` attaches
     `central.localEnrollment`, `central.enrollLocal`, `central.onLocalEnrollmentOutput`, and
     CLI-backed `localDaemonSettings` (`deskfleet-daemon settings get/set`) so mobile clients
@@ -58,16 +60,16 @@ packages, Nix bundles, AUR recipes, container images, Google Play uploads, or Te
   (`Build (ios-arm64)`).
 - `.github/workflows/publish.yml`: Validates `v*` tags against package versions and verifies
   via `scripts/check-upstream-release.ts --require-tag` that upstream's matching release
-  already contains `deskfleet-linux-arm64.tar.gz`, runs mobile `test` and `build`, invokes
-  `ios-guest-arm64.yml` on formal stable tags (`prerelease != 'true'`) to refresh the live
-  `ios-guest-arm64` guest image, and creates/updates a draft GitHub Release with
-  `deskfleet-<version>-android-arm64.apk` and `deskfleet-<version>-ios-arm64.ipa` (unsigned
-  sideloadable IPA by default when Apple signing secrets are absent, or signed IPA when
-  configured).
-- `.github/workflows/ios-guest-arm64.yml`: Builds and publishes the pre-baked Ubuntu 24.04
-  `arm64` guest kernel, initrd, and rootfs (`deskfleet-arm64.img.gz`, `deskfleet-arm64-kernel.img.gz`,
-  `deskfleet-arm64-initrd.img`, `deskfleet-linux-arm64.tar.gz`) to the `ios-guest-arm64` release tag
-  (triggered on guest builder edits, manual dispatch, or `workflow_call` from `publish.yml`).
+  already contains `deskfleet-linux-arm64.tar.gz`, runs mobile `test` and `build`, and
+  creates/updates a draft GitHub Release with `deskfleet-<version>-android-arm64.apk` and
+  `deskfleet-<version>-ios-arm64.ipa` (unsigned sideloadable IPA by default when Apple signing
+  secrets are absent, or signed IPA when configured).
+- `.github/workflows/ios-guest-arm64.yml`: Builds and publishes the static Ubuntu 24.04
+  `arm64` base OS image (`deskfleet-arm64.img.gz`, `deskfleet-arm64-kernel.img.gz`,
+  `deskfleet-arm64-initrd.img`, `SHA256SUMS.txt` — containing Ubuntu 24.04, systemd,
+  `hvc0` exec agent, and official Node.js `linux-arm64`, without `deskfleet-daemon`) to the
+  `ios-guest-arm64` release tag. Triggered only when the guest builder changes or on manual
+  dispatch, and decoupled from `publish.yml`.
 
 ## Upstream-Aligned Release Cadence
 
@@ -82,8 +84,8 @@ stable release `vX.Y.Z`.
    node scripts/check-upstream-release.ts --check-latest
    ```
    Proceed with a synced release only when `readyToRelease` is `true` (upstream published a
-   newer stable tag `vX.Y.Z` **and** `deskfleet-linux-arm64.tar.gz` is attached, which Android
-   Gradle packaging downloads at build time).
+   newer stable tag `vX.Y.Z` **and** `deskfleet-linux-arm64.tar.gz` is attached, which both
+   Android Gradle packaging and iOS runtime provisioning consume directly).
 2. **Merge the upstream release tag** into `main` (e.g., `git fetch upstream --tags && git merge vX.Y.Z`),
    following the merge exclusions below so `package.json`, `apps/desktop/package.json`,
    `apps/web/package.json`, and `Cargo.toml` advance cleanly to `X.Y.Z`.
@@ -91,7 +93,6 @@ stable release `vX.Y.Z`.
 4. **`publish.yml` takes over**:
    - Validates `vX.Y.Z` against workspace manifests and verifies upstream's `deskfleet-linux-arm64.tar.gz`.
    - Runs `test.yml` (`preflight`, `android`, `ios`) and `build.yml` (`android`, `ios`).
-   - Refreshes the `ios-guest-arm64` release image via `ios-guest-arm64.yml` (skipped for prereleases).
    - Creates a **Draft GitHub Release** (`DeskFleet Plus vX.Y.Z`) for review before publishing.
 5. **Write the Release Changelog before publishing** (whether edited manually or by an Agent with `gh release edit vX.Y.Z`):
    Structure the GitHub Release body using two top-level headings to separate fork changes from upstream changes:
@@ -168,8 +169,6 @@ fork-specific behavior:
     iOS `arm64emu` / `DeskFleetJITHelper` / `rppairing` / `RvvmRamDonor` / `IosScreenBridgeServer` /
     `IosCoreDeviceSessionManager` / `IosCoreDeviceVideoPipeline` / `IosScreenShareShared` /
     `local-daemon.ts` / `wireless-adb.ts` / `ios-screen-share.ts`)
-  - `crates/native/src/ios_screen.rs` (and minimal Linux-only dispatch hooks in
-    `crates/native/src/{lib,media,desktop_access,input}.rs`)
   - `Cargo.toml` (keep `"packages/capacitor-bridge/ios/rppairing"` in workspace `exclude`)
   - `scripts/build-android-viewer*.ts`, `scripts/build-ios-viewer*.ts`,
     `scripts/build-ios-arm64-guest*.ts`, `.github/workflows/ios-guest-arm64.yml`

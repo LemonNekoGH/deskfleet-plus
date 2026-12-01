@@ -26,6 +26,7 @@ internal enum RvvmDaemonCommands {
     static let daemonLogFile = "/var/log/deskfleet-daemon.log"
     static let daemonDiscoveryPath = "/root/.deskfleet/daemon.json"
     static let daemonReleaseAsset = "deskfleet-linux-arm64.tar.gz"
+    static let upstreamReleaseRepoBase = "https://github.com/yet-another-ai/deskfleet/releases"
     static let guestDiskArchiveAsset = "deskfleet-arm64.img.gz"
     static let guestKernelArchiveAsset = "deskfleet-arm64-kernel.img.gz"
     static let guestInitrdAsset = "deskfleet-arm64-initrd.img"
@@ -52,13 +53,27 @@ internal enum RvvmDaemonCommands {
         return 32 * 1024 * 1024
     }
 
-    static func daemonWrapperScript() -> String {
-        [
-            "#!/bin/sh",
-            #"DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)""#,
-            #"exec "$DIR/node" "$DIR/daemon.cjs" "$@""#,
-            "",
-        ].joined(separator: "\n")
+    /// Resolves upstream `yet-another-ai/deskfleet` `deskfleet-linux-arm64.tar.gz` download URLs,
+    /// mirroring Android's `build.gradle.kts` (`v<version>` with fallback to `latest`).
+    static func upstreamDaemonReleaseURLs(
+        versionName: String,
+        overrideBaseUrl: String? = nil
+    ) -> (primary: String, fallback: String?) {
+        if let override = overrideBaseUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            let trimmed = override.hasSuffix("/") ? String(override.dropLast()) : override
+            return (primary: "\(trimmed)/\(daemonReleaseAsset)", fallback: nil)
+        }
+        let latest = "\(upstreamReleaseRepoBase)/latest/download/\(daemonReleaseAsset)"
+        let cleanVersion = versionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanVersion.isEmpty || cleanVersion == "1.0" || cleanVersion == "0.0.0" {
+            return (primary: latest, fallback: nil)
+        }
+        let tag = cleanVersion.hasPrefix("v") ? cleanVersion : "v\(cleanVersion)"
+        return (
+            primary: "\(upstreamReleaseRepoBase)/download/\(tag)/\(daemonReleaseAsset)",
+            fallback: latest
+        )
     }
 
     static func shellQuote(_ value: String) -> String {
@@ -183,8 +198,9 @@ internal enum RvvmDaemonCommands {
         ]
         if let screenBridge, screenBridge.port > 0, !screenBridge.host.isEmpty {
             let addr = "\(stripNewlines(screenBridge.host)):\(screenBridge.port)"
-            envLines.append("export DESKFLEET_IOS_SCREEN_ADDR=\(shellQuote(addr))")
-            envLines.append("export DESKFLEET_IOS_SCREEN_TOKEN=\(shellQuote(stripNewlines(screenBridge.token)))")
+            envLines.append("export DESKFLEET_SCREEN_BRIDGE_ADDR=\(shellQuote(addr))")
+            envLines.append("export DESKFLEET_SCREEN_BRIDGE_TOKEN=\(shellQuote(stripNewlines(screenBridge.token)))")
+            envLines.append("export DESKFLEET_SCREEN_BRIDGE_SCOPE='self'")
         }
         if let proxy, proxy.hasAny {
             envLines.append("export NODE_USE_ENV_PROXY=1")
@@ -274,7 +290,7 @@ internal enum RvvmDaemonCommands {
         echo '--- resolv.conf ---'
         cat /etc/resolv.conf 2>/dev/null || true
         echo '--- node fetch probe ---'
-        \(proxyPrefix)timeout 12 /opt/deskfleet/node \(opts) -e \(shellQuote(probeScript)) \(shellQuote(probeUrl)) 2>&1 || true
+        \(proxyPrefix)timeout 12 node \(opts) -e \(shellQuote(probeScript)) \(shellQuote(probeUrl)) 2>&1 || true
         echo '--- daemon log tail ---'
         tail -n 20 \(shellQuote(daemonLogFile)) 2>/dev/null || true
         """
@@ -377,75 +393,109 @@ internal enum RvvmDaemonCommands {
         return String(format: "%.1f MiB", kib / 1024.0)
     }
 
-    /// Ensures /opt/deskfleet/deskfleet-daemon (arm64) exists inside the Linux guest and
-    /// keeps the launcher wrapper in sync on cached guest disk images.
-    static func provisionDaemonCommand(releaseUrl: String, versionName: String) -> String {
+    /// Ensures the upstream standalone `/opt/deskfleet/deskfleet-daemon` (`linux-arm64`) binary
+    /// exists inside the Linux guest and stays aligned with the app version.
+    static func provisionDaemonCommand(
+        releaseUrl: String,
+        fallbackReleaseUrl: String? = nil,
+        versionName: String,
+        proxy: ProxyConfig? = nil
+    ) -> String {
         let versionFile = "/opt/deskfleet/.version"
         let skipVersionMismatch = versionName == "1.0" || versionName == "0.0.0"
         let versionCheckLines: [String] = skipVersionMismatch
             ? ["  need_download=0"]
             : [
-                "  if [ ! -f \(shellQuote(versionFile)) ] || [ \"$(cat \(shellQuote(versionFile)))\" = \(shellQuote(versionName)) ]; then",
+                "  if [ -f \(shellQuote(versionFile)) ] && [ \"$(cat \(shellQuote(versionFile)))\" = \(shellQuote(versionName)) ]; then",
                 "    need_download=0",
                 "  fi",
             ]
-        let wrapperBody = daemonWrapperScript().trimmingCharacters(in: .newlines)
+        let stripNewlines: (String) -> String = {
+            $0.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
+        }
+        var proxyLines: [String] = []
+        if let proxy, proxy.hasAny {
+            if let httpProxy = proxy.httpProxy, !httpProxy.isEmpty {
+                proxyLines.append("export HTTP_PROXY=\(shellQuote(stripNewlines(httpProxy)))")
+            }
+            if let httpsProxy = proxy.httpsProxy, !httpsProxy.isEmpty {
+                proxyLines.append("export HTTPS_PROXY=\(shellQuote(stripNewlines(httpsProxy)))")
+            }
+            proxyLines.append("export NO_PROXY='localhost,127.0.0.1,::1'")
+        }
         let qDaemon = shellQuote(daemonBinaryPath)
         let qService = shellQuote(daemonServiceName)
         let qPid = shellQuote(daemonPidFile)
         let qDiscovery = shellQuote(daemonDiscoveryPath)
+        let downloadCmd: String
+        if let fallbackReleaseUrl, !fallbackReleaseUrl.isEmpty, fallbackReleaseUrl != releaseUrl {
+            downloadCmd = """
+              if command -v curl >/dev/null 2>&1; then
+                curl -fsSL \(shellQuote(releaseUrl)) -o "$tmp_archive" || curl -fsSL \(shellQuote(fallbackReleaseUrl)) -o "$tmp_archive"
+              elif command -v wget >/dev/null 2>&1; then
+                wget -qO "$tmp_archive" \(shellQuote(releaseUrl)) || wget -qO "$tmp_archive" \(shellQuote(fallbackReleaseUrl))
+              else
+                echo "Neither curl nor wget is installed in guest" >&2
+                exit 1
+              fi
+            """
+        } else {
+            downloadCmd = """
+              if command -v curl >/dev/null 2>&1; then
+                curl -fsSL \(shellQuote(releaseUrl)) -o "$tmp_archive"
+              elif command -v wget >/dev/null 2>&1; then
+                wget -qO "$tmp_archive" \(shellQuote(releaseUrl))
+              else
+                echo "Neither curl nor wget is installed in guest" >&2
+                exit 1
+              fi
+            """
+        }
         let lines = [
             "set -eu",
+        ] + proxyLines + [
             "mkdir -p /opt/deskfleet /var/lib/deskfleet /var/log /run /root/.deskfleet",
             "need_download=1",
-            "if [ -x \(qDaemon) ]; then",
+            "if [ -x \(qDaemon) ] && [ ! -f /opt/deskfleet/daemon.cjs ]; then",
         ] + versionCheckLines + [
             "fi",
             "if [ \"$need_download\" -eq 1 ]; then",
             "  tmp_archive=\"/tmp/deskfleet-daemon-arm64.tar.gz\"",
-            "  if command -v curl >/dev/null 2>&1; then",
-            "    curl -fsSL \(shellQuote(releaseUrl)) -o \"$tmp_archive\"",
-            "  elif command -v wget >/dev/null 2>&1; then",
-            "    wget -qO \"$tmp_archive\" \(shellQuote(releaseUrl))",
-            "  else",
-            "    echo \"Neither curl nor wget is installed in guest\" >&2",
+            "  tmp_dir=\"/tmp/deskfleet-daemon-extract\"",
+            "  rm -rf \"$tmp_archive\" \"$tmp_dir\"",
+            "  mkdir -p \"$tmp_dir\"",
+            downloadCmd,
+            "  tar -xzf \"$tmp_archive\" -C \"$tmp_dir\"",
+            "  rm -f \"$tmp_archive\" \"$tmp_dir/deskfleet-server\"",
+            "  if [ ! -f \"$tmp_dir/deskfleet-daemon\" ]; then",
+            "    echo \"Archive is missing deskfleet-daemon\" >&2",
+            "    rm -rf \"$tmp_dir\"",
             "    exit 1",
             "  fi",
-            "  tar -xzf \"$tmp_archive\" -C /opt/deskfleet",
-            "  rm -f \"$tmp_archive\"",
-            "  chmod +x \(qDaemon)",
-            "  printf '%s' \(shellQuote(versionName)) >\(shellQuote(versionFile))",
-            "fi",
-            "if [ -x '/opt/deskfleet/node' ] && [ -f '/opt/deskfleet/daemon.cjs' ]; then",
-            "  tmp_wrapper='/opt/deskfleet/.deskfleet-daemon.tmp'",
-            "  cat <<'DESKFLEET_WRAPPER_EOF' >\"$tmp_wrapper\"",
-            wrapperBody,
-            "DESKFLEET_WRAPPER_EOF",
-            "  if ! cmp -s \"$tmp_wrapper\" \(qDaemon) 2>/dev/null; then",
-            "    chmod 0755 \"$tmp_wrapper\"",
-            "    mv \"$tmp_wrapper\" \(qDaemon)",
-            "    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet \(qService); then",
-            "      systemctl stop \(qService) >/dev/null 2>&1 || true",
-            "    fi",
-            "    if [ -f \(qPid) ]; then",
-            "      old_pid=$(cat \(qPid) 2>/dev/null || true)",
-            "      if [ -n \"$old_pid\" ] && kill -0 \"$old_pid\" 2>/dev/null; then",
-            "        kill \"$old_pid\" 2>/dev/null || true",
-            "        wait_i=0",
-            "        while [ \"$wait_i\" -lt 10 ] && kill -0 \"$old_pid\" 2>/dev/null; do",
-            "          wait_i=$((wait_i + 1))",
-            "          sleep 0.2",
-            "        done",
-            "        if kill -0 \"$old_pid\" 2>/dev/null; then",
-            "          kill -9 \"$old_pid\" 2>/dev/null || true",
-            "        fi",
+            "  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet \(qService); then",
+            "    systemctl stop \(qService) >/dev/null 2>&1 || true",
+            "  fi",
+            "  if [ -f \(qPid) ]; then",
+            "    old_pid=$(cat \(qPid) 2>/dev/null || true)",
+            "    if [ -n \"$old_pid\" ] && kill -0 \"$old_pid\" 2>/dev/null; then",
+            "      kill \"$old_pid\" 2>/dev/null || true",
+            "      wait_i=0",
+            "      while [ \"$wait_i\" -lt 10 ] && kill -0 \"$old_pid\" 2>/dev/null; do",
+            "        wait_i=$((wait_i + 1))",
+            "        sleep 0.2",
+            "      done",
+            "      if kill -0 \"$old_pid\" 2>/dev/null; then",
+            "        kill -9 \"$old_pid\" 2>/dev/null || true",
             "      fi",
             "    fi",
-            "    rm -f \(qPid) \(qDiscovery)",
-            "    sync >/dev/null 2>&1 || true",
-            "  else",
-            "    rm -f \"$tmp_wrapper\"",
             "  fi",
+            "  rm -rf /opt/deskfleet/daemon.cjs /opt/deskfleet/deskfleet.node /opt/deskfleet/node /opt/deskfleet/lib /opt/deskfleet/deskfleet-server",
+            "  mv \"$tmp_dir/deskfleet-daemon\" \(qDaemon)",
+            "  rm -rf \"$tmp_dir\"",
+            "  chmod 0755 \(qDaemon)",
+            "  printf '%s' \(shellQuote(versionName)) >\(shellQuote(versionFile))",
+            "  rm -f \(qPid) \(qDiscovery)",
+            "  sync >/dev/null 2>&1 || true",
             "fi",
             "",
         ]

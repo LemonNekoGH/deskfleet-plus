@@ -89,29 +89,13 @@ jobs:
       ANDROID_GOOGLE_SERVICES_JSON: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON }}
       IOS_GOOGLE_SERVICE_INFO_PLIST: ${{ secrets.IOS_GOOGLE_SERVICE_INFO_PLIST }}
 
-  ios_guest:
-    name: Update iOS ARM64 guest image
-    needs: [validate, test]
-    # Only refresh the live pre-baked guest image on formal stable releases.
-    if: >-
-      ${{ !cancelled() && needs.validate.result == 'success' &&
-          needs.validate.outputs.prerelease != 'true' &&
-          (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.validate.outputs.skip_test == 'true')) }}
-    uses: ./.github/workflows/ios-guest-arm64.yml
-    with:
-      publish_release: true
-      release_tag: ios-guest-arm64
-    permissions:
-      contents: write
-
   release:
     name: Create draft GitHub release
-    needs: [validate, test, build, ios_guest]
+    needs: [validate, test, build]
     if: >-
       ${{ !cancelled() && needs.validate.result == 'success' &&
           (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.validate.outputs.skip_test == 'true')) &&
-          needs.build.result == 'success' &&
-          (needs.ios_guest.result == 'success' || needs.ios_guest.result == 'skipped') }}
+          needs.build.result == 'success' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
