@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -6,18 +7,20 @@ import { join, resolve } from "node:path"
 import test from "node:test"
 import {
   ALL_IOS_VIEWER_TARGETS,
-  ARM64EMU_EXCLUDED_SOURCES,
-  ARM64EMU_SOURCE_SPEC,
   buildStaticFrameworkBundle,
   buildStikJitInfoPlist,
   buildStikJitXcframeworkPlist,
-  collectArm64EmuSources,
   downloadCachedArtifact,
   FORBIDDEN_STAGED_ARTIFACTS,
   iosViewerTargets,
   purgeForbiddenStagedArtifacts,
+  resolveTxmV8ArchiveEnv,
   stageStikJitFramework,
+  stageUnkernelCoreJs,
   STIKJIT_SPEC,
+  UNKERNEL_CORE_MJS_SHA256,
+  UNKERNEL_PACKAGE_SPEC,
+  wrapUnkernelCoreMjsToClassicScript,
   type BinaryArtifactSpec,
 } from "./build-ios-viewer.ts"
 
@@ -77,9 +80,9 @@ function createStoredZip(files: { name: string; content: Buffer; mode?: number }
 }
 
 test("downloadCachedArtifact verifies SHA-256, reuses valid cache, and rejects mismatches", async () => {
-  const workDir = mkdtempSync(join(tmpdir(), "deskfleet-rvvm-cache-test-"))
+  const workDir = mkdtempSync(join(tmpdir(), "deskfleet-unkernel-cache-test-"))
   try {
-    const payload = Buffer.from("verified-rvvm-artifact")
+    const payload = Buffer.from("verified-unkernel-artifact")
     const digest = createHash("sha256").update(payload).digest("hex")
     const spec: BinaryArtifactSpec = {
       name: "test-artifact",
@@ -151,96 +154,137 @@ test("buildStaticFrameworkBundle produces a framework module that avoids include
 
     const fw = buildStaticFrameworkBundle({
       outputDir: join(workDir, "out"),
-      frameworkName: "IshPlusRPPairing",
-      bundleId: "moe.remon.deskfleet.plus.IshPlusRPPairing",
+      frameworkName: "UnkernelV8Runtime",
+      bundleId: "moe.remon.deskfleet.plus.UnkernelV8Runtime",
       staticLibPath: libPath,
       headerSourcePath: hdrPath,
-      headerFileName: "ishplus_rppairing.h",
+      headerFileName: "unkernel_v8_host.h",
       platform: "iPhoneOS",
     })
-    assert.equal(existsSync(join(fw, "IshPlusRPPairing")), true)
-    assert.equal(existsSync(join(fw, "Headers/ishplus_rppairing.h")), true)
+    assert.equal(existsSync(join(fw, "UnkernelV8Runtime")), true)
+    assert.equal(existsSync(join(fw, "Headers/unkernel_v8_host.h")), true)
     assert.equal(existsSync(join(fw, "Info.plist")), true)
-    assert.match(readFileSync(join(fw, "Modules/module.modulemap"), "utf8"), /framework module IshPlusRPPairing/)
+    assert.match(readFileSync(join(fw, "Modules/module.modulemap"), "utf8"), /framework module UnkernelV8Runtime/)
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }
 })
 
-test("collectArm64EmuSources excludes CLI main.c while keeping library and JIT sources", () => {
-  const workDir = mkdtempSync(join(tmpdir(), "deskfleet-arm64emu-src-test-"))
-  try {
-    mkdirSync(join(workDir, "src/jit"), { recursive: true })
-    mkdirSync(join(workDir, "src/net"), { recursive: true })
-    writeFileSync(join(workDir, "src/main.c"), "// CLI entry")
-    writeFileSync(join(workDir, "src/embed.c"), "// embed entry")
-    writeFileSync(join(workDir, "src/jit/jit.c"), "// jit")
-    writeFileSync(join(workDir, "src/net/usernet_core.c"), "// net")
+test("wrapUnkernelCoreMjsToClassicScript converts core.mjs exports and import.meta.url into valid classic script", () => {
+  const classic = wrapUnkernelCoreMjsToClassicScript(
+    `const base = import.meta.url;\nconst Kernel = class {};\nconst ip4$1 = { parse() { return base; } };\nexport { Kernel, ip4$1 as ip4 };\n`,
+  )
+  assert.match(classic, /globalThis\.UnkernelCore = \{ Kernel, ip4: ip4\$1 \};/)
+  assert.doesNotMatch(classic, /^export\s*\{/m)
+  assert.doesNotMatch(classic, /import\.meta/)
 
-    const sources = collectArm64EmuSources(workDir)
-    assert.deepEqual(ARM64EMU_EXCLUDED_SOURCES, ["src/main.c"])
-    assert.equal(sources.some(p => p.endsWith("src/main.c")), false)
-    assert.equal(sources.some(p => p.endsWith("src/embed.c")), true)
-    assert.equal(sources.some(p => p.endsWith("src/jit/jit.c")), true)
-    assert.equal(sources.some(p => p.endsWith("src/net/usernet_core.c")), true)
-  } finally {
-    rmSync(workDir, { recursive: true, force: true })
-  }
+  assert.throws(
+    () => wrapUnkernelCoreMjsToClassicScript(`import foo from "bar";\nexport { foo };\n`),
+    /without top-level import statements/,
+  )
 })
 
-test("purgeForbiddenStagedArtifacts removes legacy GPL QEMU/iSH+ and retired RISC-V artifacts", () => {
-  const workDir = mkdtempSync(join(tmpdir(), "deskfleet-arm64emu-purge-test-"))
+test("stageUnkernelCoreJs extracts MIT core.mjs, verifies SHA-256, and purgeForbiddenStagedArtifacts removes GPL/legacy artifacts", () => {
+  const workDir = mkdtempSync(join(tmpdir(), "deskfleet-unkernel-core-test-"))
   try {
+    const pkgChunks = join(workDir, "pkg/package/dist/_chunks")
+    mkdirSync(pkgChunks, { recursive: true })
+    const coreMjs = Buffer.from(`const Kernel = class {};\nexport { Kernel };\n`, "utf8")
+    writeFileSync(join(pkgChunks, "core.mjs"), coreMjs)
+    const expectedSha = createHash("sha256").update(coreMjs).digest("hex")
+    const tgzPath = join(workDir, "unkernel.tgz")
+    execFileSync("tar", ["-czf", tgzPath, "-C", join(workDir, "pkg"), "package/dist/_chunks/core.mjs"])
+
+    const outJs = join(workDir, "out/unkernel-core.js")
+    const staged = stageUnkernelCoreJs(tgzPath, outJs, expectedSha)
+    assert.equal(staged, outJs)
+    assert.match(readFileSync(staged, "utf8"), /globalThis\.UnkernelCore = \{ Kernel \};/)
+    assert.throws(() => stageUnkernelCoreJs(tgzPath, outJs, "0".repeat(64)), /SHA-256 mismatch/)
+
     const frameworksDir = join(workDir, "Frameworks")
     mkdirSync(join(frameworksDir, "Guest"), { recursive: true })
-    mkdirSync(join(frameworksDir, "Librvvm.xcframework"), { recursive: true })
     writeFileSync(join(frameworksDir, "libqemu-aarch64-softmmu.dylib"), "stale-gpl")
-    writeFileSync(join(frameworksDir, "Guest/vmlinuz"), "stale-ishplus")
-    writeFileSync(join(frameworksDir, "Guest/fw_payload.bin"), "stale-opensbi")
-    writeFileSync(join(frameworksDir, "Guest/Image"), "valid-arm64-kernel")
+    writeFileSync(join(frameworksDir, "Guest/unkernel.wasm"), "forbidden-gpl-in-ipa")
+    writeFileSync(join(frameworksDir, "Guest/fw_payload.bin"), "stale-rvvm")
+    mkdirSync(join(frameworksDir, "Arm64emu.xcframework"), { recursive: true })
+    mkdirSync(join(frameworksDir, "Librvvm.xcframework"), { recursive: true })
 
     purgeForbiddenStagedArtifacts(frameworksDir)
     for (const forbidden of FORBIDDEN_STAGED_ARTIFACTS) {
       assert.equal(existsSync(join(frameworksDir, forbidden)), false, `Expected ${forbidden} to be purged`)
     }
-    assert.equal(existsSync(join(frameworksDir, "Guest/Image")), true)
   } finally {
     rmSync(workDir, { recursive: true, force: true })
   }
 })
 
-test("pinned iOS arm64emu artifacts, patch, Xcode wiring, and notices exclude GPL QEMU/iSH+ and librvvm", () => {
-  assert.match(ARM64EMU_SOURCE_SPEC.sha256, /^[0-9a-f]{64}$/)
+test("resolveTxmV8ArchiveEnv finds prebuilt librusty_v8.a and sibling src_binding.rs", () => {
+  const workDir = mkdtempSync(join(tmpdir(), "deskfleet-v8-env-test-"))
+  try {
+    const objDir = join(workDir, "gn_out/obj")
+    mkdirSync(objDir, { recursive: true })
+    const archivePath = join(objDir, "librusty_v8.a")
+    const bindingPath = join(workDir, "gn_out/src_binding.rs")
+    writeFileSync(archivePath, "archive")
+    writeFileSync(bindingPath, "// binding")
+
+    const resolved = resolveTxmV8ArchiveEnv(workDir, { RUSTY_V8_ARCHIVE: archivePath })
+    assert.equal(resolved.archivePath, archivePath)
+    assert.equal(resolved.bindingPath, bindingPath)
+
+    assert.throws(() => resolveTxmV8ArchiveEnv(workDir, {}), /Missing TXM-patched iOS arm64 librusty_v8\.a/)
+  } finally {
+    rmSync(workDir, { recursive: true, force: true })
+  }
+})
+
+test("pinned iOS unkernel + V8 TXM artifacts, build.rs, CI workflow, Xcode wiring, and zero-GPL IPA notices", () => {
+  assert.match(UNKERNEL_PACKAGE_SPEC.sha256, /^[0-9a-f]{64}$/)
+  assert.match(UNKERNEL_CORE_MJS_SHA256, /^[0-9a-f]{64}$/)
   assert.match(STIKJIT_SPEC.sha256, /^[0-9a-f]{64}$/)
 
-  const patchPath = join(repoRoot, "packages/capacitor-bridge/ios/arm64emu/ios-embed.patch")
+  const patchPath = join(repoRoot, "packages/capacitor-bridge/ios/unkernel-v8/patches/v8-ios-txm-dual-map.patch")
   assert.equal(existsSync(patchPath), true)
   const patchText = readFileSync(patchPath, "utf8")
-  assert.match(patchText, /arm64emu_set_ram_allocator/)
-  assert.match(patchText, /arm64emu_ios_jit_detach/)
-  assert.match(patchText, /arm64emu_vm_start/)
-  assert.match(patchText, /fdt_patch_chosen/)
+  assert.match(patchText, /v8_txm_jit_detach/)
+  assert.match(patchText, /TxmAllocateDualMapped/)
+  assert.match(patchText, /TxmToWritableAddress/)
+
+  // unkernel-core.js must be generated at build time via build.rs, not vendored in git.
+  assert.equal(
+    existsSync(join(repoRoot, "packages/capacitor-bridge/ios/unkernel-v8/build.rs")),
+    true,
+  )
+  assert.equal(
+    existsSync(join(repoRoot, "packages/capacitor-bridge/ios/unkernel-v8/assets/unkernel-core.js")),
+    false,
+  )
+
+  // Reproducible TXM V8 archive builder & CI workflow.
+  assert.equal(existsSync(join(repoRoot, "scripts/build-ios-v8-txm.ts")), true)
+  assert.equal(existsSync(join(repoRoot, ".github/workflows/ios-v8-txm.yml")), true)
 
   const packageSwift = readFileSync(join(repoRoot, "packages/capacitor-bridge/Package.swift"), "utf8")
-  assert.match(packageSwift, /Arm64Emu\.xcframework/)
-  assert.match(packageSwift, /name: "RvvmRuntime"/)
-  assert.doesNotMatch(packageSwift, /IshPlusRuntime|libqemu|Librvvm/i)
+  assert.match(packageSwift, /UnkernelV8Runtime\.xcframework/)
+  assert.match(packageSwift, /name: "UnkernelRuntime"/)
+  assert.doesNotMatch(packageSwift, /RvvmRuntime|Librvvm|Arm64emu|IshPlusRuntime|libqemu/i)
 
   const pbxproj = readFileSync(join(repoRoot, "apps/web/ios/App/App.xcodeproj/project.pbxproj"), "utf8")
   assert.match(pbxproj, /DeskFleetJITHelper/)
   assert.match(pbxproj, /moe\.remon\.deskfleet\.plus\.jit-helper/)
   assert.match(pbxproj, /StikJIT\.xcframework.*platformFilter = ios;/)
-  assert.match(pbxproj, /Image initrd\.img/)
-  assert.doesNotMatch(pbxproj, /libqemu|iSHJITHelper|fw_payload\.bin|fw_jump\.bin/i)
+  assert.doesNotMatch(pbxproj, /unkernel\.wasm|libqemu|iSHJITHelper|fw_payload\.bin|arm64emu/i)
   const provMatches = pbxproj.match(/PROVISIONING_PROFILE_SPECIFIER/g) ?? []
   assert.equal(provMatches.length, 2)
 
   const notices = readFileSync(join(repoRoot, "THIRD_PARTY_NOTICES.md"), "utf8")
-  assert.match(notices, /Apache-2\.0/)
-  assert.match(notices, /arm64emu-system/i)
-  assert.match(notices, /MPL-2\.0/)
+  assert.match(notices, /V8/i)
+  assert.match(notices, /BSD-3-Clause/)
+  assert.match(notices, /unkernel/i)
+  assert.match(notices, /Pooya Parsa/)
   assert.match(notices, /StikJIT/)
-  assert.doesNotMatch(notices, /librvvm/i)
+  assert.match(notices, /GPL-2\.0/)
+  assert.doesNotMatch(notices, /RvvmRamDonor/)
 })
 
 test("iosViewerTargets defaults to both device and simulator slices", () => {

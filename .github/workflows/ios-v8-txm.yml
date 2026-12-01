@@ -1,0 +1,68 @@
+name: Build iOS TXM V8 Archive
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish rusty_v8-152.2.0-ios-txm-arm64.tar.gz to a GitHub Release tag
+        type: boolean
+        required: false
+        default: false
+      release_tag:
+        description: GitHub Release tag to create or update when publish_release is true
+        type: string
+        required: false
+        default: ios-v8-txm-152.2.0
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build TXM-patched rusty_v8 (aarch64-apple-ios)
+    runs-on: macos-26
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up build environment
+        uses: ./.github/actions/setup-build
+        with:
+          github-token: ${{ github.token }}
+          tools: node rust ninja python
+          install-native-deps: "false"
+
+      - name: Build TXM-patched librusty_v8.a for iOS arm64
+        run: node scripts/build-ios-v8-txm.ts
+
+      - name: Upload TXM V8 archive artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rusty-v8-ios-txm-arm64
+          path: |
+            target/ios-v8-txm-dist/rusty_v8-152.2.0-ios-txm-arm64.tar.gz
+            target/ios-v8-txm-dist/rusty_v8-152.2.0-ios-txm-arm64.tar.gz.sha256
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="target/ios-v8-txm-dist/rusty_v8-152.2.0-ios-txm-arm64.tar.gz"
+          SHA_FILE="${ARCHIVE}.sha256"
+          NOTES="Prebuilt TXM-patched \`rusty_v8 v152.2.0\` static archive (\`librusty_v8.a\` + \`src_binding.rs\`) for \`aarch64-apple-ios\`, built with \`packages/capacitor-bridge/ios/unkernel-v8/patches/v8-ios-txm-dual-map.patch\`."
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$ARCHIVE" "$SHA_FILE" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$ARCHIVE" "$SHA_FILE" \
+              --title "iOS TXM V8 Archive (${RELEASE_TAG})" \
+              --notes "$NOTES" \
+              --prerelease \
+              --latest=false
+          fi

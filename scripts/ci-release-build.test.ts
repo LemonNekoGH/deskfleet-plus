@@ -57,9 +57,6 @@ test("fork keeps mobile-only workflows and blocks upstream desktop packaging res
   const publishYaml = workflowYaml("publish")
   assert.deepEqual(workflowJobs(publishYaml), ["validate", "test", "build", "release"])
   assert.match(publishYaml, /scripts\/check-upstream-release\.ts --require-tag/)
-  assert.doesNotMatch(publishYaml, /ios-guest-arm64\.yml/)
-  assert.equal(existsSync(join(repoRoot, ".github/workflows/ios-guest-arm64.yml")), true)
-  assert.doesNotMatch(workflowYaml("ios-guest-arm64"), /deskfleet-linux-arm64\.tar\.gz/)
   assert.match(
     workflowYaml("build"),
     /VITE_DESKFLEET_SERVER_URL:\s*\$\{\{\s*vars\.VITE_DESKFLEET_SERVER_URL \|\| 'https:\/\/deskfleet\.yetanother\.ai'\s*\}\}/,

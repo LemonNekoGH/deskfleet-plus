@@ -7,7 +7,6 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -15,6 +14,7 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
+import { Script } from "node:vm"
 import { inflateRawSync } from "node:zlib"
 
 export const ALL_IOS_VIEWER_TARGETS = ["aarch64-apple-ios", "aarch64-apple-ios-sim"] as const
@@ -77,38 +77,49 @@ export const STIKJIT_SPEC: BinaryArtifactSpec = {
 }
 
 /**
- * sylirre/arm64emu-system pinned source archive (Apache-2.0, pure C11 AArch64 full-system
- * emulator with AArch64 host JIT, virtio-blk/net/9p/console, and usernet NAT).
+ * Pinned pithings/unkernel npm tarball from which only the MIT-licensed JS host SDK
+ * (`package/dist/_chunks/core.mjs`) is extracted at build time. The GPL-2.0-only
+ * `unkernel.wasm` kernel is NEVER staged into the iOS app bundle; devices download it
+ * directly from pithings/unkernel releases on first setup.
  */
-export const ARM64EMU_SOURCE_SPEC: BinaryArtifactSpec = {
-  name: "arm64emu-system source",
-  version: "55c8128c",
-  filename: "arm64emu-system-55c8128cb02d8ba3809f6579f7c6d316537e0546.tar.gz",
-  url: "https://github.com/sylirre/arm64emu-system/archive/55c8128cb02d8ba3809f6579f7c6d316537e0546.tar.gz",
-  sha256: "0215526ea53302474091d99bc65ef51a596964b79e0ff2af9606d481209a6b88",
+export const UNKERNEL_PACKAGE_SPEC: BinaryArtifactSpec = {
+  name: "unkernel npm package (MIT JS SDK)",
+  version: "0.2.0-261128-df6d726",
+  filename: "unkernel-0.2.0-261128-df6d726.tgz",
+  url: "https://registry.npmjs.org/unkernel/-/unkernel-0.2.0-261128-df6d726.tgz",
+  sha256: "0ebeec77c56961336cf2714de33e24566aaf940d55ea3b19fa4b08f642c16dfd",
 }
 
-/**
- * CLI-only source excluded when building the embeddable libarm64emu static library.
- */
-export const ARM64EMU_EXCLUDED_SOURCES: readonly string[] = [
-  "src/main.c",
-]
+export const UNKERNEL_CORE_MJS_SHA256 = "09bb0ae3503da2f85ccd1df7ea1a29ef27552cbaf4ea5762e4fcdbfd3a8dae3a"
 
 /**
- * Legacy GPL QEMU/iSH+ and retired RISC-V artifacts that must never be present in staged iOS frameworks.
+ * Default prebuilt TXM-patched `rusty_v8 v152.2.0` archive URL produced by
+ * `.github/workflows/ios-v8-txm.yml` (`scripts/build-ios-v8-txm.ts`).
+ */
+export const TXM_V8_ARCHIVE_FILENAME = "rusty_v8-152.2.0-ios-txm-arm64.tar.gz"
+export const TXM_V8_ARCHIVE_DEFAULT_URL =
+  `https://github.com/LemonNekoGH/deskfleet-plus/releases/download/ios-v8-txm-152.2.0/${TXM_V8_ARCHIVE_FILENAME}`
+
+/**
+ * Legacy GPL QEMU/iSH+, retired RVVM/arm64emu, and GPL-2.0 guest kernel binaries
+ * that must never be present in staged iOS frameworks or bundled into the IPA.
  */
 export const FORBIDDEN_STAGED_ARTIFACTS: readonly string[] = [
   "libqemu-aarch64-softmmu.dylib",
   "libqemu-aarch64-softmmu-tci.dylib",
+  "Librvvm.xcframework",
+  "Arm64emu.xcframework",
+  "Guest/unkernel.wasm",
+  "Guest/fw_payload.bin",
+  "Guest/fw_jump.bin",
+  "Guest/Image",
+  "Guest/initrd.img",
   "Guest/vmlinuz",
   "Guest/initramfs",
   "Guest/modloop",
   "Guest/support.img",
   "Guest/4k",
-  "Guest/fw_payload.bin",
-  "Guest/fw_jump.bin",
-  "Librvvm.xcframework",
+  "Guest",
   "MoltenVK.framework",
 ]
 
@@ -470,160 +481,78 @@ export function stageStikJitFramework(
 }
 
 /**
- * Collects all C11 library sources from a patched arm64emu-system tree,
- * excluding CLI entry points (src/main.c).
+ * Purges retired emulator frameworks and GPL guest kernel artifacts so they can
+ * never leak into the staged iOS Frameworks directory or IPA.
  */
-export function collectArm64EmuSources(srcRoot: string): string[] {
-  const dirs = ["src", "src/devices", "src/fdt", "src/net", "src/jit"]
-  const excluded = new Set(ARM64EMU_EXCLUDED_SOURCES)
-  const sources: string[] = []
-  for (const relDir of dirs) {
-    const absDir = join(srcRoot, relDir)
-    if (!existsSync(absDir)) continue
-    for (const file of readdirSync(absDir).sort()) {
-      if (!file.endsWith(".c")) continue
-      const rel = `${relDir}/${file}`
-      if (excluded.has(rel)) continue
-      sources.push(join(srcRoot, rel))
-    }
+export function purgeForbiddenStagedArtifacts(frameworksDir: string): void {
+  mkdirSync(frameworksDir, { recursive: true })
+  for (const forbidden of FORBIDDEN_STAGED_ARTIFACTS) {
+    rmSync(join(frameworksDir, forbidden), { recursive: true, force: true })
   }
-  return sources
 }
 
 /**
- * Removes legacy GPL QEMU/iSH+ and retired librvvm/OpenSBI artifacts from Frameworks/.
+ * Converts pithings/unkernel's self-contained ESM bundle (`package/dist/_chunks/core.mjs`, MIT)
+ * into a classic script assigning `globalThis.UnkernelCore` without requiring an external bundler.
  */
-export function purgeForbiddenStagedArtifacts(frameworksDir: string): string[] {
-  mkdirSync(frameworksDir, { recursive: true })
-  const removed: string[] = []
-  for (const forbidden of FORBIDDEN_STAGED_ARTIFACTS) {
-    const target = join(frameworksDir, forbidden)
-    if (existsSync(target)) {
-      rmSync(target, { recursive: true, force: true })
-      removed.push(forbidden)
-    }
+export function wrapUnkernelCoreMjsToClassicScript(esmSource: string): string {
+  if (/^\s*import\s+/m.test(esmSource)) {
+    throw new Error("Expected self-contained core.mjs without top-level import statements")
   }
-  return removed
+  const match = esmSource.match(/\nexport\s*\{([^}]+)\}\s*;?\s*$/)
+  if (!match || match.index === undefined) {
+    throw new Error("Expected a single trailing `export { ... };` statement in core.mjs")
+  }
+  const body = esmSource
+    .slice(0, match.index)
+    .replace(/\bimport\.meta\.url\b/g, '"file:///unkernel-core.js"')
+  const fields = match[1]!
+    .split(",")
+    .map(item => item.trim())
+    .filter(Boolean)
+    .map(item => {
+      const alias = item.match(/^([A-Za-z0-9_$]+)\s+as\s+([A-Za-z0-9_$]+)$/)
+      return alias ? `${alias[2]}: ${alias[1]}` : item
+    })
+  const classic = `// Generated at build time from pithings/unkernel core.mjs (MIT License).\n(() => {\n${body}\nglobalThis.UnkernelCore = { ${fields.join(", ")} };\n})();\n`
+  // Validate classic-script syntax with V8 at build time so ESM-only constructs (like import.meta)
+  // can never reach the embedded iOS V8 runtime.
+  new Script(classic, { filename: "unkernel-core.js" })
+  return classic
 }
 
-export function buildArm64EmuXcframework(
-  repoRoot: string,
-  arm64EmuTarballPath: string,
-  frameworksDir: string,
-  targets: readonly IosViewerTarget[] = ALL_IOS_VIEWER_TARGETS,
+/**
+ * Extracts the MIT-licensed `package/dist/_chunks/core.mjs` SDK from the verified
+ * `unkernel` npm tarball, verifies its SHA-256, and writes the classic script for
+ * embedding into `deskfleet-unkernel-v8`.
+ */
+export function stageUnkernelCoreJs(
+  unkernelTarballPath: string,
+  outputPath: string,
+  expectedSha256: string = UNKERNEL_CORE_MJS_SHA256,
 ): string {
-  const patchPath = join(repoRoot, "packages/capacitor-bridge/ios/arm64emu/ios-embed.patch")
-  if (!existsSync(patchPath)) {
-    throw new Error(`Missing arm64emu iOS embed patch: ${patchPath}`)
-  }
-
-  const workDir = mkdtempSync(join(tmpdir(), "deskfleet-arm64emu-"))
+  const extractDir = mkdtempSync(join(tmpdir(), "deskfleet-unkernel-core-"))
   try {
-    const srcRoot = join(workDir, "src")
-    mkdirSync(srcRoot, { recursive: true })
-    execFileSync("tar", ["-xzf", arm64EmuTarballPath, "-C", srcRoot, "--strip-components=1"], {
-      cwd: repoRoot,
-      stdio: "inherit",
-    })
-
-    execFileSync("patch", ["-p1", "-i", patchPath], {
-      cwd: srcRoot,
-      stdio: "inherit",
-    })
-
-    const sources = collectArm64EmuSources(srcRoot)
-    if (sources.length === 0) {
-      throw new Error(`No C sources found in extracted arm64emu-system tree at ${srcRoot}`)
+    execFileSync(
+      "tar",
+      ["-xzf", unkernelTarballPath, "-C", extractDir, "package/dist/_chunks/core.mjs"],
+      { stdio: "inherit" },
+    )
+    const extracted = join(extractDir, "package/dist/_chunks/core.mjs")
+    if (!existsSync(extracted)) {
+      throw new Error(`unkernel archive ${unkernelTarballPath} did not contain package/dist/_chunks/core.mjs`)
     }
-    const headerSrc = join(srcRoot, "include/arm64emu_embed.h")
-    if (!existsSync(headerSrc)) {
-      throw new Error(`Missing patched public header ${headerSrc}`)
+    const rawBytes = readFileSync(extracted)
+    const actualSha = createHash("sha256").update(rawBytes).digest("hex")
+    if (expectedSha256 && actualSha !== expectedSha256) {
+      throw new Error(`SHA-256 mismatch for unkernel core.mjs: expected ${expectedSha256}, got ${actualSha}`)
     }
-
-    const sliceConfigs = [
-      {
-        target: "aarch64-apple-ios" as const,
-        name: "iphoneos",
-        sdk: "iphoneos",
-        clangTarget: "arm64-apple-ios16.0",
-        platform: "iPhoneOS" as const,
-      },
-      {
-        target: "aarch64-apple-ios-sim" as const,
-        name: "iphonesimulator",
-        sdk: "iphonesimulator",
-        clangTarget: "arm64-apple-ios16.0-simulator",
-        platform: "iPhoneSimulator" as const,
-      },
-    ].filter(slice => targets.includes(slice.target))
-
-    const frameworkArgs: string[] = []
-    for (const slice of sliceConfigs) {
-      const sdkRoot = execFileSync("xcrun", ["--sdk", slice.sdk, "--show-sdk-path"], {
-        encoding: "utf8",
-      }).trim()
-      const clang = execFileSync("xcrun", ["--sdk", slice.sdk, "--find", "clang"], {
-        encoding: "utf8",
-      }).trim()
-      const objDir = join(workDir, `obj-${slice.name}`)
-      mkdirSync(objDir, { recursive: true })
-
-      const objs: string[] = []
-      for (const src of sources) {
-        const base = src.split(/[\\/]/).pop()!
-        const opt = base === "predecode.c" ? "-O2" : "-O3"
-        const obj = join(objDir, `${base.slice(0, -2)}.o`)
-        execFileSync(
-          clang,
-          [
-            "-std=c11",
-            opt,
-            "-Wall",
-            "-Wextra",
-            "-Wno-unused-parameter",
-            "-D_DARWIN_C_SOURCE",
-            `-I${join(srcRoot, "src")}`,
-            `-I${join(srcRoot, "include")}`,
-            "-fno-math-errno",
-            "-isysroot",
-            sdkRoot,
-            "-target",
-            slice.clangTarget,
-            "-c",
-            src,
-            "-o",
-            obj,
-          ],
-          { cwd: repoRoot, stdio: "inherit" },
-        )
-        objs.push(obj)
-      }
-
-      const staticLib = join(objDir, "libarm64emu.a")
-      execFileSync("ar", ["rcs", staticLib, ...objs], { cwd: repoRoot, stdio: "inherit" })
-
-      const fwDir = buildStaticFrameworkBundle({
-        outputDir: join(workDir, `fw-${slice.name}`),
-        frameworkName: "Arm64Emu",
-        bundleId: "moe.remon.deskfleet.plus.Arm64Emu",
-        staticLibPath: staticLib,
-        headerSourcePath: headerSrc,
-        headerFileName: "arm64emu_embed.h",
-        platform: slice.platform,
-      })
-      frameworkArgs.push("-framework", fwDir)
-    }
-
-    const xcframeworkDir = join(frameworksDir, "Arm64Emu.xcframework")
-    mkdirSync(frameworksDir, { recursive: true })
-    rmSync(xcframeworkDir, { recursive: true, force: true })
-    execFileSync("xcodebuild", ["-create-xcframework", ...frameworkArgs, "-output", xcframeworkDir], {
-      cwd: repoRoot,
-      stdio: "inherit",
-    })
-    return xcframeworkDir
+    const wrapped = wrapUnkernelCoreMjsToClassicScript(rawBytes.toString("utf8"))
+    mkdirSync(dirname(outputPath), { recursive: true })
+    writeFileSync(outputPath, wrapped, "utf8")
+    return outputPath
   } finally {
-    rmSync(workDir, { recursive: true, force: true })
+    rmSync(extractDir, { recursive: true, force: true })
   }
 }
 
@@ -642,6 +571,191 @@ function ensureRustTargetsInstalled(repoRoot: string, targets: readonly IosViewe
       cwd: repoRoot,
       stdio: "inherit",
     })
+  }
+}
+
+export function resolveTxmV8ArchiveEnv(
+  repoRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { readonly archivePath: string; readonly bindingPath?: string } {
+  const candidates = [
+    env.RUSTY_V8_ARCHIVE?.trim(),
+    join(repoRoot, "target/ios-unkernel-v8-cache/librusty_v8.a"),
+  ].filter((p): p is string => Boolean(p))
+  const archivePath = candidates.find(p => existsSync(p))
+  if (!archivePath) {
+    throw new Error(
+      "Missing TXM-patched iOS arm64 librusty_v8.a. Set RUSTY_V8_ARCHIVE (and optionally RUSTY_V8_SRC_BINDING_PATH), " +
+      "or publish rusty_v8-152.2.0-ios-txm-arm64.tar.gz via .github/workflows/ios-v8-txm.yml.",
+    )
+  }
+  const bindingCandidates = [
+    env.RUSTY_V8_SRC_BINDING_PATH?.trim(),
+    join(dirname(archivePath), "src_binding.rs"),
+    join(dirname(dirname(archivePath)), "src_binding.rs"),
+  ].filter((p): p is string => Boolean(p))
+  const bindingPath = bindingCandidates.find(p => existsSync(p))
+  return bindingPath ? { archivePath, bindingPath } : { archivePath }
+}
+
+/**
+ * Ensures the TXM-patched `librusty_v8.a` (and `src_binding.rs`) exists locally:
+ * prefers explicit `RUSTY_V8_ARCHIVE` or an existing cache under `target/ios-unkernel-v8-cache/`,
+ * and otherwise downloads `rusty_v8-152.2.0-ios-txm-arm64.tar.gz` from GitHub Releases.
+ */
+export async function ensureTxmV8Archive(
+  repoRoot: string,
+  cacheDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+  fetcher: typeof fetch = fetch,
+): Promise<{ readonly archivePath: string; readonly bindingPath?: string }> {
+  try {
+    return resolveTxmV8ArchiveEnv(repoRoot, env)
+  } catch {
+    // Fall through to remote fetch from the fork's TXM V8 release archive.
+  }
+
+  const url = env.DESKFLEET_IOS_V8_ARCHIVE_URL?.trim() || TXM_V8_ARCHIVE_DEFAULT_URL
+  const expectedSha = env.DESKFLEET_IOS_V8_ARCHIVE_SHA256?.trim() || ""
+  mkdirSync(cacheDir, { recursive: true })
+  const tarballPath = join(cacheDir, TXM_V8_ARCHIVE_FILENAME)
+
+  let needDownload = true
+  if (existsSync(tarballPath)) {
+    if (!expectedSha || (await sha256File(tarballPath)) === expectedSha) {
+      needDownload = false
+    } else {
+      rmSync(tarballPath, { force: true })
+    }
+  }
+  if (needDownload) {
+    console.log(`Downloading prebuilt TXM-patched V8 archive from ${url}...`)
+    const response = await fetcher(url)
+    if (!response.ok) {
+      throw new Error(
+        `Failed to download TXM V8 archive (${url}): HTTP ${response.status}. ` +
+        "Build it with `node scripts/build-ios-v8-txm.ts` (or `.github/workflows/ios-v8-txm.yml`), " +
+        "or set RUSTY_V8_ARCHIVE locally.",
+      )
+    }
+    const payload = Buffer.from(await response.arrayBuffer())
+    if (expectedSha) {
+      const actualSha = createHash("sha256").update(payload).digest("hex")
+      if (actualSha !== expectedSha) {
+        throw new Error(`SHA-256 mismatch for ${TXM_V8_ARCHIVE_FILENAME}: expected ${expectedSha}, got ${actualSha}`)
+      }
+    }
+    const partPath = `${tarballPath}.part`
+    writeFileSync(partPath, payload)
+    renameSync(partPath, tarballPath)
+  }
+
+  const extractDir = join(repoRoot, "target/ios-unkernel-v8-cache")
+  mkdirSync(extractDir, { recursive: true })
+  execFileSync("tar", ["-xzf", tarballPath, "-C", extractDir], { stdio: "inherit" })
+  return resolveTxmV8ArchiveEnv(repoRoot, env)
+}
+
+export function buildUnkernelV8Xcframework(
+  repoRoot: string,
+  frameworksDir: string,
+  targets: readonly IosViewerTarget[] = ALL_IOS_VIEWER_TARGETS,
+  options: { readonly coreJsPath?: string } = {},
+): string {
+  const crateDir = join(repoRoot, "packages/capacitor-bridge/ios/unkernel-v8")
+  const targetDir = join(repoRoot, "target/unkernel-v8")
+  const xcframeworkDir = join(frameworksDir, "UnkernelV8Runtime.xcframework")
+  const includeDevice = targets.includes("aarch64-apple-ios")
+  const includeSim = targets.includes("aarch64-apple-ios-sim")
+  mkdirSync(frameworksDir, { recursive: true })
+  rmSync(xcframeworkDir, { recursive: true, force: true })
+
+  const stagingDir = mkdtempSync(join(tmpdir(), "deskfleet-unkernel-v8-fw-"))
+  try {
+    const headerSrc = join(crateDir, "include/unkernel_v8_host.h")
+    const frameworkArgs: string[] = []
+
+    if (includeDevice) {
+      ensureRustTargetsInstalled(repoRoot, ["aarch64-apple-ios"])
+      const v8Env = resolveTxmV8ArchiveEnv(repoRoot)
+      execFileSync(
+        "cargo",
+        [
+          "build",
+          "--manifest-path",
+          join(crateDir, "Cargo.toml"),
+          "--target",
+          "aarch64-apple-ios",
+          "--release",
+          "--locked",
+          "--target-dir",
+          targetDir,
+        ],
+        {
+          cwd: repoRoot,
+          stdio: "inherit",
+          env: {
+            ...process.env,
+            ...iosCargoTargetEnv("aarch64-apple-ios"),
+            IPHONEOS_DEPLOYMENT_TARGET: "16.0",
+            RUSTY_V8_ARCHIVE: v8Env.archivePath,
+            ...(v8Env.bindingPath ? { RUSTY_V8_SRC_BINDING_PATH: v8Env.bindingPath } : {}),
+            ...(options.coreJsPath ? { DESKFLEET_UNKERNEL_CORE_JS: options.coreJsPath } : {}),
+          },
+        },
+      )
+      const deviceLib = join(targetDir, "aarch64-apple-ios/release/libdeskfleet_unkernel_v8.a")
+      const deviceFw = buildStaticFrameworkBundle({
+        outputDir: join(stagingDir, "device"),
+        frameworkName: "UnkernelV8Runtime",
+        bundleId: "moe.remon.deskfleet.plus.UnkernelV8Runtime",
+        staticLibPath: deviceLib,
+        headerSourcePath: headerSrc,
+        headerFileName: "unkernel_v8_host.h",
+        platform: "iPhoneOS",
+      })
+      frameworkArgs.push("-framework", deviceFw)
+    }
+
+    if (includeSim) {
+      const simObj = join(stagingDir, "simulator.o")
+      const simLib = join(stagingDir, "libdeskfleet_unkernel_v8.a")
+      execFileSync(
+        "xcrun",
+        [
+          "--sdk",
+          "iphonesimulator",
+          "clang",
+          "-c",
+          "-target",
+          "arm64-apple-ios16.0-simulator",
+          join(crateDir, "simulator.c"),
+          "-o",
+          simObj,
+        ],
+        { cwd: repoRoot, stdio: "inherit" },
+      )
+      execFileSync("ar", ["rcs", simLib, simObj], { cwd: repoRoot, stdio: "inherit" })
+      const simFw = buildStaticFrameworkBundle({
+        outputDir: join(stagingDir, "simulator"),
+        frameworkName: "UnkernelV8Runtime",
+        bundleId: "moe.remon.deskfleet.plus.UnkernelV8Runtime",
+        staticLibPath: simLib,
+        headerSourcePath: headerSrc,
+        headerFileName: "unkernel_v8_host.h",
+        platform: "iPhoneSimulator",
+      })
+      frameworkArgs.push("-framework", simFw)
+    }
+
+    execFileSync(
+      "xcodebuild",
+      ["-create-xcframework", ...frameworkArgs, "-output", xcframeworkDir],
+      { cwd: repoRoot, stdio: "inherit" },
+    )
+    return xcframeworkDir
+  } finally {
+    rmSync(stagingDir, { recursive: true, force: true })
   }
 }
 
@@ -815,20 +929,30 @@ if (import.meta.main) {
   const repoRoot = resolve(import.meta.dirname, "..")
   const release = process.argv.includes("--release") || process.env.DESKFLEET_IOS_RELEASE === "1"
   const frameworksDir = join(repoRoot, "packages/capacitor-bridge/ios/Frameworks")
-  const cacheDir = process.env.DESKFLEET_IOS_CACHE_DIR || join(repoRoot, "target/ios-arm64emu-cache")
-
-  purgeForbiddenStagedArtifacts(frameworksDir)
+  const cacheDir = process.env.DESKFLEET_IOS_CACHE_DIR || join(repoRoot, "target/ios-unkernel-cache")
 
   const targets = iosViewerTargets(process.env, process.argv.slice(2))
+  purgeForbiddenStagedArtifacts(frameworksDir)
+
   const viewerXcframework = buildViewerXcframework(repoRoot, frameworksDir, release, targets)
   console.log(`Staged ${viewerXcframework} (${targets.join(", ")})`)
 
   const rppairingXcframework = buildRppairingXcframework(repoRoot, frameworksDir, targets)
   console.log(`Staged ${rppairingXcframework} (${targets.join(", ")})`)
 
-  const arm64EmuTarball = await downloadCachedArtifact(ARM64EMU_SOURCE_SPEC, cacheDir)
-  const arm64EmuXcframework = buildArm64EmuXcframework(repoRoot, arm64EmuTarball, frameworksDir, targets)
-  console.log(`Staged ${arm64EmuXcframework} (${targets.join(", ")})`)
+  let coreJsPath: string | undefined
+  if (targets.includes("aarch64-apple-ios")) {
+    await ensureTxmV8Archive(repoRoot, cacheDir)
+    const unkernelTarball = await downloadCachedArtifact(UNKERNEL_PACKAGE_SPEC, cacheDir)
+    coreJsPath = stageUnkernelCoreJs(
+      unkernelTarball,
+      join(repoRoot, "target/unkernel-v8/unkernel-core.js"),
+    )
+    console.log(`Generated MIT unkernel SDK bundle at ${coreJsPath}`)
+  }
+
+  const unkernelV8Xcframework = buildUnkernelV8Xcframework(repoRoot, frameworksDir, targets, { coreJsPath })
+  console.log(`Staged ${unkernelV8Xcframework} (${targets.join(", ")})`)
 
   const stikJitZip = await downloadCachedArtifact(STIKJIT_SPEC, cacheDir)
   const stikJitXcframework = stageStikJitFramework(stikJitZip, frameworksDir)
