@@ -14,8 +14,10 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
 import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import java.io.File
@@ -67,6 +69,12 @@ internal class WirelessAdbController private constructor(
         }
     }
 
+    private enum class NotificationTapBehavior {
+        NONE,
+        OPEN_DEVELOPER_OPTIONS,
+        OPEN_APP,
+    }
+
     private val notifier: WirelessAdbNotifier = object : WirelessAdbNotifier {
         override fun showSearchingPairingNotification() {
             postPairingNotification(
@@ -74,6 +82,9 @@ internal class WirelessAdbController private constructor(
                 text = "Open Developer options > Wireless debugging > Pair device with pairing code.",
                 port = null,
                 ongoing = true,
+                reAlert = false,
+                useMessagingStyle = false,
+                tapBehavior = NotificationTapBehavior.OPEN_DEVELOPER_OPTIONS,
             )
         }
 
@@ -83,6 +94,9 @@ internal class WirelessAdbController private constructor(
                 text = "Enter the 6-digit pairing code shown on your screen.",
                 port = port,
                 ongoing = true,
+                reAlert = true,
+                useMessagingStyle = true,
+                tapBehavior = NotificationTapBehavior.NONE,
             )
         }
 
@@ -92,6 +106,9 @@ internal class WirelessAdbController private constructor(
                 text = "Running adb pair inside the local Linux container.",
                 port = null,
                 ongoing = true,
+                reAlert = false,
+                useMessagingStyle = false,
+                tapBehavior = NotificationTapBehavior.NONE,
             )
         }
 
@@ -106,6 +123,9 @@ internal class WirelessAdbController private constructor(
                 text = text,
                 port = null,
                 ongoing = false,
+                reAlert = true,
+                useMessagingStyle = false,
+                tapBehavior = NotificationTapBehavior.OPEN_APP,
             )
         }
 
@@ -115,6 +135,9 @@ internal class WirelessAdbController private constructor(
                 text = message,
                 port = manager.currentState().pairingPort,
                 ongoing = false,
+                reAlert = true,
+                useMessagingStyle = false,
+                tapBehavior = NotificationTapBehavior.OPEN_APP,
             )
         }
 
@@ -350,7 +373,7 @@ internal class WirelessAdbController private constructor(
 
         val targetInfo = NsdServiceInfo().apply {
             serviceName = foundInfo.serviceName
-            serviceType = foundInfo.serviceType ?: normalizedType
+            serviceType = normalizedType
         }
 
         val callback = object : NsdManager.ServiceInfoCallback {
@@ -364,11 +387,16 @@ internal class WirelessAdbController private constructor(
                 if (port !in 1..65535) return
                 val hosts = serviceInfo.hostAddresses
                 if (!WirelessAdbManager.isLocalServiceAddress(hosts, collectLocalAddresses())) return
-                localServicePorts[key] = port
+                val previousPort = localServicePorts.put(key, port)
                 if (normalizedType == WirelessAdbManager.SERVICE_TYPE_PAIRING) {
-                    manager.onPairingServiceFound(port)
+                    if (previousPort != port || manager.currentState().pairingPort != port) {
+                        manager.onPairingServiceFound(port)
+                    }
                 } else if (normalizedType == WirelessAdbManager.SERVICE_TYPE_CONNECT) {
-                    manager.onConnectServiceFound(port)
+                    val current = manager.currentState()
+                    if (previousPort != port || current.connectPort != port || current.phase != WirelessAdbPhase.CONNECTED) {
+                        manager.onConnectServiceFound(port)
+                    }
                 }
             }
 
@@ -434,14 +462,19 @@ internal class WirelessAdbController private constructor(
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun collectLocalAddresses(): Set<InetAddress> {
         val addresses = LinkedHashSet<InetAddress>()
         val cm = connectivityManager
         if (cm != null) {
-            val active = cm.activeNetwork
-            if (active != null) {
-                cm.getLinkProperties(active)?.linkAddresses?.forEach { linkAddr ->
-                    linkAddr.address?.let { addresses.add(it) }
+            runCatching {
+                val networks = LinkedHashSet<Network>()
+                cm.activeNetwork?.let { networks.add(it) }
+                cm.allNetworks.forEach { networks.add(it) }
+                for (network in networks) {
+                    cm.getLinkProperties(network)?.linkAddresses?.forEach { linkAddr ->
+                        linkAddr.address?.let { addresses.add(it) }
+                    }
                 }
             }
         }
@@ -463,6 +496,9 @@ internal class WirelessAdbController private constructor(
         text: String,
         port: Int?,
         ongoing: Boolean,
+        reAlert: Boolean,
+        useMessagingStyle: Boolean,
+        tapBehavior: NotificationTapBehavior,
     ) {
         if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED
@@ -471,25 +507,76 @@ internal class WirelessAdbController private constructor(
         }
         ensurePairingChannel()
 
+        val notificationManager = NotificationManagerCompat.from(appContext)
+        if (reAlert) {
+            // Cancel any existing silent/ongoing notification first so Android posts a fresh
+            // heads-up alert when the pairing port appears or pairing completes.
+            notificationManager.cancel(PAIRING_NOTIFICATION_ID)
+        }
+
         val smallIcon = appContext.applicationInfo.icon.takeIf { it != 0 } ?: android.R.drawable.ic_media_play
         val builder = NotificationCompat.Builder(appContext, PAIRING_CHANNEL_ID)
             .setSmallIcon(smallIcon)
             .setContentTitle(title)
             .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setOnlyAlertOnce(true)
+            .setOnlyAlertOnce(!reAlert)
+            .setSilent(!reAlert)
             .setOngoing(ongoing)
             .setAutoCancel(!ongoing)
 
-        appContext.packageManager.getLaunchIntentForPackage(appContext.packageName)?.let { launchIntent ->
-            val contentPendingIntent = PendingIntent.getActivity(
-                appContext,
-                0,
-                launchIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-            builder.setContentIntent(contentPendingIntent)
+        if (useMessagingStyle) {
+            val selfUser = Person.Builder()
+                .setName("You")
+                .setKey("deskfleet_wireless_adb_user")
+                .build()
+            val pairingSender = Person.Builder()
+                .setName(title)
+                .setKey("deskfleet_wireless_adb_service")
+                .build()
+            builder
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setStyle(
+                    NotificationCompat.MessagingStyle(selfUser)
+                        .setGroupConversation(false)
+                        .addMessage(text, System.currentTimeMillis(), pairingSender),
+                )
+        } else {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(text))
+        }
+
+        when (tapBehavior) {
+            NotificationTapBehavior.NONE -> Unit
+            NotificationTapBehavior.OPEN_DEVELOPER_OPTIONS -> {
+                val devIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val resolvedIntent = if (devIntent.resolveActivity(appContext.packageManager) != null) {
+                    devIntent
+                } else {
+                    Intent(Settings.ACTION_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                }
+                val devPendingIntent = PendingIntent.getActivity(
+                    appContext,
+                    REQUEST_CODE_OPEN_DEV_OPTIONS,
+                    resolvedIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                builder.setContentIntent(devPendingIntent)
+            }
+            NotificationTapBehavior.OPEN_APP -> {
+                appContext.packageManager.getLaunchIntentForPackage(appContext.packageName)?.let { launchIntent ->
+                    val contentPendingIntent = PendingIntent.getActivity(
+                        appContext,
+                        REQUEST_CODE_OPEN_APP,
+                        launchIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    )
+                    builder.setContentIntent(contentPendingIntent)
+                }
+            }
         }
 
         if (port != null) {
@@ -508,12 +595,14 @@ internal class WirelessAdbController private constructor(
                 .build()
             val action = NotificationCompat.Action.Builder(0, "Enter pairing code", pairPendingIntent)
                 .addRemoteInput(remoteInput)
+                .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
+                .setShowsUserInterface(false)
                 .setAllowGeneratedReplies(false)
                 .build()
             builder.addAction(action)
         }
 
-        NotificationManagerCompat.from(appContext).notify(PAIRING_NOTIFICATION_ID, builder.build())
+        notificationManager.notify(PAIRING_NOTIFICATION_ID, builder.build())
     }
 
     private fun ensurePairingChannel() {
@@ -531,13 +620,15 @@ internal class WirelessAdbController private constructor(
         }
     }
 
-    private fun normalizeServiceType(raw: String): String = raw.trimEnd('.')
+    private fun normalizeServiceType(raw: String): String = raw.trim().trim('.')
 
     private fun serviceKey(normalizedType: String, name: String): String = "$normalizedType:$name"
 
     companion object {
         private const val PAIRING_CHANNEL_ID = "deskfleet_wireless_adb"
         private const val PAIRING_NOTIFICATION_ID = 47703
+        private const val REQUEST_CODE_OPEN_APP = 0
+        private const val REQUEST_CODE_OPEN_DEV_OPTIONS = 1
         private const val NETWORK_DEBOUNCE_MS = 500L
 
         @Volatile

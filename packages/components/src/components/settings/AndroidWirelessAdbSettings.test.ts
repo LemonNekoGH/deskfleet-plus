@@ -19,7 +19,7 @@ function makeState(overrides: Partial<WirelessAdbState> = {}): WirelessAdbState 
   return {
     state: "disconnected",
     tcpip5555Active: false,
-    keepAliveTcpip5555: false,
+    keepAliveTcpip5555: true,
     pairingDiscoveryActive: false,
     ...overrides,
   }
@@ -70,9 +70,7 @@ test("renders Wireless ADB controls, reacts to live state events, and pairs manu
   expect(wirelessAdb.pair).toHaveBeenCalledWith(37123, "482910")
   expect(wrapper.get("[data-wireless-adb-status]").text()).toBe("Connected (127.0.0.1:41234)")
 
-  await wrapper.get("[data-wireless-adb-keep-alive]").trigger("click")
-  await flushPromises()
-  expect(wirelessAdb.setKeepAlive).toHaveBeenCalledWith(true)
+  expect(wrapper.find("[data-wireless-adb-keep-alive]").exists()).toBe(false)
 
   await wrapper.get("[data-wireless-adb-dev-options]").trigger("click")
   expect(wirelessAdb.openDeveloperSettings).toHaveBeenCalledOnce()

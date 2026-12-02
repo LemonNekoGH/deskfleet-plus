@@ -13,7 +13,7 @@ DeskFleet Plus uses the same wire protocol, backend API, and UI as upstream Desk
 | --- | --- | --- |
 | **App / Bundle ID** | `ai.yetanother.deskfleet` | `moe.remon.deskfleet.plus` (can be installed alongside upstream) |
 | **Android local daemon** | Manual installation in external Termux (`proot-distro`) | Unified in-process V8 JIT (`rusty_v8`) hosting `pithings/unkernel` (runtime-downloaded `unkernel.wasm` Linux 7.3.4 + `debian.erofs` Debian 13 `aarch64` userland + persistent sparse `ext4` data disk, zero GPL/LGPL in APK, immune to Phantom Process Killer), on-demand upstream `deskfleet-linux-arm64` daemon, bundled `scrcpy-server`, foreground wake-lock service |
-| **Android Wireless ADB** | Manual `adb pair` / `adb connect` in shell | Built-in Wireless ADB auto-discovery, notification pairing-code input, TLS reconnect, optional `tcpip 5555` keep-alive over `10.0.2.2` loopback routing, and Settings UI |
+| **Android Wireless ADB** | Manual `adb pair` / `adb connect` in shell | Built-in Wireless ADB auto-discovery, notification pairing-code input, TLS reconnect, automatic `tcpip 5555` keep-alive over `10.0.2.2` loopback routing, and Settings UI |
 | **iOS local daemon** | Not supported (client only) | Same Rust `unkernel + V8` runtime with iOS 26+ TXM dual-mapping JIT, native ARM64 ACP agents, `StikJIT` helper, iOS 27+ on-device RemotePairing, CoreDevice/ReplayKit remote screen control, and background audio keep-alive |
 | **Mobile enrollment & host settings** | Enrollment UI on desktop; mobile hides host settings | Embedded streaming setup terminal in **Add machine → This computer**, plus **Remote Agents** and **Worktrees** host settings on mobile |
 | **Distribution** | Desktop installers, DEB/RPM, Nix, AUR, Docker, Google Play, App Store / TestFlight | GitHub Releases for Android APK (and iOS IPA for sideloading) |
@@ -48,7 +48,7 @@ Both apps connect to `https://deskfleet.yetanother.ai` by default (or your own s
    - Enable **Developer options → Wireless debugging** in Android Settings.
    - Open **Settings → Wireless ADB** inside DeskFleet Plus and tap **Start pairing** (or use the shortcut to open Developer options).
    - When Android displays the pairing port and 6-digit code, enter them directly in the notification reply or in the Wireless ADB panel.
-   - Optionally enable **Keep `tcpip 5555` alive** so the container automatically reconnects across network changes.
+   - Once connected, DeskFleet Plus automatically upgrades ADB to `tcpip 5555` (falling back to the dynamic TLS port if the device rejects it) so the container stays connected across network changes until reboot.
 5. **Configure host settings**: Open **Settings** to toggle **Remote Agents** permissions and configure **Worktrees** directly on the phone.
 
 ### iOS / iPadOS

@@ -1162,7 +1162,7 @@
     "wirelessAdb": {
       "title": "Wireless ADB",
       "statusLabel": "Connection status",
-      "statusDescription": "Required for remote desktop capture and input on this Android device.",
+      "statusDescription": "Required for remote desktop capture and input on this Android device. Automatically enables TCP/IP port 5555 keep-alive after connecting so ADB stays available across network switches until reboot.",
       "phase": {
         "unprovisioned": "Linux container not set up yet",
         "disconnected": "Disconnected",
@@ -1176,8 +1176,6 @@
       "openDeveloperOptions": "Developer options",
       "reconnect": "Reconnect",
       "manualPairToggle": "Manual pair",
-      "keepAliveLabel": "Keep alive on TCP/IP port 5555",
-      "keepAliveDescription": "Run adb tcpip 5555 after connecting so ADB stays available across Wi-Fi switches and cellular networks until reboot.",
       "pairingPortLabel": "Pairing port",
       "pairingCodeLabel": "Pairing code",
       "pairAction": "Pair",

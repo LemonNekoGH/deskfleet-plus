@@ -28,7 +28,7 @@ Upstream DeskFleet treats mobile apps (Android / iOS) as remote clients: enrolli
 | --- | --- | --- |
 | **Primary focus** | Desktop apps (macOS / Windows / Linux), headless daemons, central server, and remote-only mobile clients | Mobile apps (Android & iOS) with built-in local Linux daemons |
 | **Android local daemon** | Manual setup inside external Termux (`proot-distro`) | Unified in-process V8 JIT (`rusty_v8`) hosting `pithings/unkernel` (Linux 7.3.4 + Debian 13 `arm64` userland + persistent sparse `ext4` data disk, zero GPL/LGPL in APK, immune to Phantom Process Killer), on-demand upstream `deskfleet-linux-arm64` daemon, bundled `scrcpy-server`, foreground wake-lock service |
-| **Android Wireless ADB** | Manual `adb` CLI setup | Built-in Wireless ADB auto-discovery, notification pairing-code reply, TLS reconnect, optional `tcpip 5555` keep-alive over `10.0.2.2` loopback routing, and Settings UI |
+| **Android Wireless ADB** | Manual `adb` CLI setup | Built-in Wireless ADB auto-discovery, notification pairing-code reply, TLS reconnect, automatic `tcpip 5555` keep-alive over `10.0.2.2` loopback routing, and Settings UI |
 | **iOS local daemon** | Not supported (remote client only) | Same Rust `unkernel + V8` runtime with iOS 26+ TXM `RX + vm_remap RW` dual-mapping JIT, native `arm64` ACP agents, `DeskFleetJITHelper` (`StikJIT`) + iOS 27+ on-device RemotePairing, CoreDevice/ReplayKit screen control, and silent-audio background keep-alive |
 | **Mobile enrollment & host settings** | Enrollment UI only on desktop; mobile hides host settings | Live setup terminal inside **Add machine → This computer**, plus CLI-backed **Remote Agents** and **Worktrees** settings on mobile |
 | **CI & Releases** | Desktop installers, DEB/RPM, Nix, AUR, Docker images, Google Play, TestFlight | Mobile-only CI (`preflight` + Android/iOS tests & builds) and GitHub Draft Releases (Android APK + optional signed iOS IPA) |
@@ -55,7 +55,7 @@ Full user guides: [English](docs/content/guide/deskfleet-plus.md) · [简体中�
 1. Download and install the signed `DeskFleet Plus` APK (`moe.remon.deskfleet.plus`) from [GitHub Releases](https://github.com/LemonNekoGH/deskfleet-plus/releases).
 2. Open the app, sign in, and go to **Add machine → This computer** (live setup progress streams in the embedded terminal).
 3. On first run, DeskFleet Plus downloads the pinned Linux 7.3.4 kernel (`unkernel.wasm`) and Debian 13 `arm64` `erofs` distro image (`debian.erofs`) with SHA-256 verification, boots `unkernel` on embedded V8 JIT with a persistent sparse `ext4` data disk (no root, no `proot`, no child-process kills), fetches upstream's `deskfleet-linux-arm64` daemon, stages `scrcpy-server`, starts the foreground wake-lock service, and enrolls with your Team.
-4. *(Optional)* Open **Settings → Wireless ADB** to pair local wireless debugging (via notification or port + code) and enable `tcpip 5555` keep-alive for remote screen control.
+4. *(Optional)* Open **Settings → Wireless ADB** to pair local wireless debugging (via notification or port + code); DeskFleet Plus automatically enables `tcpip 5555` keep-alive after connecting for remote screen control.
 5. Configure **Remote Agents** and **Worktrees** directly in **Settings**.
 
 ### iOS / iPadOS

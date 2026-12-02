@@ -6,7 +6,6 @@ import { useI18n } from "vue-i18n"
 import { usePlatformClient } from "../../composables/usePlatformClient.ts"
 import UiButton from "../common/UiButton.vue"
 import UiField from "../common/UiField.vue"
-import UiSwitch from "../common/UiSwitch.vue"
 import SettingsRow from "./SettingsRow.vue"
 
 const wirelessAdb = usePlatformClient().wirelessAdb
@@ -14,7 +13,7 @@ const { t } = useI18n()
 
 const state = ref<WirelessAdbState | null>(null)
 const loading = ref(true)
-const busyAction = ref<"status" | "pair" | "connect" | "keepAlive" | "pairingMode" | null>(null)
+const busyAction = ref<"status" | "pair" | "connect" | "pairingMode" | null>(null)
 const requestError = ref<string | null>(null)
 const showManualPair = ref(false)
 const pairingPortInput = ref("")
@@ -89,11 +88,6 @@ function togglePairing() {
 function reconnect() {
   if (!wirelessAdb) return
   void runAction("connect", () => wirelessAdb.connect(), next => { state.value = next })
-}
-
-function toggleKeepAlive(enabled: boolean) {
-  if (!wirelessAdb) return
-  void runAction("keepAlive", () => wirelessAdb.setKeepAlive(enabled), next => { state.value = next })
 }
 
 function openDeveloperOptions() {
@@ -193,22 +187,6 @@ if (wirelessAdb) {
         >
           {{ t("settings.wirelessAdb.manualPairToggle") }}
         </UiButton>
-      </SettingsRow>
-
-      <SettingsRow
-        :label="t('settings.wirelessAdb.keepAliveLabel')"
-        label-id="wireless-adb-keep-alive-label"
-        description-id="wireless-adb-keep-alive-description"
-      >
-        <template #description>{{ t("settings.wirelessAdb.keepAliveDescription") }}</template>
-        <UiSwitch
-          aria-labelledby="wireless-adb-keep-alive-label"
-          aria-describedby="wireless-adb-keep-alive-description"
-          :model-value="state?.keepAliveTcpip5555 ?? false"
-          :disabled="busy || !state"
-          data-wireless-adb-keep-alive
-          @update:model-value="toggleKeepAlive"
-        />
       </SettingsRow>
 
       <form
