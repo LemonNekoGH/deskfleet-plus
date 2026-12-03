@@ -6,7 +6,7 @@ import UnkernelRuntime
 import UnkernelV8Runtime
 
 /// Thin iOS host shell over the shared Rust `UnkernelManager` (`packages/capacitor-bridge/unkernel-v8`).
-/// Only iOS-specific concerns live here: StikJIT / Pure JIT activation, silent-audio background
+/// Only iOS-specific concerns live here: TXM Pure JIT activation, silent-audio background
 /// keep-alive, Darwin DNS/proxy discovery, and `IosScreenBridgeServer` environment wiring.
 internal final class UnkernelDaemonManager {
     private static let appGroupId = "group.moe.remon.deskfleet.plus"
@@ -43,46 +43,31 @@ internal final class UnkernelDaemonManager {
     // MARK: - Local daemon lifecycle & bridge operations
 
     func localDaemonState() -> [String: Any] {
-        guard let handle else { return ["enabled": false, "status": "stopped"] }
-        return Self.takeJsonDictionary(unkernel_manager_state_json(handle)) ?? ["enabled": false, "status": "stopped"]
+        (try? callRust("state")) ?? ["enabled": false, "status": "stopped"]
     }
 
     func recentLogs() -> String {
-        guard let handle else { return "" }
-        return Self.takeString(unkernel_manager_recent_logs(handle)) ?? ""
+        ((try? callRust("recentLogs"))?["logs"] as? String) ?? ""
     }
 
     func autoStartIfEnabled() {
-        guard let handle else { return }
-        unkernel_manager_auto_start_if_enabled(handle)
+        _ = try? callRust("autoStart")
     }
 
-    func setLocalDaemonEnabled(
-        _ enabled: Bool,
-        presenterProvider: @escaping () -> UIViewController?
-    ) -> [String: Any] {
-        guard let handle else { return ["enabled": enabled, "status": "stopped"] }
-        return withPresenter(presenterProvider) {
-            Self.takeJsonDictionary(unkernel_manager_set_enabled(handle, enabled))
-                ?? ["enabled": enabled, "status": "stopped"]
+    func setLocalDaemonEnabled(_ enabled: Bool, presenterProvider: @escaping () -> UIViewController?) -> [String: Any] {
+        withPresenter(presenterProvider) {
+            (try? callRust("setEnabled", params: ["enabled": enabled])) ?? ["enabled": enabled, "status": "stopped"]
         }
     }
 
-    func startLocalDaemon(
-        interactive: Bool,
-        presenterProvider: @escaping () -> UIViewController?
-    ) -> [String: Any] {
-        guard let handle else { return ["enabled": false, "status": "stopped"] }
-        return withPresenter(presenterProvider) {
-            Self.takeJsonDictionary(unkernel_manager_start(handle, interactive))
-                ?? ["enabled": false, "status": "stopped"]
+    func startLocalDaemon(interactive: Bool, presenterProvider: @escaping () -> UIViewController?) -> [String: Any] {
+        withPresenter(presenterProvider) {
+            (try? callRust("start", params: ["interactive": interactive])) ?? ["enabled": false, "status": "stopped"]
         }
     }
 
     func status() -> [String: Any] {
-        guard let handle else { return ["machineName": "iOS", "registrations": []] }
-        return Self.takeJsonDictionary(unkernel_manager_status_json(handle))
-            ?? ["machineName": "iOS", "registrations": []]
+        (try? callRust("status")) ?? ["machineName": "iOS", "registrations": []]
     }
 
     func prepareEnrollment(
@@ -90,15 +75,8 @@ internal final class UnkernelDaemonManager {
         teamId: String,
         presenterProvider: @escaping () -> UIViewController?
     ) throws -> [String: Any] {
-        guard let handle else { throw Self.makeError(1, "Unkernel manager unavailable") }
-        return try withPresenter(presenterProvider) {
-            var errBuf = [CChar](repeating: 0, count: 1024)
-            let ptr = serverUrl.withCString { sPtr in
-                teamId.withCString { tPtr in
-                    unkernel_manager_prepare_enrollment(handle, sPtr, tPtr, &errBuf, errBuf.count)
-                }
-            }
-            return try Self.requireJsonDictionary(ptr, errBuf: errBuf)
+        try withPresenter(presenterProvider) {
+            try callRust("prepareEnrollment", params: ["serverUrl": serverUrl, "teamId": teamId])
         }
     }
 
@@ -110,38 +88,23 @@ internal final class UnkernelDaemonManager {
         originId: String,
         presenterProvider: @escaping () -> UIViewController?
     ) throws -> [String: Any] {
-        guard let handle else { throw Self.makeError(1, "Unkernel manager unavailable") }
-        return try withPresenter(presenterProvider) {
-            var errBuf = [CChar](repeating: 0, count: 1024)
-            let ptr = serverUrl.withCString { sPtr in
-                machineId.withCString { mPtr in
-                    teamId.withCString { tPtr in
-                        token.withCString { tokPtr in
-                            originId.withCString { oPtr in
-                                unkernel_manager_enroll(handle, sPtr, mPtr, tPtr, tokPtr, oPtr, &errBuf, errBuf.count)
-                            }
-                        }
-                    }
-                }
-            }
-            return try Self.requireJsonDictionary(ptr, errBuf: errBuf)
+        try withPresenter(presenterProvider) {
+            try callRust("enroll", params: [
+                "serverUrl": serverUrl,
+                "machineId": machineId,
+                "teamId": teamId,
+                "token": token,
+                "originId": originId,
+            ])
         }
     }
 
     func settings(args: [String]) throws -> [String: Any] {
-        guard let handle else { throw Self.makeError(1, "Unkernel manager unavailable") }
-        let argsData = try JSONSerialization.data(withJSONObject: args)
-        let argsJson = String(data: argsData, encoding: .utf8) ?? "[]"
-        var errBuf = [CChar](repeating: 0, count: 1024)
-        let ptr = argsJson.withCString { aPtr in
-            unkernel_manager_settings(handle, aPtr, &errBuf, errBuf.count)
-        }
-        return try Self.requireJsonDictionary(ptr, errBuf: errBuf)
+        try callRust("settings", params: ["args": args])
     }
 
     func refreshCapabilitiesAsync() {
-        guard let handle else { return }
-        unkernel_manager_refresh_capabilities(handle)
+        _ = try? callRust("refreshCapabilities")
     }
 
     internal func pairingFileURL() -> URL {
@@ -151,115 +114,125 @@ internal final class UnkernelDaemonManager {
         return Self.vmDirectoryURL().appendingPathComponent("pairingFile.plist")
     }
 
-    // MARK: - Rust FFI wiring
+    // MARK: - 3-function Rust JSON FFI bridge
 
     private func createRustHandle(versionName: String, fallbackMachineName: String) -> OpaquePointer? {
-        let vmDirPath = Self.vmDirectoryURL().path
-        let guestBase = Self.infoString("DeskFleetGuestImageBaseURL")
-        let daemonBase = Self.infoString("DeskFleetDaemonReleaseBaseURL")
-        let legacyEnabled: Int32 = UserDefaults.standard.object(forKey: Self.legacyEnabledPrefKey) != nil
-            ? (UserDefaults.standard.bool(forKey: Self.legacyEnabledPrefKey) ? 1 : 0)
-            : -1
-        let isIos26OrNewer = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
+        var config: [String: Any] = [
+            "vmDir": Self.vmDirectoryURL().path,
+            "versionName": versionName,
+            "fallbackMachineName": fallbackMachineName,
+            "physicalMemoryBytes": ProcessInfo.processInfo.physicalMemory,
+            "enableTrapHandler": true,
+            "detachJitAfterInit": ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26,
+        ]
+        if let guestBase = Self.infoString("DeskFleetGuestImageBaseURL") { config["guestImageBaseUrl"] = guestBase }
+        if let daemonBase = Self.infoString("DeskFleetDaemonReleaseBaseURL") { config["daemonReleaseBaseUrl"] = daemonBase }
+        if UserDefaults.standard.object(forKey: Self.legacyEnabledPrefKey) != nil {
+            config["initialEnabledOverride"] = UserDefaults.standard.bool(forKey: Self.legacyEnabledPrefKey)
+        }
+        let configJson = Self.encodeJson(config)
         let userData = Unmanaged.passUnretained(self).toOpaque()
-
-        var callbacks = unkernel_manager_callbacks_t(
-            user_data: userData,
-            on_log: { ctx, bytes, len in
-                guard let ctx, let bytes, len > 0 else { return }
-                let mgr = Unmanaged<UnkernelDaemonManager>.fromOpaque(ctx).takeUnretainedValue()
-                let data = Data(bytes: bytes, count: len)
-                mgr.onLog(String(decoding: data, as: UTF8.self))
-            },
-            on_state_changed: { ctx, bytes, len in
-                guard let ctx, let bytes, len > 0 else { return }
-                let mgr = Unmanaged<UnkernelDaemonManager>.fromOpaque(ctx).takeUnretainedValue()
-                let data = Data(bytes: bytes, count: len)
-                if let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-                    mgr.onStateChanged(dict)
-                }
-            },
-            before_vm_start: { ctx, interactive, errBuf, errLen in
-                guard let ctx else { return true }
-                let mgr = Unmanaged<UnkernelDaemonManager>.fromOpaque(ctx).takeUnretainedValue()
-                do {
-                    try mgr.ensureJitAndKeepAlive(interactive: interactive)
-                    return true
-                } catch {
-                    UnkernelDaemonManager.writeCString(error.localizedDescription, to: errBuf, maxLen: errLen)
-                    return false
-                }
-            },
-            after_vm_stop: { ctx in
-                guard let ctx else { return }
-                let mgr = Unmanaged<UnkernelDaemonManager>.fromOpaque(ctx).takeUnretainedValue()
-                mgr.keepAlive.stop()
-            },
-            resolve_host_network: { ctx, outBuf, outLen in
-                guard let ctx, let outBuf, outLen > 1 else { return 0 }
-                let mgr = Unmanaged<UnkernelDaemonManager>.fromOpaque(ctx).takeUnretainedValue()
-                let json = mgr.resolveHostNetworkJson()
-                return UnkernelDaemonManager.writeCString(json, to: outBuf, maxLen: outLen)
-            },
-            extra_daemon_env: { ctx, outBuf, outLen in
-                guard let ctx, let outBuf, outLen > 1 else { return 0 }
-                let mgr = Unmanaged<UnkernelDaemonManager>.fromOpaque(ctx).takeUnretainedValue()
-                let json = mgr.resolveExtraDaemonEnvJson()
-                return UnkernelDaemonManager.writeCString(json, to: outBuf, maxLen: outLen)
-            },
-            local_asset_override: { _, cFilename, outBuf, outLen in
-                guard let cFilename, let outBuf, outLen > 1 else { return 0 }
-                let filename = String(cString: cFilename)
-                let ext = (filename as NSString).pathExtension
-                let stem = (filename as NSString).deletingPathExtension
-                guard let bundled = Bundle.main.url(forResource: stem, withExtension: ext, subdirectory: "Guest") else {
-                    return 0
-                }
-                return UnkernelDaemonManager.writeCString(bundled.path, to: outBuf, maxLen: outLen)
-            },
-            has_external_setup: { ctx in
-                guard let ctx else { return false }
-                let mgr = Unmanaged<UnkernelDaemonManager>.fromOpaque(ctx).takeUnretainedValue()
-                let fm = FileManager.default
-                if fm.fileExists(atPath: mgr.pairingFileURL().path) {
-                    return true
-                }
-                return fm.fileExists(atPath: UnkernelDaemonManager.vmDirectoryURL().appendingPathComponent("pairingFile.plist").path)
-            }
-        )
-
         var errBuf = [CChar](repeating: 0, count: 512)
-        return vmDirPath.withCString { dirPtr in
-            versionName.withCString { verPtr in
-                fallbackMachineName.withCString { namePtr in
-                    Self.withOptionalCString(guestBase) { guestPtr in
-                        Self.withOptionalCString(daemonBase) { daemonPtr in
-                            var cfg = unkernel_manager_config_t(
-                                vm_dir: dirPtr,
-                                version_name: verPtr,
-                                fallback_machine_name: namePtr,
-                                physical_memory_bytes: ProcessInfo.processInfo.physicalMemory,
-                                enable_trap_handler: true,
-                                detach_jit_after_init: isIos26OrNewer,
-                                guest_image_base_url: guestPtr,
-                                daemon_release_base_url: daemonPtr,
-                                initial_enabled_override: legacyEnabled
-                            )
-                            return unkernel_manager_create(&cfg, &callbacks, &errBuf, errBuf.count)
-                        }
-                    }
-                }
+
+        return configJson.withCString { cfgPtr in
+            unkernel_manager_create(
+                cfgPtr,
+                userData,
+                { ctx, cKind, bytes, len in
+                    guard let ctx, let cKind else { return }
+                    let mgr = Unmanaged<UnkernelDaemonManager>.fromOpaque(ctx).takeUnretainedValue()
+                    let payload = (bytes != nil && len > 0) ? String(decoding: Data(bytes: bytes!, count: len), as: UTF8.self) : ""
+                    mgr.handleEvent(kind: String(cString: cKind), payload: payload)
+                },
+                { ctx, cOp, cArg, outBuf, outCap in
+                    guard let ctx, let cOp else { return 0 }
+                    let mgr = Unmanaged<UnkernelDaemonManager>.fromOpaque(ctx).takeUnretainedValue()
+                    let arg = cArg.map { String(cString: $0) } ?? ""
+                    return mgr.handleHostCall(op: String(cString: cOp), arg: arg, outBuf: outBuf, outCap: outCap)
+                },
+                &errBuf,
+                errBuf.count
+            )
+        }
+    }
+
+    private func callRust(_ method: String, params: [String: Any] = [:]) throws -> [String: Any] {
+        guard let handle else { throw Self.makeError(1, "Unkernel manager unavailable") }
+        let paramsJson = Self.encodeJson(params)
+        var errBuf = [CChar](repeating: 0, count: 1024)
+        let ptr = method.withCString { mPtr in
+            paramsJson.withCString { pPtr in
+                unkernel_manager_call(handle, mPtr, pPtr, &errBuf, errBuf.count)
             }
+        }
+        guard let ptr else {
+            let msg = String(cString: errBuf)
+            throw Self.makeError(2, msg.isEmpty ? "Unkernel daemon command failed" : msg)
+        }
+        defer { unkernel_string_free(ptr) }
+        guard let data = String(cString: ptr).data(using: .utf8),
+              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw Self.makeError(2, "Invalid JSON response from UnkernelManager")
+        }
+        return dict
+    }
+
+    private func handleEvent(kind: String, payload: String) {
+        switch kind {
+        case "log":
+            if !payload.isEmpty { onLog(payload) }
+        case "state":
+            if let data = payload.data(using: .utf8),
+               let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                onStateChanged(dict)
+            }
+        case "vm_stopped":
+            keepAlive.stop()
+        default:
+            break
+        }
+    }
+
+    private func handleHostCall(
+        op: String,
+        arg: String,
+        outBuf: UnsafeMutablePointer<CChar>?,
+        outCap: Int
+    ) -> Int64 {
+        switch op {
+        case "before_vm_start":
+            do {
+                try ensureJitAndKeepAlive(interactive: arg == "true")
+                return 0
+            } catch {
+                Self.writeCString(error.localizedDescription, to: outBuf, maxLen: outCap)
+                return -1
+            }
+        case "host_network":
+            return Int64(Self.writeCString(resolveHostNetworkJson(), to: outBuf, maxLen: outCap))
+        case "daemon_env":
+            return Int64(Self.writeCString(resolveExtraDaemonEnvJson(), to: outBuf, maxLen: outCap))
+        case "asset_override":
+            let ext = (arg as NSString).pathExtension
+            let stem = (arg as NSString).deletingPathExtension
+            guard let bundled = Bundle.main.url(forResource: stem, withExtension: ext, subdirectory: "Guest") else { return 0 }
+            return Int64(Self.writeCString(bundled.path, to: outBuf, maxLen: outCap))
+        case "has_external_setup":
+            let fm = FileManager.default
+            let exists = fm.fileExists(atPath: pairingFileURL().path)
+                || fm.fileExists(atPath: Self.vmDirectoryURL().appendingPathComponent("pairingFile.plist").path)
+            return Int64(Self.writeCString(exists ? "true" : "false", to: outBuf, maxLen: outCap))
+        default:
+            return 0
         }
     }
 
     // MARK: - iOS-specific Pure JIT & host helpers
 
     private func isJitReadyForColdStart() -> Bool {
-        if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26 {
-            return unkernel_host_is_traced()
-        }
-        return unkernel_host_check_jit_enabled()
+        ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
+            ? unkernel_host_is_traced()
+            : unkernel_host_check_jit_enabled()
     }
 
     private func ensureJitAndKeepAlive(interactive: Bool) throws {
@@ -308,9 +281,7 @@ internal final class UnkernelDaemonManager {
                     }
                     Thread.sleep(forTimeInterval: 0.15)
                 }
-                if silentFailureReason == nil {
-                    silentFailureReason = "Timed out activating Pure JIT automatically."
-                }
+                silentFailureReason = silentFailureReason ?? "Timed out activating Pure JIT automatically."
             } else {
                 onLog("  LocalDevVPN (10.7.0.1:62078) not detected.\n")
                 silentFailureReason = "LocalDevVPN (10.7.0.1) is not active; unable to activate Pure JIT."
@@ -331,14 +302,9 @@ internal final class UnkernelDaemonManager {
         let presenterProvider = currentPresenterProvider()
 
         DispatchQueue.main.async {
-            guard let presenter = presenterProvider?() else {
-                semaphore.signal()
-                return
-            }
+            guard let presenter = presenterProvider?() else { semaphore.signal(); return }
             var top = presenter
-            while let next = top.presentedViewController, !next.isBeingDismissed {
-                top = next
-            }
+            while let next = top.presentedViewController, !next.isBeingDismissed { top = next }
             let controller = UnkernelJitSetupViewController(
                 pairingFileURL: pairingURL,
                 autoLaunchVpnOnAppear: hasPairingFile
@@ -365,76 +331,47 @@ internal final class UnkernelDaemonManager {
         var dnsBuf = [CChar](repeating: 0, count: 1024)
         let written = unkernel_host_copy_ipv4_dns_servers(&dnsBuf, dnsBuf.count)
         let dnsServers: [String] = written > 0
-            ? String(cString: dnsBuf)
-                .split(whereSeparator: \.isNewline)
-                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
+            ? String(cString: dnsBuf).split(whereSeparator: \.isNewline)
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             : []
 
         var payload: [String: Any] = ["dns": dnsServers]
         if let raw = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] {
             func endpoint(_ enableKey: String, _ hostKey: String, _ portKey: String) -> String? {
                 guard let enabled = raw[enableKey] as? NSNumber, enabled.boolValue,
-                      let hostRaw = raw[hostKey] as? String else { return nil }
-                let host = hostRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-                let lower = host.lowercased()
-                if host.isEmpty || lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "0.0.0.0" {
-                    return nil
-                }
-                if let port = raw[portKey] as? NSNumber, port.intValue > 0 {
-                    return "http://\(host):\(port.intValue)"
-                }
+                      let host = (raw[hostKey] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !host.isEmpty,
+                      !["localhost", "127.0.0.1", "::1", "0.0.0.0"].contains(host.lowercased()) else { return nil }
+                if let port = raw[portKey] as? NSNumber, port.intValue > 0 { return "http://\(host):\(port.intValue)" }
                 return "http://\(host)"
             }
-            if let http = endpoint("HTTPEnable", "HTTPProxy", "HTTPPort") {
-                payload["httpProxy"] = http
-            }
+            if let http = endpoint("HTTPEnable", "HTTPProxy", "HTTPPort") { payload["httpProxy"] = http }
             if let https = endpoint("HTTPSEnable", "HTTPSProxy", "HTTPSPort") ?? (payload["httpProxy"] as? String) {
                 payload["httpsProxy"] = https
             }
         }
-        guard let data = try? JSONSerialization.data(withJSONObject: payload),
-              let text = String(data: data, encoding: .utf8) else {
-            return "{}"
-        }
-        return text
+        return Self.encodeJson(payload)
     }
 
     private func resolveExtraDaemonEnvJson() -> String {
-        guard let cfg = screenBridgeProvider(), cfg.port > 0, !cfg.host.isEmpty else {
-            return "{}"
-        }
-        let env: [String: String] = [
+        guard let cfg = screenBridgeProvider(), cfg.port > 0, !cfg.host.isEmpty else { return "{}" }
+        return Self.encodeJson([
             "DESKFLEET_SCREEN_BRIDGE_ADDR": "\(cfg.host):\(cfg.port)",
             "DESKFLEET_SCREEN_BRIDGE_TOKEN": cfg.token,
             "DESKFLEET_SCREEN_BRIDGE_SCOPE": "self",
-        ]
-        guard let data = try? JSONSerialization.data(withJSONObject: env),
-              let text = String(data: data, encoding: .utf8) else {
-            return "{}"
-        }
-        return text
+        ])
     }
 
     // MARK: - Helpers
 
     private func withPresenter<T>(_ provider: @escaping () -> UIViewController?, body: () throws -> T) rethrows -> T {
-        presenterLock.lock()
-        let previous = activePresenterProvider
-        activePresenterProvider = provider
-        presenterLock.unlock()
-        defer {
-            presenterLock.lock()
-            activePresenterProvider = previous
-            presenterLock.unlock()
-        }
+        presenterLock.lock(); let previous = activePresenterProvider; activePresenterProvider = provider; presenterLock.unlock()
+        defer { presenterLock.lock(); activePresenterProvider = previous; presenterLock.unlock() }
         return try body()
     }
 
     private func currentPresenterProvider() -> (() -> UIViewController?)? {
-        presenterLock.lock()
-        defer { presenterLock.unlock() }
-        return activePresenterProvider
+        presenterLock.lock(); defer { presenterLock.unlock() }; return activePresenterProvider
     }
 
     private static func vmDirectoryURL() -> URL {
@@ -446,17 +383,15 @@ internal final class UnkernelDaemonManager {
     }
 
     private static func infoString(_ key: String) -> String? {
-        guard let raw = (Bundle.main.object(forInfoDictionaryKey: key) as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty else {
-            return nil
-        }
-        return raw
+        (Bundle.main.object(forInfoDictionaryKey: key) as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty
     }
 
-    private static func withOptionalCString<R>(_ text: String?, body: (UnsafePointer<CChar>?) -> R) -> R {
-        guard let text else { return body(nil) }
-        return text.withCString(body)
+    private static func encodeJson(_ object: Any) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: object),
+              let text = String(data: data, encoding: .utf8) else { return "{}" }
+        return text
     }
 
     @discardableResult
@@ -464,39 +399,16 @@ internal final class UnkernelDaemonManager {
         guard let buffer, maxLen > 0 else { return 0 }
         let bytes = Array(text.utf8)
         let count = min(bytes.count, maxLen - 1)
-        for i in 0..<count {
-            buffer[i] = CChar(bitPattern: bytes[i])
-        }
+        for i in 0..<count { buffer[i] = CChar(bitPattern: bytes[i]) }
         buffer[count] = 0
         return count
-    }
-
-    private static func takeString(_ ptr: UnsafeMutablePointer<CChar>?) -> String? {
-        guard let ptr else { return nil }
-        defer { unkernel_string_free(ptr) }
-        return String(cString: ptr)
-    }
-
-    private static func takeJsonDictionary(_ ptr: UnsafeMutablePointer<CChar>?) -> [String: Any]? {
-        guard let text = takeString(ptr),
-              let data = text.data(using: .utf8) else {
-            return nil
-        }
-        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-    }
-
-    private static func requireJsonDictionary(
-        _ ptr: UnsafeMutablePointer<CChar>?,
-        errBuf: [CChar]
-    ) throws -> [String: Any] {
-        if let dict = takeJsonDictionary(ptr) {
-            return dict
-        }
-        let msg = String(cString: errBuf)
-        throw makeError(2, msg.isEmpty ? "Unkernel daemon command failed" : msg)
     }
 
     private static func makeError(_ code: Int, _ message: String) -> NSError {
         NSError(domain: "UnkernelDaemonManager", code: code, userInfo: [NSLocalizedDescriptionKey: message])
     }
+}
+
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
 }

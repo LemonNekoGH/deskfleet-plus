@@ -6,7 +6,7 @@ license = "Apache-2.0"
 
 [lib]
 name = "deskfleet_unkernel_v8"
-crate-type = ["staticlib"]
+crate-type = ["staticlib", "rlib"]
 
 [features]
 default = ["v8-runtime"]

@@ -71,7 +71,8 @@ test("Android JNI export discovery covers DeskFleetBridge, NativeClipboard, and 
   assert.ok(bridge.some(name => name.endsWith("_nativeStart")))
   const unkernel = viewerJniExports("UnkernelV8Native", readFileSync(join(sourceDirectory, "UnkernelV8Native.kt"), "utf8"))
   assert.ok(unkernel.includes("Java_io_github_yet_1another_1ai_deskfleet_nativedesktop_UnkernelV8Native_nativeCreate"))
-  assert.ok(unkernel.includes("Java_io_github_yet_1another_1ai_deskfleet_nativedesktop_UnkernelV8Native_nativeExecGuestJson"))
+  assert.ok(unkernel.includes("Java_io_github_yet_1another_1ai_deskfleet_nativedesktop_UnkernelV8Native_nativeCall"))
+  assert.ok(unkernel.includes("Java_io_github_yet_1another_1ai_deskfleet_nativedesktop_UnkernelV8Native_nativeDestroy"))
 
   const exports = [...bridge, ...clipboard, ...unkernel].map((name, index) => ` ${index + 1}: 00000001 20 FUNC GLOBAL DEFAULT 12 ${name}`).join("\n")
   verifyAndroidJniExports(exports, [...bridge, ...clipboard, ...unkernel])

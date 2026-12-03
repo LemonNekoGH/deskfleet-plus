@@ -5,9 +5,10 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::disk;
-use crate::net::{NetCommand, NetEvent, NetRuntime};
-use crate::{VmConfigOwned, VmShared};
+use super::disk;
+use super::net::{NetCommand, NetEvent, NetRuntime};
+use super::VmShared;
+use crate::VmConfigOwned;
 
 #[cfg(target_vendor = "apple")]
 unsafe extern "C" {
@@ -46,9 +47,9 @@ fn host_stderr_log(msg: &str) {
 
 static V8_PLATFORM: OnceLock<v8::SharedRef<v8::Platform>> = OnceLock::new();
 
-const POLYFILL_JS: &str = include_str!("../assets/polyfill.js");
+const POLYFILL_JS: &str = include_str!("../../assets/polyfill.js");
 const UNKERNEL_CORE_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/unkernel-core.js"));
-const GUEST_BOOT_JS: &str = include_str!("../assets/guest-boot.js");
+const GUEST_BOOT_JS: &str = include_str!("../../assets/guest-boot.js");
 
 struct EngineCtx {
     start: Instant,

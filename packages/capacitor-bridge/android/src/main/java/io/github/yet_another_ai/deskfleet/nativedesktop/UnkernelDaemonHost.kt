@@ -12,110 +12,31 @@ import java.net.Inet4Address
 import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
 
-internal data class ShellResult(
-    val exitCode: Int,
-    val stdout: String,
-    val stderr: String,
-)
+internal data class ShellResult(val exitCode: Int, val stdout: String, val stderr: String)
 
 internal fun interface EmbeddedAssetOpener {
     fun open(assetName: String): InputStream?
 }
 
-/**
- * Abstraction over [UnkernelV8Native] so [UnkernelDaemonHost] can be unit-tested on the JVM.
- */
+/** 3-method abstraction over [UnkernelV8Native] for JVM unit tests. */
 internal interface UnkernelNativeRuntime {
-    fun create(
-        vmDir: String,
-        versionName: String,
-        fallbackMachineName: String,
-        physicalMemoryBytes: Long,
-        enableTrapHandler: Boolean,
-        guestImageBaseUrl: String?,
-        daemonReleaseBaseUrl: String?,
-        callbacks: UnkernelHostCallbacks,
-    ): Long
-
+    fun create(configJson: String, callbacks: UnkernelHostCallbacks): Long
+    fun call(handle: Long, method: String, paramsJson: String): String
     fun destroy(handle: Long)
-    fun isRunning(handle: Long): Boolean
-    fun stateJson(handle: Long): String
-    fun recentLogs(handle: Long): String
-    fun autoStartIfEnabled(handle: Long)
-    fun setEnabled(handle: Long, enabled: Boolean): String
-    fun start(handle: Long, interactive: Boolean): String
-    fun stop(handle: Long)
-    fun statusJson(handle: Long): String
-    fun prepareEnrollment(handle: Long, serverUrl: String, teamId: String): String
-    fun enroll(
-        handle: Long,
-        serverUrl: String,
-        machineId: String,
-        teamId: String,
-        token: String,
-        originId: String,
-    ): String
-
-    fun settings(handle: Long, argsJson: String): String
-    fun execGuestJson(handle: Long, command: String, timeoutSecs: Int): String
-    fun refreshCapabilities(handle: Long)
 }
 
 internal object JniUnkernelNativeRuntime : UnkernelNativeRuntime {
-    override fun create(
-        vmDir: String,
-        versionName: String,
-        fallbackMachineName: String,
-        physicalMemoryBytes: Long,
-        enableTrapHandler: Boolean,
-        guestImageBaseUrl: String?,
-        daemonReleaseBaseUrl: String?,
-        callbacks: UnkernelHostCallbacks,
-    ): Long = UnkernelV8Native.nativeCreate(
-        vmDir = vmDir,
-        versionName = versionName,
-        fallbackMachineName = fallbackMachineName,
-        physicalMemoryBytes = physicalMemoryBytes,
-        enableTrapHandler = enableTrapHandler,
-        guestImageBaseUrl = guestImageBaseUrl,
-        daemonReleaseBaseUrl = daemonReleaseBaseUrl,
-        callbacks = callbacks,
-    )
+    override fun create(configJson: String, callbacks: UnkernelHostCallbacks): Long =
+        UnkernelV8Native.nativeCreate(configJson, callbacks)
+
+    override fun call(handle: Long, method: String, paramsJson: String): String =
+        UnkernelV8Native.nativeCall(handle, method, paramsJson)
 
     override fun destroy(handle: Long) = UnkernelV8Native.nativeDestroy(handle)
-    override fun isRunning(handle: Long): Boolean = UnkernelV8Native.nativeIsRunning(handle)
-    override fun stateJson(handle: Long): String = UnkernelV8Native.nativeStateJson(handle)
-    override fun recentLogs(handle: Long): String = UnkernelV8Native.nativeRecentLogs(handle)
-    override fun autoStartIfEnabled(handle: Long) = UnkernelV8Native.nativeAutoStartIfEnabled(handle)
-    override fun setEnabled(handle: Long, enabled: Boolean): String = UnkernelV8Native.nativeSetEnabled(handle, enabled)
-    override fun start(handle: Long, interactive: Boolean): String = UnkernelV8Native.nativeStart(handle, interactive)
-    override fun stop(handle: Long) = UnkernelV8Native.nativeStop(handle)
-    override fun statusJson(handle: Long): String = UnkernelV8Native.nativeStatusJson(handle)
-    override fun prepareEnrollment(handle: Long, serverUrl: String, teamId: String): String =
-        UnkernelV8Native.nativePrepareEnrollment(handle, serverUrl, teamId)
-
-    override fun enroll(
-        handle: Long,
-        serverUrl: String,
-        machineId: String,
-        teamId: String,
-        token: String,
-        originId: String,
-    ): String = UnkernelV8Native.nativeEnroll(handle, serverUrl, machineId, teamId, token, originId)
-
-    override fun settings(handle: Long, argsJson: String): String =
-        UnkernelV8Native.nativeSettings(handle, argsJson)
-
-    override fun execGuestJson(handle: Long, command: String, timeoutSecs: Int): String =
-        UnkernelV8Native.nativeExecGuestJson(handle, command, timeoutSecs)
-
-    override fun refreshCapabilities(handle: Long) = UnkernelV8Native.nativeRefreshCapabilities(handle)
 }
 
 /**
  * Thin Android host shell over the shared Rust `UnkernelManager` (`libdeskfleet_unkernel_v8.so`).
- * All guest provisioning, download (via Takanawa), exec framing, and lifecycle state management
- * live in `packages/capacitor-bridge/unkernel-v8`.
  */
 internal class UnkernelDaemonHost internal constructor(
     filesDir: File,
@@ -134,47 +55,26 @@ internal class UnkernelDaemonHost internal constructor(
     private val stateListeners = CopyOnWriteArrayList<(String) -> Unit>()
 
     private val callbacks = object : UnkernelHostCallbacks {
-        override fun onLog(chunk: String) {
-            for (listener in logListeners) listener(chunk)
-        }
-
-        override fun onStateChanged(stateJson: String) {
-            for (listener in stateListeners) listener(stateJson)
-        }
-
-        override fun beforeVmStart(interactive: Boolean): String? {
-            return runCatching {
-                startKeepAliveService()
-                null
-            }.getOrElse { error ->
-                error.message ?: "Failed to start local daemon foreground service"
+        override fun onEvent(kind: String, payload: String) {
+            when (kind) {
+                "log" -> for (listener in logListeners) listener(payload)
+                "state" -> for (listener in stateListeners) listener(payload)
+                "vm_stopped" -> runCatching { stopKeepAliveService() }
             }
         }
 
-        override fun afterVmStop() {
-            runCatching { stopKeepAliveService() }
+        override fun onHostCall(op: String, arg: String): String? = when (op) {
+            "before_vm_start" -> runCatching { startKeepAliveService(); null }
+                .getOrElse { it.message ?: "Failed to start local daemon foreground service" }
+            "host_network" -> runCatching { hostNetworkProvider() }.getOrDefault("{}")
+            "daemon_env" -> JSONObject()
+                .put("DESKFLEET_ANDROID_SCRCPY_SERVER", GUEST_SCRCPY_PATH)
+                .put("DESKFLEET_ANDROID_SCRCPY_VERSION", SCRCPY_VERSION)
+                .toString()
+            "staged_files" -> stagedScrcpyFilesJson()
+            "apt_packages" -> JSONArray().put("adb").toString()
+            else -> null
         }
-
-        override fun resolveHostNetworkJson(): String = runCatching { hostNetworkProvider() }.getOrDefault("{}")
-
-        override fun extraDaemonEnvJson(): String = JSONObject()
-            .put("DESKFLEET_ANDROID_SCRCPY_SERVER", GUEST_SCRCPY_PATH)
-            .put("DESKFLEET_ANDROID_SCRCPY_VERSION", SCRCPY_VERSION)
-            .toString()
-
-        override fun stagedGuestFilesJson(): String {
-            val jarBytes = runCatching {
-                assetOpener.open(EMBEDDED_SCRCPY_ASSET)?.use { it.readBytes() }
-            }.getOrNull() ?: return "[]"
-            if (jarBytes.isEmpty()) return "[]"
-            val entry = JSONObject()
-                .put("guestPath", GUEST_SCRCPY_PATH)
-                .put("contentBase64", Base64.getEncoder().encodeToString(jarBytes))
-                .put("modeOctal", 0x1A4) // 0644
-            return JSONArray().put(entry).toString()
-        }
-
-        override fun extraAptPackagesJson(): String = JSONArray().put("adb").toString()
     }
 
     private val handle: Long
@@ -182,17 +82,30 @@ internal class UnkernelDaemonHost internal constructor(
     init {
         cleanupLegacyProotDirectories(filesDir, cacheDir)
         vmDir.mkdirs()
-        handle = runtime.create(
-            vmDir = vmDir.absolutePath,
-            versionName = versionName,
-            fallbackMachineName = fallbackMachineName,
-            physicalMemoryBytes = physicalMemoryBytes,
-            // Avoid V8 Wasm SIGSEGV trap-handler conflicts with Android ART's libsigchain.
-            enableTrapHandler = false,
-            guestImageBaseUrl = null,
-            daemonReleaseBaseUrl = null,
-            callbacks = callbacks,
-        )
+        // Avoid V8 Wasm SIGSEGV trap-handler conflicts with Android ART's libsigchain.
+        val configJson = JSONObject()
+            .put("vmDir", vmDir.absolutePath)
+            .put("versionName", versionName)
+            .put("fallbackMachineName", fallbackMachineName)
+            .put("physicalMemoryBytes", physicalMemoryBytes)
+            .put("enableTrapHandler", false)
+            .toString()
+        handle = runtime.create(configJson, callbacks)
+    }
+
+    private fun call(method: String, params: JSONObject = JSONObject()): String =
+        runtime.call(handle, method, params.toString())
+
+    private fun stagedScrcpyFilesJson(): String {
+        val bytes = runCatching { assetOpener.open(EMBEDDED_SCRCPY_ASSET)?.use { it.readBytes() } }
+            .getOrNull() ?: return "[]"
+        if (bytes.isEmpty()) return "[]"
+        return JSONArray().put(
+            JSONObject()
+                .put("guestPath", GUEST_SCRCPY_PATH)
+                .put("contentBase64", Base64.getEncoder().encodeToString(bytes))
+                .put("modeOctal", 0x1A4), // 0644
+        ).toString()
     }
 
     fun addLogListener(listener: (String) -> Unit): () -> Unit {
@@ -205,16 +118,20 @@ internal class UnkernelDaemonHost internal constructor(
         return { stateListeners.remove(listener) }
     }
 
-    fun isRunning(): Boolean = runtime.isRunning(handle)
-    fun stateJson(): String = runtime.stateJson(handle)
-    fun recentLogs(): String = runtime.recentLogs(handle)
-    fun autoStartIfEnabled() = runtime.autoStartIfEnabled(handle)
-    fun setEnabled(enabled: Boolean): String = runtime.setEnabled(handle, enabled)
-    fun start(interactive: Boolean): String = runtime.start(handle, interactive)
-    fun stop() = runtime.stop(handle)
-    fun statusJson(): String = runtime.statusJson(handle)
-    fun prepareEnrollment(serverUrl: String, teamId: String): String =
-        runtime.prepareEnrollment(handle, serverUrl, teamId)
+    fun isRunning(): Boolean = JSONObject(call("isRunning")).optBoolean("running", false)
+    fun stateJson(): String = call("state")
+    fun recentLogs(): String = JSONObject(call("recentLogs")).optString("logs", "")
+    fun autoStartIfEnabled() { call("autoStart") }
+    fun setEnabled(enabled: Boolean): String = call("setEnabled", JSONObject().put("enabled", enabled))
+    fun start(interactive: Boolean): String = call("start", JSONObject().put("interactive", interactive))
+    fun stop() { call("stop") }
+    fun statusJson(): String = call("status")
+    fun refreshCapabilities() { call("refreshCapabilities") }
+
+    fun prepareEnrollment(serverUrl: String, teamId: String): String = call(
+        "prepareEnrollment",
+        JSONObject().put("serverUrl", serverUrl).put("teamId", teamId),
+    )
 
     fun enroll(
         serverUrl: String,
@@ -222,16 +139,25 @@ internal class UnkernelDaemonHost internal constructor(
         teamId: String,
         token: String,
         originId: String,
-    ): String = runtime.enroll(handle, serverUrl, machineId, teamId, token, originId)
+    ): String = call(
+        "enroll",
+        JSONObject()
+            .put("serverUrl", serverUrl)
+            .put("machineId", machineId)
+            .put("teamId", teamId)
+            .put("token", token)
+            .put("originId", originId),
+    )
 
-    fun settings(args: List<String>): String {
-        val arr = JSONArray()
-        for (arg in args) arr.put(arg)
-        return runtime.settings(handle, arr.toString())
-    }
+    fun settings(args: List<String>): String = call(
+        "settings",
+        JSONObject().put("args", JSONArray(args)),
+    )
 
     fun execGuest(command: String, timeoutSecs: Int = 30): ShellResult {
-        val parsed = JSONObject(runtime.execGuestJson(handle, command, timeoutSecs))
+        val parsed = JSONObject(
+            call("execGuest", JSONObject().put("command", command).put("timeoutSecs", timeoutSecs)),
+        )
         return ShellResult(
             exitCode = parsed.optInt("exitCode", 1),
             stdout = parsed.optString("output", ""),
@@ -241,18 +167,11 @@ internal class UnkernelDaemonHost internal constructor(
 
     fun runAdb(vararg args: String): ShellResult {
         val quoted = args.joinToString(" ") { shellQuote(it) }
-        val command = if (quoted.isEmpty()) "/usr/bin/adb" else "/usr/bin/adb $quoted"
-        return execGuest(command, timeoutSecs = 30)
+        return execGuest(if (quoted.isEmpty()) "/usr/bin/adb" else "/usr/bin/adb $quoted", timeoutSecs = 30)
     }
 
-    fun isAdbAvailable(): Boolean {
-        if (!isRunning()) return false
-        return runCatching {
-            execGuest("test -x /usr/bin/adb", timeoutSecs = 10).exitCode == 0
-        }.getOrDefault(false)
-    }
-
-    fun refreshCapabilities() = runtime.refreshCapabilities(handle)
+    fun isAdbAvailable(): Boolean =
+        isRunning() && runCatching { execGuest("test -x /usr/bin/adb", timeoutSecs = 10).exitCode == 0 }.getOrDefault(false)
 
     companion object {
         const val VM_DIR_NAME = "unkernel"
@@ -263,30 +182,23 @@ internal class UnkernelDaemonHost internal constructor(
         @Volatile
         private var instance: UnkernelDaemonHost? = null
 
-        fun get(context: Context): UnkernelDaemonHost {
-            val existing = instance
-            if (existing != null) return existing
-            return synchronized(this) {
+        fun get(context: Context): UnkernelDaemonHost =
+            instance ?: synchronized(this) {
                 instance ?: createForContext(context.applicationContext).also { instance = it }
             }
-        }
 
         private fun createForContext(appContext: Context): UnkernelDaemonHost {
             val versionName = runCatching {
                 appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName
             }.getOrNull()?.takeIf { it.isNotBlank() } ?: "0.0.0"
-            val fallbackName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"
-            val totalMem = readPhysicalMemoryBytes(appContext)
             return UnkernelDaemonHost(
                 filesDir = appContext.filesDir,
                 cacheDir = appContext.cacheDir,
                 versionName = versionName,
-                fallbackMachineName = fallbackName,
-                physicalMemoryBytes = totalMem,
+                fallbackMachineName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android",
+                physicalMemoryBytes = readPhysicalMemoryBytes(appContext),
                 runtime = JniUnkernelNativeRuntime,
-                assetOpener = EmbeddedAssetOpener { name ->
-                    runCatching { appContext.assets.open(name) }.getOrNull()
-                },
+                assetOpener = EmbeddedAssetOpener { name -> runCatching { appContext.assets.open(name) }.getOrNull() },
                 startKeepAliveService = { LocalDaemonService.start(appContext) },
                 stopKeepAliveService = { LocalDaemonService.stop(appContext) },
                 hostNetworkProvider = { resolveAndroidHostNetworkJson(appContext) },
@@ -298,14 +210,13 @@ internal class UnkernelDaemonHost internal constructor(
             runCatching { File(cacheDir, "deskfleet-proot").takeIf { it.exists() }?.deleteRecursively() }
         }
 
-        internal fun shellQuote(value: String): String =
-            "'" + value.replace("'", "'\"'\"'") + "'"
+        internal fun shellQuote(value: String): String = "'" + value.replace("'", "'\"'\"'") + "'"
 
         private fun readPhysicalMemoryBytes(context: Context): Long {
-            val am = context.getSystemService(ActivityManager::class.java) ?: return 4L * 1024L * 1024L * 1024L
+            val am = context.getSystemService(ActivityManager::class.java) ?: return 4L shl 30
             val info = ActivityManager.MemoryInfo()
             am.getMemoryInfo(info)
-            return info.totalMem.takeIf { it > 0L } ?: (4L * 1024L * 1024L * 1024L)
+            return info.totalMem.takeIf { it > 0L } ?: (4L shl 30)
         }
 
         private fun resolveAndroidHostNetworkJson(context: Context): String {
@@ -315,21 +226,16 @@ internal class UnkernelDaemonHost internal constructor(
             val seen = LinkedHashSet<String>()
             link?.dnsServers?.forEach { addr ->
                 if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress && !addr.isAnyLocalAddress) {
-                    val host = addr.hostAddress
-                    if (!host.isNullOrBlank() && seen.add(host)) {
-                        dnsArray.put(host)
-                    }
+                    addr.hostAddress?.takeIf { it.isNotBlank() && seen.add(it) }?.let(dnsArray::put)
                 }
             }
             val payload = JSONObject().put("dns", dnsArray)
             val proxy = link?.httpProxy
             val host = proxy?.host?.trim().orEmpty()
-            val lower = host.lowercase()
-            if (host.isNotEmpty() && lower !in setOf("localhost", "127.0.0.1", "::1", "0.0.0.0")) {
+            if (host.isNotEmpty() && host.lowercase() !in setOf("localhost", "127.0.0.1", "::1", "0.0.0.0")) {
                 val port = proxy?.port ?: -1
                 val url = if (port > 0) "http://$host:$port" else "http://$host"
-                payload.put("httpProxy", url)
-                payload.put("httpsProxy", url)
+                payload.put("httpProxy", url).put("httpsProxy", url)
             }
             return payload.toString()
         }

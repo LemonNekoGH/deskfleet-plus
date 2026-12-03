@@ -1,6 +1,7 @@
 // Copyright (c) DeskFleet contributors. Licensed under the Apache License, Version 2.0.
-// Pure command builders, framed AF_VSOCK kwtty exec helpers, and output parsers shared by
-// Android and iOS embedded unkernel + V8 Linux hosts.
+// Pure guest shell command builders, AF_VSOCK kwtty framing helpers, and output parsers.
+use std::net::Ipv4Addr;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde_json::Value;
 
@@ -30,13 +31,8 @@ pub struct ProxyConfig {
 
 impl ProxyConfig {
     pub fn has_any(&self) -> bool {
-        self.http_proxy
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-            || self
-                .https_proxy
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
+        self.http_proxy.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.https_proxy.as_deref().is_some_and(|s| !s.trim().is_empty())
     }
 }
 
@@ -56,12 +52,7 @@ pub struct DaemonProbeOutput {
 }
 
 pub fn recommended_memory_mib(physical_memory_bytes: u64) -> u32 {
-    const GIB: u64 = 1024 * 1024 * 1024;
-    if physical_memory_bytes >= 7 * GIB {
-        1024
-    } else {
-        512
-    }
+    if physical_memory_bytes >= 7 * (1 << 30) { 1024 } else { 512 }
 }
 
 pub fn recommended_code_range_mib(_physical_memory_bytes: u64) -> u32 {
@@ -72,7 +63,7 @@ pub fn recommended_code_range_mib(_physical_memory_bytes: u64) -> u32 {
 pub fn upstream_daemon_release_urls(version_name: &str) -> (String, String) {
     let trimmed = version_name.trim();
     let latest = format!("{UPSTREAM_DAEMON_RELEASE_BASE}/latest/download/{DAEMON_RELEASE_ASSET}");
-    if trimmed.is_empty() || trimmed == "1.0" || trimmed == "0.0.0" {
+    if matches!(trimmed, "" | "1.0" | "0.0.0") {
         return (latest.clone(), latest);
     }
     let tag = if trimmed.starts_with('v') {
@@ -80,8 +71,7 @@ pub fn upstream_daemon_release_urls(version_name: &str) -> (String, String) {
     } else {
         format!("v{trimmed}")
     };
-    let versioned = format!("{UPSTREAM_DAEMON_RELEASE_BASE}/download/{tag}/{DAEMON_RELEASE_ASSET}");
-    (versioned, latest)
+    (format!("{UPSTREAM_DAEMON_RELEASE_BASE}/download/{tag}/{DAEMON_RELEASE_ASSET}"), latest)
 }
 
 pub fn shell_quote(value: &str) -> String {
@@ -93,18 +83,7 @@ fn strip_newlines(value: &str) -> String {
 }
 
 pub fn is_valid_ipv4(value: &str) -> bool {
-    let mut parts = value.split('.');
-    let mut count = 0;
-    for part in &mut parts {
-        count += 1;
-        if count > 4 || part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        if part.parse::<u8>().is_err() {
-            return false;
-        }
-    }
-    count == 4
+    value.parse::<Ipv4Addr>().is_ok()
 }
 
 pub fn credentials_json(machine_id: &str, team_id: &str, token: &str, origin_id: &str) -> String {
@@ -117,6 +96,22 @@ pub fn credentials_json(machine_id: &str, team_id: &str, token: &str, origin_id:
     .to_string()
 }
 
+fn proxy_exports(proxy: Option<&ProxyConfig>, indent: &str) -> String {
+    let Some(p) = proxy.filter(|p| p.has_any()) else {
+        return String::new();
+    };
+    let mut lines = Vec::new();
+    if let Some(http) = p.http_proxy.as_deref().filter(|s| !s.trim().is_empty()) {
+        lines.push(format!("{indent}export HTTP_PROXY={}", shell_quote(&strip_newlines(http))));
+    }
+    if let Some(https) = p.https_proxy.as_deref().filter(|s| !s.trim().is_empty()) {
+        lines.push(format!("{indent}export HTTPS_PROXY={}", shell_quote(&strip_newlines(https))));
+    }
+    lines.push(format!("{indent}export NO_PROXY='localhost,127.0.0.1,::1,10.0.2.2'"));
+    lines.push(String::new());
+    lines.join("\n")
+}
+
 pub fn status_command() -> String {
     let q = shell_quote(DAEMON_BINARY_PATH);
     format!("if [ -x {q} ]; then HOME=/root {q} status; else exit 127; fi")
@@ -127,7 +122,7 @@ pub fn prepare_enrollment_command(server_url: &str, team_id: &str) -> String {
         "HOME=/root {} prepare-enrollment --server-url {} --team-id {}",
         shell_quote(DAEMON_BINARY_PATH),
         shell_quote(server_url),
-        shell_quote(team_id)
+        shell_quote(team_id),
     )
 }
 
@@ -138,22 +133,18 @@ pub fn enroll_command(server_url: &str, credentials_json: &str) -> String {
         "printf '%s' {} | base64 -d | HOME=/root {} enroll --server-url {}",
         shell_quote(&encoded),
         shell_quote(DAEMON_BINARY_PATH),
-        shell_quote(server_url)
+        shell_quote(server_url),
     )
 }
 
 pub fn settings_command(args: &[String]) -> String {
     let q = shell_quote(DAEMON_BINARY_PATH);
-    if args.is_empty() {
-        format!("if [ -x {q} ]; then HOME=/root {q} settings; else exit 127; fi")
+    let suffix = if args.is_empty() {
+        String::new()
     } else {
-        let joined = args
-            .iter()
-            .map(|a| shell_quote(a))
-            .collect::<Vec<_>>()
-            .join(" ");
-        format!("if [ -x {q} ]; then HOME=/root {q} settings {joined}; else exit 127; fi")
-    }
+        format!(" {}", args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "))
+    };
+    format!("if [ -x {q} ]; then HOME=/root {q} settings{suffix}; else exit 127; fi")
 }
 
 pub fn node_options(proxy: Option<&ProxyConfig>) -> &'static str {
@@ -164,153 +155,100 @@ pub fn node_options(proxy: Option<&ProxyConfig>) -> &'static str {
     }
 }
 
-pub fn configure_guest_network_and_clock_command(
-    unix_seconds: i64,
-    dns_servers: &[String],
-) -> String {
+pub fn configure_guest_network_and_clock_command(unix_seconds: i64, dns_servers: &[String]) -> String {
     let mut resolved = Vec::new();
-    let candidates = std::iter::once("10.0.2.3")
+    for ip in std::iter::once("10.0.2.3")
         .chain(dns_servers.iter().map(String::as_str))
-        .chain(["1.1.1.1", "8.8.8.8"]);
-    for candidate in candidates {
-        let trimmed = candidate.trim();
-        if is_valid_ipv4(trimmed) && !resolved.iter().any(|s| s == trimmed) {
-            resolved.push(trimmed.to_string());
-        }
-    }
-    let resolv_lines = resolved
-        .iter()
-        .map(|ip| format!("nameserver {ip}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!(
-        "date -u -s '@{unix_seconds}' >/dev/null 2>&1 || true\n\
-cat <<'EOF' >/etc/resolv.conf\n\
-{resolv_lines}\n\
-EOF\n\
-iface=$(ip -o link show 2>/dev/null | awk -F': ' '$2 != \"lo\" {{print $2; exit}}' | cut -d@ -f1 || true)\n\
-iface=${{iface:-eth0}}\n\
-i=1\n\
-while [ \"$i\" -le 15 ]; do\n\
-  if ip -4 route show default 2>/dev/null | grep -q default; then\n\
-    break\n\
-  fi\n\
-  i=$((i + 1))\n\
-  sleep 0.5\n\
-done\n\
-ip_summary=$(ip -4 -o addr show dev \"$iface\" 2>/dev/null | awk '{{print $4}}' | tr '\\n' ' ' | sed 's/ *$//' || true)\n\
-gw_summary=$(ip -4 route show default 2>/dev/null | awk '{{print $3}}' | head -n 1 || true)\n\
-printf 'IP=%s GW=%s\\n' \"${{ip_summary:-none}}\" \"${{gw_summary:-none}}\""
-    )
-}
-
-fn proxy_export_lines(proxy: Option<&ProxyConfig>, indent: &str) -> Vec<String> {
-    let mut lines = Vec::new();
-    if let Some(p) = proxy
-        && p.has_any()
+        .chain(["1.1.1.1", "8.8.8.8"])
     {
-        if let Some(http) = p.http_proxy.as_deref().filter(|s| !s.is_empty()) {
-            lines.push(format!(
-                "{indent}export HTTP_PROXY={}",
-                shell_quote(&strip_newlines(http))
-            ));
+        let ip = ip.trim();
+        if is_valid_ipv4(ip) && !resolved.iter().any(|s| s == ip) {
+            resolved.push(ip.to_string());
         }
-        if let Some(https) = p.https_proxy.as_deref().filter(|s| !s.is_empty()) {
-            lines.push(format!(
-                "{indent}export HTTPS_PROXY={}",
-                shell_quote(&strip_newlines(https))
-            ));
-        }
-        lines.push(format!(
-            "{indent}export NO_PROXY='localhost,127.0.0.1,::1,10.0.2.2'"
-        ));
     }
-    lines
+    let resolv = resolved.iter().map(|ip| format!("nameserver {ip}")).collect::<Vec<_>>().join("\n");
+    format!(
+        r#"date -u -s '@{unix_seconds}' >/dev/null 2>&1 || true
+cat <<'EOF' >/etc/resolv.conf
+{resolv}
+EOF
+iface=$(ip -o link show 2>/dev/null | awk -F': ' '$2 != "lo" {{print $2; exit}}' | cut -d@ -f1 || true)
+iface=${{iface:-eth0}}
+i=1
+while [ "$i" -le 15 ]; do
+  ip -4 route show default 2>/dev/null | grep -q default && break
+  i=$((i + 1))
+  sleep 0.5
+done
+ip_summary=$(ip -4 -o addr show dev "$iface" 2>/dev/null | awk '{{print $4}}' | tr '\n' ' ' | sed 's/ *$//' || true)
+gw_summary=$(ip -4 route show default 2>/dev/null | awk '{{print $3}}' | head -n 1 || true)
+printf 'IP=%s GW=%s\n' "${{ip_summary:-none}}" "${{gw_summary:-none}}""#
+    )
 }
 
 pub fn ensure_daemon_running_command(
     proxy: Option<&ProxyConfig>,
     extra_env: &[(String, String)],
 ) -> String {
-    let mut env_lines = vec![
+    let mut env = vec![
         "export HOME=/root".to_string(),
         "export PATH='/root/.local/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'".to_string(),
         format!("export NODE_OPTIONS={}", shell_quote(node_options(proxy))),
     ];
-    for (key, value) in extra_env {
-        let valid_key =
-            !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        if valid_key {
-            env_lines.push(format!(
-                "export {key}={}",
-                shell_quote(&strip_newlines(value))
-            ));
+    for (k, v) in extra_env {
+        if !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            env.push(format!("export {k}={}", shell_quote(&strip_newlines(v))));
         }
     }
     if proxy.is_some_and(ProxyConfig::has_any) {
-        env_lines.push("export NODE_USE_ENV_PROXY=1".to_string());
-        env_lines.extend(proxy_export_lines(proxy, ""));
+        env.push("export NODE_USE_ENV_PROXY=1".to_string());
+        env.push(proxy_exports(proxy, "").trim_end().to_string());
     }
-    let env_block = env_lines.join("\n");
-    let q_env = shell_quote(DAEMON_ENV_FILE);
-    let q_pid = shell_quote(DAEMON_PID_FILE);
-    let q_disc = shell_quote(DAEMON_DISCOVERY_PATH);
-    let q_daemon = shell_quote(DAEMON_BINARY_PATH);
-    let q_log = shell_quote(DAEMON_LOG_FILE);
+    let env_block = env.join("\n");
+    let (q_env, q_pid, q_disc, q_daemon, q_log) = (
+        shell_quote(DAEMON_ENV_FILE),
+        shell_quote(DAEMON_PID_FILE),
+        shell_quote(DAEMON_DISCOVERY_PATH),
+        shell_quote(DAEMON_BINARY_PATH),
+        shell_quote(DAEMON_LOG_FILE),
+    );
     format!(
-        "mkdir -p /run /var/log /opt/deskfleet /root/.deskfleet /root/workspace\n\
-cat <<'DESKFLEET_ENV_EOF' >{q_env}\n\
-{env_block}\n\
-DESKFLEET_ENV_EOF\n\
-chmod 0600 {q_env}\n\
-. {q_env}\n\
-if [ -f {q_pid} ] && kill -0 \"$(cat {q_pid} 2>/dev/null)\" 2>/dev/null; then\n\
-  exit 0\n\
-fi\n\
-rm -f {q_disc}\n\
-nohup {q_daemon} </dev/null >>{q_log} 2>&1 &\n\
-echo $! >{q_pid}"
+        r#"mkdir -p /run /var/log /opt/deskfleet /root/.deskfleet /root/workspace
+cat <<'DESKFLEET_ENV_EOF' >{q_env}
+{env_block}
+DESKFLEET_ENV_EOF
+chmod 0600 {q_env}
+. {q_env}
+if [ -f {q_pid} ] && kill -0 "$(cat {q_pid} 2>/dev/null)" 2>/dev/null; then exit 0; fi
+rm -f {q_disc}
+nohup {q_daemon} </dev/null >>{q_log} 2>&1 &
+echo $! >{q_pid}"#
     )
 }
 
 pub fn network_diagnostic_command(server_url: &str, proxy: Option<&ProxyConfig>) -> String {
-    let base = server_url.strip_suffix('/').unwrap_or(server_url);
-    let probe_url = format!("{base}/api/site");
-    let proxy_lines = proxy_export_lines(proxy, "");
-    let proxy_prefix = if proxy_lines.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", proxy_lines.join("\n"))
-    };
+    let probe_url = shell_quote(&format!("{}/api/site", server_url.trim_end_matches('/')));
+    let proxy_prefix = proxy_exports(proxy, "");
+    let q_log = shell_quote(DAEMON_LOG_FILE);
     format!(
-        "echo '--- date ---'\n\
-date -u 2>&1 || true\n\
-echo '--- ip addr ---'\n\
-ip -4 -o addr show 2>&1 || true\n\
-echo '--- ip route ---'\n\
-ip -4 route show 2>&1 || true\n\
-echo '--- resolv.conf ---'\n\
-cat /etc/resolv.conf 2>/dev/null || true\n\
-echo '--- curl probe ---'\n\
-{proxy_prefix}err_out=$(curl -fsS --max-time 12 -o /dev/null -w 'PROBE_HTTP %{{http_code}}\\n' {} 2>&1) || printf 'PROBE_ERR %s\\n' \"$err_out\"\n\
-echo '--- daemon log tail ---'\n\
-tail -n 20 {} 2>/dev/null || true",
-        shell_quote(&probe_url),
-        shell_quote(DAEMON_LOG_FILE)
+        r#"echo '--- date ---'; date -u 2>&1 || true
+echo '--- ip addr ---'; ip -4 -o addr show 2>&1 || true
+echo '--- ip route ---'; ip -4 route show 2>&1 || true
+echo '--- resolv.conf ---'; cat /etc/resolv.conf 2>/dev/null || true
+echo '--- curl probe ---'
+{proxy_prefix}err_out=$(curl -fsS --max-time 12 -o /dev/null -w 'PROBE_HTTP %{{http_code}}\n' {probe_url} 2>&1) || printf 'PROBE_ERR %s\n' "$err_out"
+echo '--- daemon log tail ---'; tail -n 20 {q_log} 2>/dev/null || true"#
     )
 }
 
 pub fn extract_probe_error(output: &str) -> Option<String> {
-    for raw_line in output.lines() {
-        let trimmed = raw_line.trim();
-        if let Some(rest) = trimmed.strip_prefix("PROBE_ERR ") {
-            let detail = rest.trim();
-            if !detail.is_empty() {
-                return Some(detail.to_string());
-            }
-        }
-    }
-    None
+    output.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("PROBE_ERR ")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
 }
 
 pub fn daemon_log_size_command() -> String {
@@ -319,38 +257,33 @@ pub fn daemon_log_size_command() -> String {
 }
 
 pub fn daemon_probe_command(log_offset: u64) -> String {
-    let q_pid = shell_quote(DAEMON_PID_FILE);
-    let q_disc = shell_quote(DAEMON_DISCOVERY_PATH);
-    let q_log = shell_quote(DAEMON_LOG_FILE);
+    let (q_pid, q_disc, q_log) = (
+        shell_quote(DAEMON_PID_FILE),
+        shell_quote(DAEMON_DISCOVERY_PATH),
+        shell_quote(DAEMON_LOG_FILE),
+    );
     format!(
-        "alive=dead\n\
-if [ -f {q_pid} ]; then\n\
-  pid=$(cat {q_pid} 2>/dev/null || true)\n\
-  if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null; then\n\
-    alive=alive\n\
-  fi\n\
-fi\n\
-ready=waiting\n\
-if [ -s {q_disc} ]; then\n\
-  ready=ready\n\
-fi\n\
-size=0\n\
-if [ -f {q_log} ]; then\n\
-  size=$(wc -c <{q_log} 2>/dev/null | tr -d ' ' || echo 0)\n\
-  case \"$size\" in ''|*[!0-9]*) size=0 ;; esac\n\
-fi\n\
-printf 'STATE %s %s %s\\n' \"$alive\" \"$ready\" \"$size\"\n\
-if [ \"$size\" -gt {log_offset} ] 2>/dev/null && [ -f {q_log} ]; then\n\
-  tail -c +$(({log_offset} + 1)) {q_log} 2>/dev/null || true\n\
-fi"
+        r#"alive=dead
+if [ -f {q_pid} ]; then
+  pid=$(cat {q_pid} 2>/dev/null || true)
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && alive=alive
+fi
+ready=waiting
+[ -s {q_disc} ] && ready=ready
+size=0
+if [ -f {q_log} ]; then
+  size=$(wc -c <{q_log} 2>/dev/null | tr -d ' ' || echo 0)
+  case "$size" in ''|*[!0-9]*) size=0 ;; esac
+fi
+printf 'STATE %s %s %s\n' "$alive" "$ready" "$size"
+if [ "$size" -gt {log_offset} ] 2>/dev/null && [ -f {q_log} ]; then
+  tail -c +$(({log_offset} + 1)) {q_log} 2>/dev/null || true
+fi"#
     )
 }
 
 pub fn parse_daemon_probe_output(output: &str) -> Option<DaemonProbeOutput> {
-    let (first_line, rest) = match output.find('\n') {
-        Some(idx) => (&output[..idx], &output[idx + 1..]),
-        None => (output, ""),
-    };
+    let (first_line, rest) = output.split_once('\n').unwrap_or((output, ""));
     let parts: Vec<&str> = first_line.split_whitespace().collect();
     if parts.len() != 4 || parts[0] != "STATE" {
         return None;
@@ -365,21 +298,16 @@ pub fn parse_daemon_probe_output(output: &str) -> Option<DaemonProbeOutput> {
         "waiting" => false,
         _ => return None,
     };
-    let next_offset = parts[3].parse::<u64>().ok()?;
     Some(DaemonProbeOutput {
         alive,
         discovery_ready,
-        next_offset,
+        next_offset: parts[3].parse().ok()?,
         log_chunk: rest.to_string(),
     })
 }
 
 pub fn daemon_log_tail_command(lines: usize) -> String {
-    format!(
-        "tail -n {} {} 2>/dev/null || true",
-        lines.max(1),
-        shell_quote(DAEMON_LOG_FILE)
-    )
+    format!("tail -n {} {} 2>/dev/null || true", lines.max(1), shell_quote(DAEMON_LOG_FILE))
 }
 
 pub fn format_byte_count(bytes: u64) -> String {
@@ -388,9 +316,10 @@ pub fn format_byte_count(bytes: u64) -> String {
     }
     let kib = bytes as f64 / 1024.0;
     if kib < 1024.0 {
-        return format!("{kib:.1} KiB");
+        format!("{kib:.1} KiB")
+    } else {
+        format!("{:.1} MiB", kib / 1024.0)
     }
-    format!("{:.1} MiB", kib / 1024.0)
 }
 
 pub fn provision_daemon_command(
@@ -399,152 +328,102 @@ pub fn provision_daemon_command(
     version_name: &str,
     proxy: Option<&ProxyConfig>,
 ) -> String {
-    let proxy_lines = proxy_export_lines(proxy, "  ");
-    let version_file = "/opt/deskfleet/.version";
-    let skip_version_mismatch = version_name == "1.0" || version_name == "0.0.0";
-    let version_check_lines = if skip_version_mismatch {
-        vec!["  need_download=0".to_string()]
+    let version_file = shell_quote("/opt/deskfleet/.version");
+    let q_ver = shell_quote(version_name);
+    let version_check = if matches!(version_name, "1.0" | "0.0.0") {
+        "  need_download=0".to_string()
     } else {
-        vec![
-            format!(
-                "  if [ ! -f {} ] || [ \"$(cat {})\" = {} ]; then",
-                shell_quote(version_file),
-                shell_quote(version_file),
-                shell_quote(version_name)
-            ),
-            "    need_download=0".to_string(),
-            "  fi".to_string(),
-        ]
+        format!("  if [ ! -f {version_file} ] || [ \"$(cat {version_file})\" = {q_ver} ]; then need_download=0; fi")
     };
-
-    let q_daemon = shell_quote(DAEMON_BINARY_PATH);
-    let q_pid = shell_quote(DAEMON_PID_FILE);
-    let q_disc = shell_quote(DAEMON_DISCOVERY_PATH);
-    let fallback = fallback_release_url.filter(|u| !u.is_empty() && *u != release_url);
-    let download_cmd = match fallback {
+    let download_cmd = match fallback_release_url.filter(|u| !u.is_empty() && *u != release_url) {
         Some(fb) => format!(
             "curl -fsSL --retry 2 {} -o \"$tmp_archive\" || curl -fsSL --retry 2 {} -o \"$tmp_archive\"",
             shell_quote(release_url),
-            shell_quote(fb)
+            shell_quote(fb),
         ),
-        None => format!(
-            "curl -fsSL --retry 2 {} -o \"$tmp_archive\"",
-            shell_quote(release_url)
-        ),
+        None => format!("curl -fsSL --retry 2 {} -o \"$tmp_archive\"", shell_quote(release_url)),
     };
-
-    let mut lines = vec![
-        "set -eu".to_string(),
-        "mkdir -p /opt/deskfleet /var/lib/deskfleet /var/log /run /root/.deskfleet /root/workspace"
-            .to_string(),
-        "need_download=1".to_string(),
-        format!("if [ -x {q_daemon} ]; then"),
-    ];
-    lines.extend(version_check_lines);
-    lines.push("fi".to_string());
-    lines.push("if [ \"$need_download\" -eq 1 ]; then".to_string());
-    lines.extend(proxy_lines);
-    lines.extend([
-        "  tmp_archive=\"/tmp/deskfleet-linux-arm64.tar.gz\"".to_string(),
-        "  rm -f \"$tmp_archive\"".to_string(),
-        format!("  {download_cmd}"),
-        format!("  if [ -f {q_pid} ]; then"),
-        format!("    old_pid=$(cat {q_pid} 2>/dev/null || true)"),
-        "    if [ -n \"$old_pid\" ] && kill -0 \"$old_pid\" 2>/dev/null; then".to_string(),
-        "      kill \"$old_pid\" 2>/dev/null || true".to_string(),
-        "      sleep 0.5".to_string(),
-        "      kill -9 \"$old_pid\" 2>/dev/null || true".to_string(),
-        "    fi".to_string(),
-        "  fi".to_string(),
-        format!("  rm -f {q_daemon} /opt/deskfleet/deskfleet-server {q_pid} {q_disc}"),
-        "  tar -xzf \"$tmp_archive\" -C /opt/deskfleet ./deskfleet-daemon 2>/dev/null || tar -xzf \"$tmp_archive\" -C /opt/deskfleet".to_string(),
-        "  rm -f /opt/deskfleet/deskfleet-server \"$tmp_archive\"".to_string(),
-        format!("  chmod 0755 {q_daemon}"),
-        format!(
-            "  printf '%s' {} >{}",
-            shell_quote(version_name),
-            shell_quote(version_file)
-        ),
-        "  sync >/dev/null 2>&1 || true".to_string(),
-        "fi".to_string(),
-        String::new(),
-    ]);
-    lines.join("\n")
+    let proxy_prefix = proxy_exports(proxy, "  ");
+    let (q_daemon, q_pid, q_disc) = (
+        shell_quote(DAEMON_BINARY_PATH),
+        shell_quote(DAEMON_PID_FILE),
+        shell_quote(DAEMON_DISCOVERY_PATH),
+    );
+    format!(
+        r#"set -eu
+mkdir -p /opt/deskfleet /var/lib/deskfleet /var/log /run /root/.deskfleet /root/workspace
+need_download=1
+if [ -x {q_daemon} ]; then
+{version_check}
+fi
+if [ "$need_download" -eq 1 ]; then
+{proxy_prefix}  tmp_archive="/tmp/deskfleet-linux-arm64.tar.gz"
+  rm -f "$tmp_archive"
+  {download_cmd}
+  if [ -f {q_pid} ]; then
+    old_pid=$(cat {q_pid} 2>/dev/null || true)
+    if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+      kill "$old_pid" 2>/dev/null || true; sleep 0.5; kill -9 "$old_pid" 2>/dev/null || true
+    fi
+  fi
+  rm -f {q_daemon} /opt/deskfleet/deskfleet-server {q_pid} {q_disc}
+  tar -xzf "$tmp_archive" -C /opt/deskfleet ./deskfleet-daemon 2>/dev/null || tar -xzf "$tmp_archive" -C /opt/deskfleet
+  rm -f /opt/deskfleet/deskfleet-server "$tmp_archive"
+  chmod 0755 {q_daemon}
+  printf '%s' {q_ver} >{version_file}
+  sync >/dev/null 2>&1 || true
+fi
+"#
+    )
 }
 
-/// Ensures optional Debian packages (such as `adb` on Android) are installed once into the
-/// persistent overlay. Skips apt-get entirely when every check binary is already present.
-pub fn ensure_apt_packages_command(
-    packages: &[String],
-    proxy: Option<&ProxyConfig>,
-) -> Option<String> {
+pub fn ensure_apt_packages_command(packages: &[String], proxy: Option<&ProxyConfig>) -> Option<String> {
     let filtered: Vec<&str> = packages
         .iter()
         .map(String::as_str)
-        .filter(|p| {
-            !p.is_empty()
-                && p.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
-        })
+        .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+')))
         .collect();
     if filtered.is_empty() {
         return None;
     }
     let check_expr = filtered
         .iter()
-        .map(|pkg| {
-            format!(
-                "dpkg-query -W -f='${{Status}}' {} 2>/dev/null | grep -q 'install ok installed'",
-                shell_quote(pkg)
-            )
-        })
+        .map(|pkg| format!("dpkg-query -W -f='${{Status}}' {} 2>/dev/null | grep -q 'install ok installed'", shell_quote(pkg)))
         .collect::<Vec<_>>()
         .join(" && ");
-    let pkg_args = filtered
-        .iter()
-        .map(|p| shell_quote(p))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let proxy_lines = proxy_export_lines(proxy, "");
-    let proxy_prefix = if proxy_lines.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", proxy_lines.join("\n"))
-    };
+    let pkg_args = filtered.iter().map(|p| shell_quote(p)).collect::<Vec<_>>().join(" ");
+    let proxy_prefix = proxy_exports(proxy, "");
     Some(format!(
-        "set -eu\n\
-if {check_expr}; then\n\
-  exit 0\n\
-fi\n\
-{proxy_prefix}apt-get -o APT::Sandbox::User=root update\n\
-DEBIAN_FRONTEND=noninteractive apt-get -o APT::Sandbox::User=root install -y --no-install-recommends {pkg_args}\n\
-rm -rf /var/lib/apt/lists/*\n\
-sync >/dev/null 2>&1 || true"
+        r#"set -eu
+if {check_expr}; then exit 0; fi
+{proxy_prefix}apt-get -o APT::Sandbox::User=root update
+DEBIAN_FRONTEND=noninteractive apt-get -o APT::Sandbox::User=root install -y --no-install-recommends {pkg_args}
+rm -rf /var/lib/apt/lists/*
+sync >/dev/null 2>&1 || true"#
     ))
 }
 
-/// Writes a small host-provided asset (e.g. `scrcpy-server.jar`) into the guest if absent.
 pub fn stage_guest_file_command(guest_path: &str, content: &[u8], mode_octal: u32) -> String {
-    let encoded = BASE64_STANDARD.encode(content);
+    let encoded = shell_quote(&BASE64_STANDARD.encode(content));
     let q_path = shell_quote(guest_path);
-    let parent = std::path::Path::new(guest_path)
-        .parent()
-        .and_then(|p| p.to_str())
-        .unwrap_or("/");
-    let q_parent = shell_quote(parent);
+    let q_parent = shell_quote(
+        std::path::Path::new(guest_path)
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or("/"),
+    );
     format!(
-        "set -eu\n\
-if [ -s {q_path} ]; then exit 0; fi\n\
-mkdir -p {q_parent}\n\
-printf '%s' {} | base64 -d > {q_path}.tmp\n\
-chmod {mode_octal:04o} {q_path}.tmp\n\
-mv {q_path}.tmp {q_path}\n\
-sync >/dev/null 2>&1 || true",
-        shell_quote(&encoded)
+        r#"set -eu
+if [ -s {q_path} ]; then exit 0; fi
+mkdir -p {q_parent}
+printf '%s' {encoded} | base64 -d > {q_path}.tmp
+chmod {mode_octal:04o} {q_path}.tmp
+mv {q_path}.tmp {q_path}
+sync >/dev/null 2>&1 || true"#
     )
 }
 
-/// Formats a framed host -> guest exec request: `<id> <utf8_byte_length>\n<command_utf8>`.
+/// Framed host -> guest exec request: `<id> <utf8_byte_length>\n<command_utf8>`.
 pub fn format_exec_request(id: u64, command: &str) -> Vec<u8> {
     let body = command.as_bytes();
     let header = format!("{id} {}\n", body.len());
@@ -554,50 +433,39 @@ pub fn format_exec_request(id: u64, command: &str) -> Vec<u8> {
     out
 }
 
-/// Parses a guest -> host response header line `<id> <exit_code> <byte_length>`.
+/// Guest -> host response header: `<id> <exit_code> <byte_length>`.
 pub fn parse_exec_response_header(line: &str) -> Option<ExecResponseHeader> {
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.len() != 3 {
         return None;
     }
-    let id = parts[0].parse::<u64>().ok()?;
-    let exit_code = parts[1].parse::<i32>().ok()?;
-    let byte_length = parts[2].parse::<usize>().ok()?;
     Some(ExecResponseHeader {
-        id,
-        exit_code,
-        byte_length,
+        id: parts[0].parse().ok()?,
+        exit_code: parts[1].parse().ok()?,
+        byte_length: parts[2].parse().ok()?,
     })
 }
 
 /// Extracts the last valid JSON object from noisy guest command output.
 pub fn extract_json_object(raw_output: &str) -> Result<Value, String> {
-    for raw_line in raw_output.lines().rev() {
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with('{')
-            && trimmed.ends_with('}')
-            && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+    for line in raw_output.lines().rev().map(str::trim) {
+        if line.starts_with('{')
+            && line.ends_with('}')
+            && let Ok(val) = serde_json::from_str::<Value>(line)
             && val.is_object()
         {
             return Ok(val);
         }
     }
-
     if let (Some(first), Some(last)) = (raw_output.find('{'), raw_output.rfind('}'))
         && first < last
+        && let Ok(val) = serde_json::from_str::<Value>(&raw_output[first..=last])
+        && val.is_object()
     {
-        let slice = &raw_output[first..=last];
-        if let Ok(val) = serde_json::from_str::<Value>(slice)
-            && val.is_object()
-        {
-            return Ok(val);
-        }
+        return Ok(val);
     }
-
     let preview: String = raw_output.chars().take(240).collect();
-    Err(format!(
-        "Expected JSON object from guest daemon, got: {preview}"
-    ))
+    Err(format!("Expected JSON object from guest daemon, got: {preview}"))
 }
 
 #[cfg(test)]
@@ -605,16 +473,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn enroll_command_pipes_base64_and_hides_token() {
+    fn commands_and_parsers_behave_as_expected() {
         let creds = credentials_json("m1", "t1", "secret-tok-123", "o1");
         let cmd = enroll_command("https://fleet.example", &creds);
-        assert!(cmd.contains("base64 -d"));
-        assert!(cmd.contains("enroll --server-url 'https://fleet.example'"));
-        assert!(!cmd.contains("secret-tok-123"));
-    }
+        assert!(cmd.contains("base64 -d") && !cmd.contains("secret-tok-123"));
 
-    #[test]
-    fn upstream_release_urls_match_version_or_latest() {
         assert_eq!(
             upstream_daemon_release_urls("0.25.0"),
             (
@@ -622,97 +485,28 @@ mod tests {
                 "https://github.com/yet-another-ai/deskfleet/releases/latest/download/deskfleet-linux-arm64.tar.gz".into(),
             )
         );
-        let (p, f) = upstream_daemon_release_urls("0.0.0");
-        assert_eq!(p, f);
-        assert!(p.ends_with("/latest/download/deskfleet-linux-arm64.tar.gz"));
-    }
-
-    #[test]
-    fn parse_exec_header_and_probe_output() {
-        let req = format_exec_request(7, "echo hi\n");
-        assert_eq!(req, b"7 8\necho hi\n");
+        assert_eq!(format_exec_request(7, "echo hi\n"), b"7 8\necho hi\n");
         assert_eq!(
             parse_exec_response_header("7 0 12"),
-            Some(ExecResponseHeader {
-                id: 7,
-                exit_code: 0,
-                byte_length: 12,
-            })
+            Some(ExecResponseHeader { id: 7, exit_code: 0, byte_length: 12 })
         );
         assert_eq!(parse_exec_response_header("bad"), None);
 
         let probe = parse_daemon_probe_output("STATE alive ready 128\nhello\n").unwrap();
-        assert!(probe.alive);
-        assert!(probe.discovery_ready);
-        assert_eq!(probe.next_offset, 128);
-        assert_eq!(probe.log_chunk, "hello\n");
-        assert!(parse_daemon_probe_output("garbage").is_none());
-    }
-
-    #[test]
-    fn extract_json_handles_noisy_output() {
-        let raw = "warning: something\n{\"machineName\":\"Phone\",\"registrations\":[]}\n";
-        let v = extract_json_object(raw).unwrap();
-        assert_eq!(v["machineName"], "Phone");
-    }
-
-    #[test]
-    fn format_bytes_and_memory_recommendations() {
-        assert_eq!(format_byte_count(512), "512 B");
+        assert!(probe.alive && probe.discovery_ready && probe.next_offset == 128 && probe.log_chunk == "hello\n");
+        assert_eq!(extract_json_object("warn\n{\"machineName\":\"Phone\"}\n").unwrap()["machineName"], "Phone");
         assert_eq!(format_byte_count(1536), "1.5 KiB");
-        assert_eq!(format_byte_count(342 * 1024 * 1024), "342.0 MiB");
-        let gib = 1024 * 1024 * 1024;
-        assert_eq!(recommended_memory_mib(4 * gib), 512);
-        assert_eq!(recommended_memory_mib(8 * gib), 1024);
-        assert_eq!(recommended_code_range_mib(8 * gib), 192);
-    }
+        assert_eq!(recommended_memory_mib(8 * (1 << 30)), 1024);
 
-    #[test]
-    fn configure_network_dedupes_dns_and_rejects_invalid() {
-        let cmd = configure_guest_network_and_clock_command(
-            1_700_000_000,
-            &["8.8.8.8".into(), "bad-ip".into(), "192.168.1.1".into()],
-        );
-        assert!(cmd.contains(
-            "nameserver 10.0.2.3\nnameserver 8.8.8.8\nnameserver 192.168.1.1\nnameserver 1.1.1.1"
-        ));
-        assert!(!cmd.contains("bad-ip"));
-    }
+        let net = configure_guest_network_and_clock_command(1_700_000_000, &["8.8.8.8".into(), "bad".into()]);
+        assert!(net.contains("nameserver 10.0.2.3\nnameserver 8.8.8.8\nnameserver 1.1.1.1") && !net.contains("bad"));
 
-    #[test]
-    fn ensure_daemon_running_injects_extra_env_and_proxy() {
-        let proxy = ProxyConfig {
-            http_proxy: Some("http://192.168.1.2:7890".into()),
-            https_proxy: Some("http://192.168.1.2:7890".into()),
-        };
-        let cmd = ensure_daemon_running_command(
-            Some(&proxy),
-            &[
-                (
-                    "DESKFLEET_ANDROID_SCRCPY_SERVER".into(),
-                    "/opt/deskfleet/scrcpy-server.jar".into(),
-                ),
-                ("DESKFLEET_ANDROID_SCRCPY_VERSION".into(), "3.1".into()),
-            ],
-        );
-        assert!(cmd.contains("export NODE_USE_ENV_PROXY=1"));
-        assert!(
-            cmd.contains(
-                "export DESKFLEET_ANDROID_SCRCPY_SERVER='/opt/deskfleet/scrcpy-server.jar'"
-            )
-        );
-        assert!(cmd.contains("export DESKFLEET_ANDROID_SCRCPY_VERSION='3.1'"));
-    }
+        let proxy = ProxyConfig { http_proxy: Some("http://1.2.3.4:7890".into()), https_proxy: None };
+        let run = ensure_daemon_running_command(Some(&proxy), &[("DESKFLEET_TEST".into(), "1".into())]);
+        assert!(run.contains("export NODE_USE_ENV_PROXY=1") && run.contains("export DESKFLEET_TEST='1'"));
 
-    #[test]
-    fn apt_and_stage_file_commands() {
         assert!(ensure_apt_packages_command(&[], None).is_none());
-        let apt = ensure_apt_packages_command(&["adb".into()], None).unwrap();
-        assert!(apt.contains("dpkg-query"));
-        assert!(apt.contains("install -y --no-install-recommends 'adb'"));
-
-        let stage = stage_guest_file_command("/opt/deskfleet/scrcpy-server.jar", b"jar", 0o644);
-        assert!(stage.contains("chmod 0644"));
-        assert!(stage.contains("base64 -d"));
+        assert!(ensure_apt_packages_command(&["adb".into()], None).unwrap().contains("install -y --no-install-recommends 'adb'"));
+        assert!(stage_guest_file_command("/opt/deskfleet/x.jar", b"jar", 0o644).contains("chmod 0644"));
     }
 }

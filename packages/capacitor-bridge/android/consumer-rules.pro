@@ -25,12 +25,6 @@
 }
 -keep interface io.github.yet_another_ai.deskfleet.nativedesktop.UnkernelHostCallbacks { *; }
 -keep class * implements io.github.yet_another_ai.deskfleet.nativedesktop.UnkernelHostCallbacks {
-    public void onLog(java.lang.String);
-    public void onStateChanged(java.lang.String);
-    public java.lang.String beforeVmStart(boolean);
-    public void afterVmStop();
-    public java.lang.String resolveHostNetworkJson();
-    public java.lang.String extraDaemonEnvJson();
-    public java.lang.String stagedGuestFilesJson();
-    public java.lang.String extraAptPackagesJson();
+    public void onEvent(java.lang.String, java.lang.String);
+    public java.lang.String onHostCall(java.lang.String, java.lang.String);
 }
