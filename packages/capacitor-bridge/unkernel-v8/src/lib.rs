@@ -3,6 +3,7 @@
 // Crate layout:
 //   manager.rs       — High-level lifecycle, provisioning, and JSON RPC entry point (start here!)
 //   commands.rs      — Guest shell command builders & output parsers
+//   guest_settings.rs — Direct `/root/.deskfleet/*.json` reader/writer without Bun CLI cold-start
 //   downloader.rs    — Resumable SHA-256 asset downloads via Takanawa
 //   exec_channel.rs  — Framed AF_VSOCK kwtty host <-> guest command transport
 //   lifecycle.rs     — Persisted enabled preference, status state machine & log ring buffer
@@ -12,6 +13,7 @@ pub mod commands;
 pub mod downloader;
 pub mod exec_channel;
 pub mod ffi;
+pub mod guest_settings;
 pub mod host_bridge;
 pub mod lifecycle;
 pub mod manager;
@@ -45,6 +47,10 @@ pub trait VmHandle: Send + Sync {
 }
 
 pub trait VmBackend: Send + Sync {
+    fn is_isolate_initialized(&self) -> bool {
+        false
+    }
+
     fn start(
         &self,
         cfg: VmConfigOwned,

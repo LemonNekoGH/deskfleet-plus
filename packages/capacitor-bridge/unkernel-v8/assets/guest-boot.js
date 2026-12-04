@@ -582,9 +582,44 @@
 
   const cfg = __host_get_config();
   const execBridge = new KwttyExecBridge();
+  const liveJitSlots = new Set();
   let activeKernel = null;
   let activeNet = null;
   let stopping = false;
+
+  function teardownKernel() {
+    try { activeNet?.close?.(); } catch {}
+    activeNet = null;
+    execBridge.kernel = null;
+    execBridge.sessions.clear();
+    execBridge.pendingQueue.length = 0;
+    const k = activeKernel;
+    activeKernel = null;
+    if (!k) return;
+    try { k.stop(); } catch {}
+    k.log = () => {};
+    if (k.resumers && typeof k.resumers.values === "function") {
+      for (const resume of [...k.resumers.values()]) {
+        const rej = Promise.reject("stopped");
+        rej.catch(() => {});
+        try { resume(rej); } catch {}
+      }
+      k.resumers.clear();
+    }
+    if (k.jit && typeof k.jit.free === "function") {
+      for (const slot of [...liveJitSlots]) {
+        try { k.jit.free(slot); } catch {}
+      }
+    }
+    liveJitSlots.clear();
+    try { k.resumers?.clear?.(); } catch {}
+    k.idleWake = null;
+    k.exports = undefined;
+    k.memory = undefined;
+    if (typeof globalThis.gc === "function") {
+      try { globalThis.gc(); } catch {}
+    }
+  }
 
   globalThis.__on_channel_data = (bytes) => {
     execBridge.onHostBytes(bytes);
@@ -595,9 +630,8 @@
     stopping = true;
     __host_log("[unkernel-v8] Graceful shutdown requested...");
     const finish = () => {
-      try { activeNet?.close?.(); } catch {}
-      try { activeKernel?.stop?.(); } catch {}
-      __host_exit(0);
+      teardownKernel();
+      Promise.resolve().then(() => __host_exit(0));
     };
     if (activeKernel && typeof activeKernel.requestSync === "function") {
       Promise.race([
@@ -612,9 +646,10 @@
   async function main() {
     const t0 = performance.now();
     __host_log(`[unkernel-v8] Loading kernel wasm: ${cfg.kernelWasmPath}`);
-    const wasmBytes = __host_read_file(cfg.kernelWasmPath);
-    const mod = new WebAssembly.Module(wasmBytes);
-    __host_log(`[unkernel-v8] Compiled unkernel.wasm (${wasmBytes.byteLength} bytes) in ${(performance.now() - t0).toFixed(1)} ms`);
+    const mod = typeof __host_get_or_compile_kernel_wasm === "function"
+      ? __host_get_or_compile_kernel_wasm(cfg.kernelWasmPath)
+      : new WebAssembly.Module(__host_read_file(cfg.kernelWasmPath));
+    __host_log(`[unkernel-v8] Kernel wasm ready in ${(performance.now() - t0).toFixed(1)} ms`);
 
     const disks = [];
     if (cfg.distroDiskPath) {
@@ -655,11 +690,24 @@
       },
     });
     activeKernel = kernel;
+    if (kernel.jit && typeof kernel.jit.compile === "function" && typeof kernel.jit.free === "function") {
+      const origCompile = kernel.jit.compile.bind(kernel.jit);
+      const origFree = kernel.jit.free.bind(kernel.jit);
+      kernel.jit.compile = (ptr, len, slot, flags) => {
+        const rc = origCompile(ptr, len, slot, flags);
+        if (rc === 0) liveJitSlots.add(slot);
+        return rc;
+      };
+      kernel.jit.free = (slot) => {
+        liveJitSlots.delete(slot);
+        return origFree(slot);
+      };
+    }
     execBridge.attach(kernel);
 
     const exit = await kernel.boot();
     __host_log(`[unkernel-v8] Kernel exited: kind=${exit.kind} code=${exit.code} reason=${exit.reason}`);
-    try { netStack?.close?.(); } catch {}
+    teardownKernel();
     __host_exit(exit.code || 0);
   }
 

@@ -55,7 +55,7 @@ internal final class IosScreenBridgeServer: @unchecked Sendable {
     private var replayKitHeight = 0
     private var replayKitFps = 30
     private var lastEmittedSignature = ""
-    private var lastCapabilitySignature = ""
+    private var lastCapabilitySignature = "false|false|unavailable"
     private var monitorTimer: DispatchSourceTimer?
 
     init(

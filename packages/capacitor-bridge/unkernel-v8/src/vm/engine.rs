@@ -1,8 +1,9 @@
 // Copyright (c) DeskFleet contributors. Licensed under the Apache License, Version 2.0.
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::disk;
@@ -46,6 +47,50 @@ fn host_stderr_log(msg: &str) {
 }
 
 static V8_PLATFORM: OnceLock<v8::SharedRef<v8::Platform>> = OnceLock::new();
+static ISOLATE_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static VM_WORKER_TX: OnceLock<Mutex<SyncSender<VmSessionRequest>>> = OnceLock::new();
+
+pub struct VmSessionRequest {
+    pub cfg: VmConfigOwned,
+    pub shared: Arc<VmShared>,
+    pub ready_tx: SyncSender<Result<(), String>>,
+    pub done_tx: SyncSender<()>,
+}
+
+pub fn is_isolate_initialized() -> bool {
+    ISOLATE_INITIALIZED.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "ios")]
+fn is_ios_process_traced() -> bool {
+    const KINFO_PROC_SIZE: usize = 648;
+    const KP_PROC_FLAG_OFFSET: usize = 32;
+    const P_TRACED_FLAG: i32 = 0x0000_0800;
+    let mut info = [0u8; KINFO_PROC_SIZE];
+    let mut size: libc::size_t = KINFO_PROC_SIZE;
+    // SAFETY: `mib` and `info` match 64-bit Darwin `KERN_PROC_PID` (`struct kinfo_proc`) ABI.
+    let rc = unsafe {
+        let mut mib: [libc::c_int; 4] = [1, 14, 1, libc::getpid()];
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            4,
+            info.as_mut_ptr().cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size < KP_PROC_FLAG_OFFSET + 4 {
+        return false;
+    }
+    let flags = i32::from_ne_bytes([
+        info[KP_PROC_FLAG_OFFSET],
+        info[KP_PROC_FLAG_OFFSET + 1],
+        info[KP_PROC_FLAG_OFFSET + 2],
+        info[KP_PROC_FLAG_OFFSET + 3],
+    ]);
+    (flags & P_TRACED_FLAG) != 0
+}
 
 const POLYFILL_JS: &str = include_str!("../../assets/polyfill.js");
 const UNKERNEL_CORE_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/unkernel-core.js"));
@@ -495,7 +540,72 @@ fn dispatch_net_event(
     tc.perform_microtask_checkpoint();
 }
 
-pub fn run_vm_thread(
+pub fn submit_vm_session(req: VmSessionRequest, stack_bytes: usize) -> Result<(), String> {
+    let tx_lock = VM_WORKER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<VmSessionRequest>(1);
+        std::thread::Builder::new()
+            .name("deskfleet-unkernel-v8".into())
+            .stack_size(stack_bytes)
+            .spawn(move || vm_worker_loop(rx))
+            .expect("failed to spawn persistent V8 worker thread");
+        Mutex::new(tx)
+    });
+    tx_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .send(req)
+        .map_err(|_| "persistent V8 worker thread stopped unexpectedly".to_string())
+}
+
+fn vm_worker_loop(rx: mpsc::Receiver<VmSessionRequest>) {
+    let mut state: Option<(v8::SharedRef<v8::Platform>, v8::OwnedIsolate)> = None;
+    for req in rx {
+        if state.is_none() {
+            #[cfg(target_os = "ios")]
+            if req.cfg.detach_jit_after_init && !is_ios_process_traced() {
+                req.shared.mark_stopped();
+                let _ = req.ready_tx.send(Err(
+                    "Pure JIT debugger is not attached; please activate Pure JIT and retry".into(),
+                ));
+                let _ = req.done_tx.send(());
+                continue;
+            }
+            let enable_trap = req.cfg.enable_trap_handler;
+            let platform = V8_PLATFORM
+                .get_or_init(|| {
+                    v8::V8::set_flags_from_string("--wasm-max-code-space-size-mb=8 --expose-gc");
+                    let p = v8::new_default_platform(0, false).make_shared();
+                    v8::V8::initialize_platform(p.clone());
+                    if enable_trap {
+                        let ok = v8::V8::enable_web_assembly_trap_handler(true);
+                        eprintln!("[unkernel-v8] Wasm trap handler enabled={ok}");
+                    }
+                    v8::V8::initialize();
+                    p
+                })
+                .clone();
+            let isolate = v8::Isolate::new(v8::CreateParams::default());
+            ISOLATE_INITIALIZED.store(true, Ordering::Release);
+            #[cfg(target_vendor = "apple")]
+            if req.cfg.detach_jit_after_init {
+                unsafe {
+                    v8_txm_jit_detach();
+                }
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            let _ = req.cfg.detach_jit_after_init;
+            state = Some((platform, isolate));
+        }
+        if let Some((ref platform, ref mut isolate)) = state {
+            run_vm_session(isolate, platform, req.cfg, req.shared, req.ready_tx);
+        }
+        let _ = req.done_tx.send(());
+    }
+}
+
+fn run_vm_session(
+    isolate: &mut v8::OwnedIsolate,
+    platform: &v8::SharedRef<v8::Platform>,
     cfg: VmConfigOwned,
     shared: Arc<VmShared>,
     ready_tx: SyncSender<Result<(), String>>,
@@ -521,35 +631,8 @@ pub fn run_vm_thread(
         });
     });
 
-    let enable_trap = cfg.enable_trap_handler;
-    let platform = V8_PLATFORM
-        .get_or_init(|| {
-            v8::V8::set_flags_from_string("--wasm-max-code-space-size-mb=32 --expose-gc");
-            let p = v8::new_default_platform(0, false).make_shared();
-            v8::V8::initialize_platform(p.clone());
-            if enable_trap {
-                let ok = v8::V8::enable_web_assembly_trap_handler(true);
-                eprintln!("[unkernel-v8] Wasm trap handler enabled={ok}");
-            }
-            v8::V8::initialize();
-            p
-        })
-        .clone();
-
-    let params = v8::CreateParams::default();
-    let mut isolate = v8::Isolate::new(params);
-
-    #[cfg(target_vendor = "apple")]
-    if cfg.detach_jit_after_init {
-        unsafe {
-            v8_txm_jit_detach();
-        }
-    }
-    #[cfg(not(target_vendor = "apple"))]
-    let _ = cfg.detach_jit_after_init;
-
     let init_and_loop = (|| -> Result<(), String> {
-        let scope = std::pin::pin!(v8::HandleScope::new(&mut isolate));
+        let scope = std::pin::pin!(v8::HandleScope::new(isolate));
         let mut scope = scope.init();
         let context = v8::Context::new(&mut scope, Default::default());
         let scope = &mut v8::ContextScope::new(&mut scope, context);
@@ -572,6 +655,7 @@ pub fn run_vm_thread(
         bind!("__host_get_config", fn_get_config);
         bind!("__host_channel_reply", fn_channel_reply);
 
+        bind!("__host_get_or_compile_kernel_wasm", disk::fn_get_or_compile_kernel_wasm);
         bind!("__host_read_file", disk::fn_read_file);
         bind!("__host_file_exists", disk::fn_file_exists);
         bind!("__host_gunzip", disk::fn_gunzip);
@@ -622,7 +706,7 @@ pub fn run_vm_thread(
         let mut stop_sent_at: Option<Instant> = None;
 
         loop {
-            while v8::Platform::pump_message_loop(&platform, scope, false) {}
+            while v8::Platform::pump_message_loop(platform, scope, false) {}
             scope.perform_microtask_checkpoint();
 
             if CTX.with(|c| c.borrow().as_ref().map(|e| e.done).unwrap_or(true)) {
@@ -735,6 +819,7 @@ pub fn run_vm_thread(
             shared.wait_vm_wake(sleep_for);
         }
 
+        scope.perform_microtask_checkpoint();
         Ok(())
     })();
 
@@ -743,11 +828,19 @@ pub fn run_vm_thread(
         let _ = ready_tx.send(Err(err));
     }
 
-    // Tear down net runtime and flush/close all disks cleanly.
+    // Tear down net runtime, close disks, and reclaim this session's Wasm memory & JIT code.
     let net_to_stop = CTX.with(|c| c.borrow_mut().take().and_then(|e| e.net));
     if let Some(net_rt) = net_to_stop {
         net_rt.shutdown();
     }
     disk::reset_and_close_all();
+    // WasmEngine frees dead NativeModules asynchronously: LowMemoryNotification marks
+    // WasmModuleObjects dead and posts ReportLiveCodeTask onto the foreground queue, so
+    // pump_message_loop MUST run AFTER low_memory_notification across multiple rounds to
+    // return all 256 KiB kwemu JIT pages back to the 192 MiB TXM CodeRange before restart.
+    for _ in 0..5 {
+        isolate.low_memory_notification();
+        while v8::Platform::pump_message_loop(platform, isolate, false) {}
+    }
     shared.mark_stopped();
 }

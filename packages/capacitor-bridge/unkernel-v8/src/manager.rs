@@ -2,6 +2,7 @@
 // Unified embedded unkernel + V8 Linux daemon manager shared by Android and iOS.
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,9 +19,12 @@ pub use crate::host_bridge::{HostHooks, HostNetworkInfo, JsonHostBridge, Manager
 use crate::lifecycle::{DaemonLifecycleStatus, LocalDaemonLifecycle};
 use crate::{VmBackend, VmConfigOwned, VmHandle};
 
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(3);
+
 struct VmSlot {
     handle: Option<Arc<dyn VmHandle>>,
     guest_network_configured: bool,
+    cached_status: Option<(Instant, String)>,
 }
 
 pub struct UnkernelManager {
@@ -29,6 +33,8 @@ pub struct UnkernelManager {
     backend: Arc<dyn VmBackend>,
     lifecycle: LocalDaemonLifecycle,
     lifecycle_op_lock: Mutex<()>,
+    status_query_lock: Mutex<()>,
+    capability_refresh_in_flight: AtomicBool,
     vm_slot: Mutex<VmSlot>,
     exec_channel: ExecChannel,
 }
@@ -68,7 +74,13 @@ impl UnkernelManager {
             backend,
             lifecycle,
             lifecycle_op_lock: Mutex::new(()),
-            vm_slot: Mutex::new(VmSlot { handle: None, guest_network_configured: false }),
+            status_query_lock: Mutex::new(()),
+            capability_refresh_in_flight: AtomicBool::new(false),
+            vm_slot: Mutex::new(VmSlot {
+                handle: None,
+                guest_network_configured: false,
+                cached_status: None,
+            }),
             exec_channel: ExecChannel::new(),
         })
     }
@@ -91,6 +103,9 @@ impl UnkernelManager {
 
         match method {
             "isRunning" => Ok(json!({ "running": self.is_vm_running() }).to_string()),
+            "isIsolateInitialized" => {
+                Ok(json!({ "initialized": self.backend.is_isolate_initialized() }).to_string())
+            }
             "state" => Ok(self.state_json()),
             "recentLogs" => Ok(json!({ "logs": self.recent_logs() }).to_string()),
             "autoStart" => {
@@ -235,13 +250,43 @@ impl UnkernelManager {
 
     pub fn status_json(&self) -> String {
         if self.is_vm_running()
-            && let Ok(out) = self.exec_in_guest(&commands::status_command(), Duration::from_secs(90))
-            && let Ok(val) = commands::extract_json_object(&out)
-            && val.get("registrations").is_some()
+            && let Some(status) = self.query_daemon_status_cached(STATUS_CACHE_TTL)
         {
-            return val.to_string();
+            return status;
         }
         json!({ "machineName": self.config.fallback_machine_name, "registrations": [] }).to_string()
+    }
+
+    fn invalidate_status_cache(&self) {
+        self.vm_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cached_status = None;
+    }
+
+    fn query_daemon_status_cached(&self, ttl: Duration) -> Option<String> {
+        let _query_guard = self.status_query_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !ttl.is_zero()
+            && let Some((at, ref cached)) = self
+                .vm_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cached_status
+            && at.elapsed() < ttl
+        {
+            return Some(cached.clone());
+        }
+        let out = self
+            .exec_in_guest(&commands::status_command(), Duration::from_secs(90))
+            .ok()?;
+        let val = commands::extract_json_object(&out).ok()?;
+        val.get("registrations")?;
+        let serialized = val.to_string();
+        let mut slot = self.vm_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.handle.is_some() {
+            slot.cached_status = Some((Instant::now(), serialized.clone()));
+        }
+        Some(serialized)
     }
 
     pub fn prepare_enrollment_json(&self, server_url: &str, team_id: &str) -> Result<String, String> {
@@ -249,6 +294,7 @@ impl UnkernelManager {
         self.emit_step(&format!("Preparing machine identity for {server_url}..."));
         let cmd = commands::prepare_enrollment_command(server_url, team_id);
         let output = self.exec_in_guest(&cmd, Duration::from_secs(120))?;
+        self.invalidate_status_cache();
         self.emit_success("Machine identity prepared.");
         Ok(commands::extract_json_object(&output)?.to_string())
     }
@@ -279,6 +325,7 @@ impl UnkernelManager {
         };
 
         let enrolled = commands::extract_json_object(&output)?;
+        self.invalidate_status_cache();
         self.emit_success("Local daemon enrolled.");
         let extra_env = self.hooks.extra_daemon_env();
         self.exec_in_guest(
@@ -295,12 +342,9 @@ impl UnkernelManager {
         if !self.is_vm_running() {
             return Err("Embedded Linux daemon is not running".into());
         }
-        let output = self.exec_in_guest(&commands::settings_command(args), Duration::from_secs(90))?;
-        let parsed = commands::extract_json_object(&output)?;
-        if matches!(args.first().map(String::as_str), Some("set" | "reset")) {
-            let _ = self.exec_in_guest("sync >/dev/null 2>&1 || true", Duration::from_secs(10));
-        }
-        Ok(parsed.to_string())
+        crate::guest_settings::execute_settings_args(args, |script| {
+            self.exec_in_guest(script, Duration::from_secs(15))
+        })
     }
 
     pub fn exec_guest_raw(&self, command: &str, timeout_secs: u64) -> Result<ExecOutcome, String> {
@@ -312,14 +356,31 @@ impl UnkernelManager {
         if !self.is_vm_running() {
             return;
         }
+        if self
+            .capability_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
         let me = Arc::clone(self);
-        let _ = thread::Builder::new()
+        if thread::Builder::new()
             .name("deskfleet-unkernel-refresh".into())
             .spawn(move || {
                 if me.is_vm_running() {
-                    let _ = me.exec_in_guest(&commands::status_command(), Duration::from_secs(90));
+                    let _ = me.exec_in_guest(
+                        &commands::refresh_capabilities_command(),
+                        Duration::from_secs(15),
+                    );
                 }
-            });
+                me.capability_refresh_in_flight
+                    .store(false, Ordering::Release);
+            })
+            .is_err()
+        {
+            self.capability_refresh_in_flight
+                .store(false, Ordering::Release);
+        }
     }
 
     // --- Internal VM & guest daemon orchestration ---
@@ -332,6 +393,7 @@ impl UnkernelManager {
         let handle = {
             let mut slot = self.vm_slot.lock().unwrap_or_else(|e| e.into_inner());
             slot.guest_network_configured = false;
+            slot.cached_status = None;
             slot.handle.take()
         };
         self.exec_channel.reset();
@@ -415,6 +477,7 @@ impl UnkernelManager {
             let mut slot = self.vm_slot.lock().unwrap_or_else(|e| e.into_inner());
             slot.handle = Some(Arc::clone(&vm));
             slot.guest_network_configured = false;
+            slot.cached_status = None;
         }
         self.exec_channel.reset();
 
@@ -531,10 +594,7 @@ impl UnkernelManager {
     }
 
     fn verify_guest_daemon_status_responds(&self) -> bool {
-        self.exec_in_guest(&commands::status_command(), Duration::from_secs(90))
-            .ok()
-            .and_then(|out| commands::extract_json_object(&out).ok())
-            .is_some_and(|v| v.get("registrations").is_some())
+        self.query_daemon_status_cached(STATUS_CACHE_TTL).is_some()
     }
 
     fn ensure_guest_daemon_provisioned(&self) -> Result<(), String> {
