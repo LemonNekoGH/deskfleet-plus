@@ -12,10 +12,8 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "v8-runtime")]
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::{VmBackend, VmConfigOwned, VmHandle};
@@ -180,7 +178,7 @@ impl VmShared {
 
 pub struct UnkernelV8Vm {
     shared: Arc<VmShared>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    done_rx: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl UnkernelV8Vm {
@@ -201,27 +199,32 @@ impl UnkernelV8Vm {
         #[cfg(feature = "v8-runtime")]
         {
             let shared = Arc::new(VmShared::new(console_log_path));
-            let shared_for_thread = Arc::clone(&shared);
+            let shared_for_worker = Arc::clone(&shared);
             let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+            let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
 
-            let handle = std::thread::Builder::new()
-                .name("deskfleet-unkernel-v8".into())
-                .stack_size(VM_THREAD_STACK_BYTES)
-                .spawn(move || engine::run_vm_thread(owned, shared_for_thread, ready_tx))
-                .map_err(|e| format!("failed to spawn VM thread: {e}"))?;
+            engine::submit_vm_session(
+                engine::VmSessionRequest {
+                    cfg: owned,
+                    shared: shared_for_worker,
+                    ready_tx,
+                    done_tx,
+                },
+                VM_THREAD_STACK_BYTES,
+            )?;
 
             match ready_rx.recv_timeout(Duration::from_secs(30)) {
                 Ok(Ok(())) => Ok(Self {
                     shared,
-                    thread: Mutex::new(Some(handle)),
+                    done_rx: Mutex::new(Some(done_rx)),
                 }),
                 Ok(Err(msg)) => {
-                    let _ = handle.join();
+                    let _ = done_rx.recv();
                     Err(msg)
                 }
                 Err(_) => {
                     shared.request_stop();
-                    let _ = handle.join();
+                    let _ = done_rx.recv();
                     Err("timed out initializing V8 unkernel isolate".to_string())
                 }
             }
@@ -230,8 +233,8 @@ impl UnkernelV8Vm {
 
     pub fn stop(&self) {
         self.shared.request_stop();
-        if let Some(h) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = h.join();
+        if let Some(rx) = self.done_rx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = rx.recv();
         }
     }
 }
@@ -260,6 +263,17 @@ impl VmHandle for UnkernelV8Vm {
 pub struct DefaultV8Backend;
 
 impl VmBackend for DefaultV8Backend {
+    fn is_isolate_initialized(&self) -> bool {
+        #[cfg(feature = "v8-runtime")]
+        {
+            engine::is_isolate_initialized()
+        }
+        #[cfg(not(feature = "v8-runtime"))]
+        {
+            false
+        }
+    }
+
     fn start(
         &self,
         cfg: VmConfigOwned,

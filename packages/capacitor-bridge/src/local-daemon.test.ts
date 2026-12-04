@@ -266,98 +266,79 @@ test("onLocalEnrollmentOutput streams native logs and milestones without leaking
   expect(removed).toBe(2)
 })
 
-test("createLocalDaemonHostSettings probes via CLI, coalesces concurrent probes, and diffs updates", async () => {
-  const remoteState = { ...defaultRemoteAgents(), allowRead: true }
-  const worktreeState = defaultWorktrees()
-  const cliCalls: string[][] = []
+test("createLocalDaemonHostSettings probes, coalesces concurrent probes, and writes sections in one bridge call", async () => {
+  let remoteState = { ...defaultRemoteAgents(), allowRead: true }
+  let worktreeState = defaultWorktrees()
+  const bridgeCalls: string[][] = []
 
   const plugin: LocalDaemonSettingsBridgePlugin = {
     async localDaemonSettings({ args }) {
-      cliCalls.push(args)
-      const [action, key, value] = args
+      bridgeCalls.push(args)
+      const [action, section, payload] = args
       if (action === "get") {
-        if (key === "remoteAgents") return { ...remoteState }
-        if (key === "worktrees") return { root: null, ...structuredClone(worktreeState) }
+        if (section === "remoteAgents") return { ...remoteState }
+        if (section === "worktrees") return { root: null, ...structuredClone(worktreeState) }
         return {
           remoteAgents: { ...remoteState },
           worktrees: { root: null, ...structuredClone(worktreeState) },
         }
       }
-      if (action === "set" && key && value !== undefined) {
-        if (key.startsWith("remoteAgents.")) {
-          const field = key.slice("remoteAgents.".length) as keyof Required<RemoteAgentSettings>
-          remoteState[field] = value === "true"
+      if (action === "put" && section && payload !== undefined) {
+        const parsed = JSON.parse(payload) as Record<string, unknown>
+        if (section === "remoteAgents") {
+          remoteState = parsed as typeof remoteState
           return { ...remoteState }
         }
-        if (key === "worktrees.branchNaming") {
-          worktreeState.branchNaming = value as WorktreePreferences["branchNaming"]
-          return structuredClone(worktreeState) as unknown as Record<string, unknown>
-        }
-        if (key.startsWith("worktrees.cleanup.")) {
-          const field = key.slice("worktrees.cleanup.".length) as keyof WorktreePreferences["cleanup"]
-          if (field === "inactiveDays" || field === "settledDays") {
-            worktreeState.cleanup[field] = Number(value)
-          } else if (field === "keepLocalChanges") {
-            worktreeState.cleanup[field] = value as WorktreePreferences["cleanup"]["keepLocalChanges"]
-          } else {
-            worktreeState.cleanup[field] = value === "true"
-          }
+        if (section === "worktrees") {
+          worktreeState = structuredClone(parsed) as unknown as WorktreePreferences
           return structuredClone(worktreeState) as unknown as Record<string, unknown>
         }
       }
-      throw new Error(`Unexpected CLI args: ${args.join(" ")}`)
+      throw new Error(`Unexpected settings args: ${args.join(" ")}`)
     },
   }
 
   const hostSettings = createLocalDaemonHostSettings(plugin)
 
-  // Concurrent probes share one CLI invocation.
+  // Concurrent probes share one bridge invocation.
   const [firstProbe, secondProbe] = await Promise.all([
     hostSettings.probeLocalDaemonSettings(),
     hostSettings.probeLocalDaemonSettings(),
   ])
   expect(firstProbe).toBe(true)
   expect(secondProbe).toBe(true)
-  expect(cliCalls).toEqual([["get"]])
+  expect(bridgeCalls).toEqual([["get"]])
 
-  // Reads query the requested section directly from the daemon CLI.
+  // Reads query the requested section directly.
   expect(await hostSettings.settings.getRemoteAgentSettings()).toEqual(remoteState)
   expect(await hostSettings.settings.getWorktreePreferences()).toEqual(worktreeState)
-  expect(cliCalls).toEqual([["get"], ["get", "remoteAgents"], ["get", "worktrees"]])
+  expect(bridgeCalls).toEqual([["get"], ["get", "remoteAgents"], ["get", "worktrees"]])
 
-  // Saving remote agent settings invokes `settings set` only for changed keys.
-  cliCalls.length = 0
+  // Saving remote agent settings sends a single atomic `put` without a preliminary `get`.
+  bridgeCalls.length = 0
+  const expectedRemote = {
+    ...defaultRemoteAgents(),
+    allowRead: true,
+    allowOperate: true,
+    allowSuperAgent: true,
+  }
   const updatedRemote = await hostSettings.settings.setRemoteAgentSettings({
     ...remoteState,
     allowOperate: true,
     allowSuperAgent: true,
   })
-  expect(updatedRemote).toEqual({
-    ...defaultRemoteAgents(),
-    allowRead: true,
-    allowOperate: true,
-    allowSuperAgent: true,
-  })
-  expect(cliCalls).toEqual([
-    ["get", "remoteAgents"],
-    ["set", "remoteAgents.allowOperate", "true"],
-    ["set", "remoteAgents.allowSuperAgent", "true"],
-  ])
+  expect(updatedRemote).toEqual(expectedRemote)
+  expect(bridgeCalls).toEqual([["put", "remoteAgents", JSON.stringify(expectedRemote)]])
 
-  // Saving worktree preferences invokes `settings set` only for changed leaves.
-  cliCalls.length = 0
+  // Saving worktree preferences sends a single atomic `put` even when multiple fields change.
+  bridgeCalls.length = 0
   const nextWorktrees = structuredClone(worktreeState)
   nextWorktrees.branchNaming = "session"
   nextWorktrees.cleanup.archived = false
   nextWorktrees.cleanup.settledDays = 0
   const updatedWorktrees = await hostSettings.settings.setWorktreePreferences(nextWorktrees)
   expect(updatedWorktrees).toEqual(nextWorktrees)
-  expect(cliCalls).toEqual([
-    ["get", "worktrees"],
-    ["set", "worktrees.branchNaming", "session"],
-    ["set", "worktrees.cleanup.archived", "false"],
-    ["set", "worktrees.cleanup.settledDays", "0"],
-  ])
+  expect(bridgeCalls).toEqual([["put", "worktrees", JSON.stringify(nextWorktrees)]])
 })
 
 test("probeLocalDaemonSettings returns false when local daemon CLI is unavailable", async () => {

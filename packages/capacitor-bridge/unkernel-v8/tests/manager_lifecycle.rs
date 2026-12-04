@@ -41,8 +41,14 @@ impl VmHandle for MockVm {
                 (0, r#"{"configured":false,"identity":{"originId":"o1","machineId":"1"},"identityToken":"id-tok","machineName":"TestPhone"}"#.to_string())
             } else if script.contains("enroll --server-url") {
                 (0, r#"{"configured":true,"connected":true,"machineId":"m1","teamId":"t1"}"#.to_string())
-            } else if script.contains("settings 'get'") {
-                (0, r#"{"remoteAgents":{},"worktrees":{}}"#.to_string())
+            } else if script.contains("# DESKFLEET_SETTINGS_OP=read") {
+                (
+                    0,
+                    "FILE remoteAgents MISSING\nFILE worktreePreferences MISSING\nFILE worktreeSettings MISSING\n"
+                        .to_string(),
+                )
+            } else if script.contains("# DESKFLEET_SETTINGS_OP=write") {
+                (0, String::new())
             } else {
                 (0, "IP=10.0.2.15/24 GW=10.0.2.2\n".to_string())
             };
@@ -119,6 +125,9 @@ fn full_lifecycle_via_json_rpc_and_host_bridge() {
 
     let idle: serde_json::Value = serde_json::from_str(&mgr.call_json("status", "{}").unwrap()).unwrap();
     assert_eq!(idle["machineName"], "Pixel");
+    let iso_init: serde_json::Value =
+        serde_json::from_str(&mgr.call_json("isIsolateInitialized", "{}").unwrap()).unwrap();
+    assert_eq!(iso_init["initialized"], false);
 
     let prepared: serde_json::Value = serde_json::from_str(
         &mgr.call_json("prepareEnrollment", r#"{"serverUrl":"https://fleet.example","teamId":"team-1"}"#).unwrap(),

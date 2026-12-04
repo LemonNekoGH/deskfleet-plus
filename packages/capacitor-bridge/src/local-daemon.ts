@@ -117,22 +117,9 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value)
 }
 
-function diffLeaves(prefix: string, prev: Record<string, unknown>, next: Record<string, unknown>): [string, string][] {
-  const updates: [string, string][] = []
-  for (const [key, value] of Object.entries(next)) {
-    const path = `${prefix}.${key}`
-    if (isPlainRecord(value) && isPlainRecord(prev[key])) {
-      updates.push(...diffLeaves(path, prev[key], value))
-    } else if (value !== prev[key]) {
-      updates.push([path, String(value)])
-    }
-  }
-  return updates
-}
-
 /**
- * Exposes CLI-backed local daemon host settings (`deskfleet-daemon settings`)
- * across mobile hosts (Android & iOS unified `unkernel + V8` runtime) via a single native bridge call.
+ * Exposes local daemon host settings (`remoteAgents`, `worktrees`) across mobile hosts
+ * (Android & iOS unified `unkernel + V8` runtime) via a single native bridge call per read or save.
  */
 export function createLocalDaemonHostSettings(
   plugin: LocalDaemonSettingsBridgePlugin,
@@ -144,13 +131,7 @@ export function createLocalDaemonHostSettings(
 
   const writeSection = async <T extends object>(section: string, next: T, parse: (value: unknown) => T): Promise<T> => {
     const target = parse(next)
-    const current: T = await readSection(section, parse)
-    const updates = diffLeaves(section, current as Record<string, unknown>, target as Record<string, unknown>)
-    let latest: T = current
-    for (const [key, value] of updates) {
-      latest = parse(await plugin.localDaemonSettings({ args: ["set", key, value] }))
-    }
-    return latest
+    return parse(await plugin.localDaemonSettings({ args: ["put", section, JSON.stringify(target)] }))
   }
 
   return {

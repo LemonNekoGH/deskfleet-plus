@@ -1,10 +1,11 @@
 // Copyright (c) DeskFleet contributors. Licensed under the Apache License, Version 2.0.
 // Framed host <-> guest exec transport over unkernel's AF_VSOCK kwtty bridge.
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,9 +18,20 @@ pub struct ExecOutcome {
     pub output: String,
 }
 
+#[derive(Default)]
+struct RxDemuxState {
+    generation: u64,
+    rx_buf: Vec<u8>,
+    pumping: bool,
+    closed_err: Option<String>,
+    active_waiters: HashSet<u64>,
+    completed: HashMap<u64, ExecOutcome>,
+}
+
 pub struct ExecChannel {
-    exec_lock: Mutex<()>,
-    rx_buf: Mutex<Vec<u8>>,
+    tx_lock: Mutex<()>,
+    rx_state: Mutex<RxDemuxState>,
+    rx_cv: Condvar,
     next_request_id: AtomicU64,
     ready: AtomicBool,
 }
@@ -33,8 +45,9 @@ impl Default for ExecChannel {
 impl ExecChannel {
     pub fn new() -> Self {
         Self {
-            exec_lock: Mutex::new(()),
-            rx_buf: Mutex::new(Vec::new()),
+            tx_lock: Mutex::new(()),
+            rx_state: Mutex::new(RxDemuxState::default()),
+            rx_cv: Condvar::new(),
             next_request_id: AtomicU64::new(1),
             ready: AtomicBool::new(false),
         }
@@ -42,10 +55,13 @@ impl ExecChannel {
 
     pub fn reset(&self) {
         self.ready.store(false, Ordering::Release);
-        self.rx_buf
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let mut st = self.rx_state.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.wrapping_add(1);
+        st.rx_buf.clear();
+        st.closed_err = None;
+        st.active_waiters.clear();
+        st.completed.clear();
+        self.rx_cv.notify_all();
     }
 
     pub fn wait_until_ready(
@@ -112,7 +128,6 @@ impl ExecChannel {
         command: &str,
         timeout: Duration,
     ) -> Result<ExecOutcome, String> {
-        let _guard = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
         if !vm.is_running() {
             return Err("Embedded Linux guest is not running".to_string());
         }
@@ -120,75 +135,110 @@ impl ExecChannel {
         let req_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let frame = format_exec_request(req_id, command);
         let deadline = Instant::now() + timeout;
-        write_all(vm, &frame, deadline)?;
 
-        while Instant::now() < deadline {
-            let line = self.read_line(vm, deadline)?;
+        let expected_gen = {
+            let mut st = self.rx_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.closed_err = None;
+            st.active_waiters.insert(req_id);
+            st.generation
+        };
+
+        let write_res = {
+            let _tx_guard = self.tx_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !vm.is_running() {
+                Err("Embedded Linux guest is not running".to_string())
+            } else {
+                write_all(vm, &frame, deadline)
+            }
+        };
+        if let Err(err) = write_res {
+            let mut st = self.rx_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_waiters.remove(&req_id);
+            return Err(err);
+        }
+
+        loop {
+            let wait_ms = {
+                let mut st = self.rx_state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.generation != expected_gen {
+                    return Err("kwtty exec channel reset".to_string());
+                }
+                Self::drain_complete_frames(&mut st);
+                if let Some(outcome) = st.completed.remove(&req_id) {
+                    st.active_waiters.remove(&req_id);
+                    self.rx_cv.notify_all();
+                    return Ok(outcome);
+                }
+                if let Some(ref err) = st.closed_err {
+                    let msg = err.clone();
+                    st.active_waiters.remove(&req_id);
+                    return Err(msg);
+                }
+                if !vm.is_running() {
+                    st.active_waiters.remove(&req_id);
+                    return Err("Embedded Linux guest is not running".to_string());
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    st.active_waiters.remove(&req_id);
+                    return Err("Timed out waiting for guest command response".to_string());
+                }
+                let rem = deadline.duration_since(now);
+                if !st.pumping {
+                    st.pumping = true;
+                    Some((rem.as_millis() as u64).clamp(10, 100) as u32)
+                } else {
+                    let wait_slice = rem.min(Duration::from_millis(100));
+                    let _ = self
+                        .rx_cv
+                        .wait_timeout(st, wait_slice)
+                        .unwrap_or_else(|e| e.into_inner());
+                    None
+                }
+            };
+
+            if let Some(read_wait_ms) = wait_ms {
+                let mut chunk = [0u8; 4096];
+                let n = vm.channel_read(&mut chunk, read_wait_ms);
+                let mut st = self.rx_state.lock().unwrap_or_else(|e| e.into_inner());
+                st.pumping = false;
+                if st.generation == expected_gen {
+                    if n < 0 {
+                        st.closed_err = Some("kwtty exec channel closed".to_string());
+                    } else if n > 0 {
+                        st.rx_buf.extend_from_slice(&chunk[..n as usize]);
+                        Self::drain_complete_frames(&mut st);
+                    }
+                }
+                self.rx_cv.notify_all();
+            }
+        }
+    }
+
+    fn drain_complete_frames(st: &mut RxDemuxState) {
+        while let Some(nl_pos) = st.rx_buf.iter().position(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(&st.rx_buf[..nl_pos]).into_owned();
             let Some(header) = parse_exec_response_header(&line) else {
+                st.rx_buf.drain(..=nl_pos);
                 continue;
             };
-            let payload = self.read_exact(vm, header.byte_length, deadline)?;
-            if header.id != req_id {
-                continue;
+            let needed = nl_pos + 1 + header.byte_length;
+            if st.rx_buf.len() < needed {
+                break;
             }
-            let text = String::from_utf8_lossy(&payload).into_owned();
-            return Ok(ExecOutcome {
-                exit_code: header.exit_code,
-                output: text,
-            });
-        }
-
-        Err("Timed out waiting for guest command response".to_string())
-    }
-
-    fn read_line(&self, vm: &dyn VmHandle, deadline: Instant) -> Result<String, String> {
-        loop {
-            {
-                let mut buf = self.rx_buf.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                    let line = String::from_utf8_lossy(&buf[..pos]).into_owned();
-                    buf.drain(..=pos);
-                    return Ok(line);
-                }
+            let payload_start = nl_pos + 1;
+            let text = String::from_utf8_lossy(&st.rx_buf[payload_start..needed]).into_owned();
+            st.rx_buf.drain(..needed);
+            if st.active_waiters.contains(&header.id) {
+                st.completed.insert(
+                    header.id,
+                    ExecOutcome {
+                        exit_code: header.exit_code,
+                        output: text,
+                    },
+                );
             }
-            self.pump_rx(vm, deadline)?;
         }
-    }
-
-    fn read_exact(
-        &self,
-        vm: &dyn VmHandle,
-        count: usize,
-        deadline: Instant,
-    ) -> Result<Vec<u8>, String> {
-        loop {
-            {
-                let mut buf = self.rx_buf.lock().unwrap_or_else(|e| e.into_inner());
-                if buf.len() >= count {
-                    return Ok(buf.drain(..count).collect());
-                }
-            }
-            self.pump_rx(vm, deadline)?;
-        }
-    }
-
-    fn pump_rx(&self, vm: &dyn VmHandle, deadline: Instant) -> Result<(), String> {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err("Timed out reading from kwtty exec channel".to_string());
-        }
-        let rem_ms = deadline.duration_since(now).as_millis() as u64;
-        let wait_ms = rem_ms.clamp(10, 250) as u32;
-        let mut chunk = [0u8; 4096];
-        let n = vm.channel_read(&mut chunk, wait_ms);
-        if n < 0 {
-            return Err("kwtty exec channel closed".to_string());
-        }
-        if n > 0 {
-            let mut buf = self.rx_buf.lock().unwrap_or_else(|e| e.into_inner());
-            buf.extend_from_slice(&chunk[..n as usize]);
-        }
-        Ok(())
     }
 }
 
@@ -314,5 +364,81 @@ mod tests {
             .unwrap();
         let err = ch.exec(&vm, "fail", Duration::from_secs(2)).unwrap_err();
         assert_eq!(err, "err msg");
+    }
+
+    #[test]
+    fn fast_command_completes_without_waiting_for_in_flight_slow_command() {
+        use std::sync::Arc;
+
+        struct OutOfOrderVm {
+            running: AtomicBool,
+            rx: Mutex<VecDeque<u8>>,
+            slow_id: Mutex<Option<String>>,
+        }
+        impl VmHandle for OutOfOrderVm {
+            fn is_running(&self) -> bool {
+                self.running.load(Ordering::Acquire)
+            }
+            fn channel_write(&self, data: &[u8]) -> usize {
+                let s = String::from_utf8_lossy(data);
+                if let Some((hdr, body)) = s.split_once('\n') {
+                    let id = hdr.split_whitespace().next().unwrap_or("1").to_string();
+                    if body.contains("slow_cmd") {
+                        *self.slow_id.lock().unwrap() = Some(id);
+                    } else if body.contains("fast_cmd") {
+                        let out = "fast-ok";
+                        let reply = format!("\n{id} 0 {}\n{out}", out.len());
+                        self.rx.lock().unwrap().extend(reply.as_bytes());
+                        if let Some(slow) = self.slow_id.lock().unwrap().take() {
+                            let slow_out = "slow-ok";
+                            let slow_reply = format!("\n{slow} 0 {}\n{slow_out}", slow_out.len());
+                            let rx_ref = &self.rx;
+                            let bytes = slow_reply.into_bytes();
+                            rx_ref.lock().unwrap().extend(bytes);
+                        }
+                    }
+                }
+                data.len()
+            }
+            fn channel_read(&self, dst: &mut [u8], timeout_ms: u32) -> i64 {
+                let mut q = self.rx.lock().unwrap();
+                if q.is_empty() {
+                    drop(q);
+                    thread::sleep(Duration::from_millis(timeout_ms.min(15) as u64));
+                    return 0;
+                }
+                let n = dst.len().min(q.len());
+                for slot in dst.iter_mut().take(n) {
+                    *slot = q.pop_front().unwrap();
+                }
+                n as i64
+            }
+            fn stop(&self) {
+                self.running.store(false, Ordering::Release);
+            }
+        }
+
+        let vm = Arc::new(OutOfOrderVm {
+            running: AtomicBool::new(true),
+            rx: Mutex::new(VecDeque::new()),
+            slow_id: Mutex::new(None),
+        });
+        let ch = Arc::new(ExecChannel::new());
+
+        let vm_slow = Arc::clone(&vm);
+        let ch_slow = Arc::clone(&ch);
+        let slow_handle = thread::spawn(move || {
+            ch_slow.exec(vm_slow.as_ref(), "slow_cmd", Duration::from_secs(3))
+        });
+
+        while vm.slow_id.lock().unwrap().is_none() {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let fast_res = ch
+            .exec(vm.as_ref(), "fast_cmd", Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(fast_res, "fast-ok");
+        assert_eq!(slow_handle.join().unwrap().unwrap(), "slow-ok");
     }
 }

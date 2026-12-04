@@ -112,9 +112,93 @@ fn proxy_exports(proxy: Option<&ProxyConfig>, indent: &str) -> String {
     lines.join("\n")
 }
 
+fn daemon_control_rpc_command(method: &str, params_json: &str, fallback_status_cli: bool) -> String {
+    let q_daemon = shell_quote(DAEMON_BINARY_PATH);
+    let q_disc = shell_quote(DAEMON_DISCOVERY_PATH);
+    let q_method = shell_quote(method);
+    let q_params = shell_quote(params_json);
+    let py_script = r#"import json, os, socket, sys
+disc = json.load(open(os.environ["DF_DISC"], "r", encoding="utf-8"))
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(8.0)
+s.connect(disc["endpoint"])
+req = (
+    json.dumps({"id": 1, "method": "hello", "params": {"token": disc["token"]}}) + "\n" +
+    json.dumps({"id": 2, "method": os.environ["DF_METHOD"], "params": json.loads(os.environ["DF_PARAMS"])}) + "\n"
+).encode("utf-8")
+s.sendall(req)
+buf = b""
+while True:
+    chunk = s.recv(4096)
+    if not chunk:
+        sys.exit(1)
+    buf += chunk
+    while b"\n" in buf:
+        line, buf = buf.split(b"\n", 1)
+        msg = json.loads(line.decode("utf-8"))
+        if msg.get("id") == 1 and "error" in msg:
+            sys.stderr.write(str(msg["error"]) + "\n")
+            sys.exit(1)
+        if msg.get("id") == 2:
+            s.close()
+            if "error" in msg:
+                sys.stderr.write(str(msg["error"]) + "\n")
+                sys.exit(1)
+            print(json.dumps(msg.get("result")))
+            sys.exit(0)
+"#;
+    let bun_script = r#"const fs = require("node:fs"), net = require("node:net");
+const disc = JSON.parse(fs.readFileSync(process.env.DF_DISC, "utf8"));
+const s = net.createConnection(disc.endpoint);
+s.setEncoding("utf8");
+let buf = "";
+const timer = setTimeout(() => { s.destroy(); process.exit(1); }, 8000);
+s.on("connect", () => {
+  s.write(JSON.stringify({ id: 1, method: "hello", params: { token: disc.token } }) + "\n" +
+          JSON.stringify({ id: 2, method: process.env.DF_METHOD, params: JSON.parse(process.env.DF_PARAMS) }) + "\n");
+});
+s.on("data", chunk => {
+  buf += chunk;
+  let nl;
+  while ((nl = buf.indexOf("\n")) !== -1) {
+    const msg = JSON.parse(buf.slice(0, nl));
+    buf = buf.slice(nl + 1);
+    if (msg.id === 1 && msg.error) { clearTimeout(timer); s.destroy(); console.error(msg.error); process.exit(1); }
+    if (msg.id === 2) {
+      clearTimeout(timer);
+      s.destroy();
+      if (msg.error) { console.error(msg.error); process.exit(1); }
+      console.log(JSON.stringify(msg.result));
+      process.exit(0);
+    }
+  }
+});
+s.on("error", err => { clearTimeout(timer); console.error(err.message); process.exit(1); });"#;
+    let q_py = shell_quote(py_script);
+    let q_bun = shell_quote(bun_script);
+    let fallback = if fallback_status_cli {
+        format!("HOME=/root {q_daemon} status;")
+    } else {
+        "exit 1".to_string()
+    };
+    format!(
+        r#"if [ ! -x {q_daemon} ]; then exit 127; fi
+if [ -s {q_disc} ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    DF_DISC={q_disc} DF_METHOD={q_method} DF_PARAMS={q_params} python3 -c {q_py} && exit 0
+  fi
+  BUN_BE_BUN=1 DF_DISC={q_disc} DF_METHOD={q_method} DF_PARAMS={q_params} {q_daemon} -e {q_bun} && exit 0
+fi
+{fallback}"#
+    )
+}
+
 pub fn status_command() -> String {
-    let q = shell_quote(DAEMON_BINARY_PATH);
-    format!("if [ -x {q} ]; then HOME=/root {q} status; else exit 127; fi")
+    daemon_control_rpc_command("centralStatus", "{}", true)
+}
+
+pub fn refresh_capabilities_command() -> String {
+    daemon_control_rpc_command("permissionsRefresh", "{}", false)
 }
 
 pub fn prepare_enrollment_command(server_url: &str, team_id: &str) -> String {
@@ -135,16 +219,6 @@ pub fn enroll_command(server_url: &str, credentials_json: &str) -> String {
         shell_quote(DAEMON_BINARY_PATH),
         shell_quote(server_url),
     )
-}
-
-pub fn settings_command(args: &[String]) -> String {
-    let q = shell_quote(DAEMON_BINARY_PATH);
-    let suffix = if args.is_empty() {
-        String::new()
-    } else {
-        format!(" {}", args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "))
-    };
-    format!("if [ -x {q} ]; then HOME=/root {q} settings{suffix}; else exit 127; fi")
 }
 
 pub fn node_options(proxy: Option<&ProxyConfig>) -> &'static str {
@@ -214,10 +288,11 @@ pub fn ensure_daemon_running_command(
     );
     format!(
         r#"mkdir -p /run /var/log /opt/deskfleet /root/.deskfleet /root/workspace
-cat <<'DESKFLEET_ENV_EOF' >{q_env}
+(umask 077 && cat <<'DESKFLEET_ENV_EOF' >{q_env}.tmp
 {env_block}
 DESKFLEET_ENV_EOF
-chmod 0600 {q_env}
+)
+mv -f {q_env}.tmp {q_env}
 . {q_env}
 if [ -f {q_pid} ] && kill -0 "$(cat {q_pid} 2>/dev/null)" 2>/dev/null; then exit 0; fi
 rm -f {q_disc}

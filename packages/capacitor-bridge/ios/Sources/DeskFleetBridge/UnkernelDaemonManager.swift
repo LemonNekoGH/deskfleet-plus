@@ -16,6 +16,7 @@ internal final class UnkernelDaemonManager {
     private let onStateChanged: ([String: Any]) -> Void
     private let screenBridgeProvider: () -> IosScreenShareProtocol.ScreenBridgeConfig?
     private let keepAlive = UnkernelBackgroundKeepAlive()
+    private let jitActivationLock = NSLock()
     private let presenterLock = NSLock()
     private var activePresenterProvider: (() -> UIViewController?)?
     private var handle: OpaquePointer?
@@ -229,6 +230,10 @@ internal final class UnkernelDaemonManager {
 
     // MARK: - iOS-specific Pure JIT & host helpers
 
+    private func isV8IsolateInitialized() -> Bool {
+        ((try? callRust("isIsolateInitialized"))?["initialized"] as? Bool) == true
+    }
+
     private func isJitReadyForColdStart() -> Bool {
         ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
             ? unkernel_host_is_traced()
@@ -236,7 +241,16 @@ internal final class UnkernelDaemonManager {
     }
 
     private func ensureJitAndKeepAlive(interactive: Bool) throws {
-        if !isJitReadyForColdStart() {
+        if isV8IsolateInitialized() {
+            onLog("\u{1B}[1;32m✓ Reusing blessed Pure JIT CodeRange.\u{1B}[0m\n")
+            keepAlive.start()
+            return
+        }
+        jitActivationLock.lock()
+        defer { jitActivationLock.unlock() }
+        if isV8IsolateInitialized() {
+            onLog("\u{1B}[1;32m✓ Reusing blessed Pure JIT CodeRange.\u{1B}[0m\n")
+        } else if !isJitReadyForColdStart() {
             try activateJit(interactive: interactive)
         } else {
             onLog("\u{1B}[1;32m✓ Pure JIT is already active.\u{1B}[0m\n")
@@ -265,9 +279,11 @@ internal final class UnkernelDaemonManager {
                     helperFailedMessage = errorMessage ?? "JIT helper failed"
                     helperLock.unlock()
                 }
-                let deadline = Date().addingTimeInterval(8.0)
+                let deadline = Date().addingTimeInterval(20.0)
                 while Date() < deadline {
                     if isJitReadyForColdStart() {
+                        // Give StikJIT universal.js time to send `c` after `vAttach` before V8 hits `brk #0xf00d`.
+                        Thread.sleep(forTimeInterval: 0.05)
                         onLog("\u{1B}[1;32m✓ Pure JIT activated.\u{1B}[0m\n")
                         return
                     }
