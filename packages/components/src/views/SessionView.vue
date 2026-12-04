@@ -3,11 +3,13 @@ import { vNavigationMotion } from "../directives/navigation-motion.ts"
 import { useNavigationMotion } from "../composables/useNavigationMotion.ts"
 import { usePlatformClient } from "../composables/usePlatformClient.ts"
 import UiButton from "../components/common/UiButton.vue"
+import UiDropdownMenu from "../components/common/UiDropdownMenu.vue"
+import { UiMenuItem } from "../components/common/ui-menu.ts"
 import ErrorNotice from "../components/common/ErrorNotice.vue"
-import { ArrowLeft, LoaderCircle, SquareTerminal } from "@lucide/vue"
+import { Archive, ArchiveRestore, ArrowLeft, Ellipsis, ExternalLink, GitFork, LoaderCircle, Pencil, Square, SquareTerminal } from "@lucide/vue"
 import { storeToRefs } from "pinia"
 import { watchImmediate } from "@vueuse/core"
-import { computed, defineAsyncComponent, inject, onScopeDispose, ref, watch } from "vue"
+import { computed, defineAsyncComponent, inject, onScopeDispose, ref, useTemplateRef } from "vue"
 import { useI18n } from "vue-i18n"
 import { useRoute, useRouter } from "vue-router"
 import type { AgentSessionContext, AgentSnapshot } from "@deskfleet/protocol/agent"
@@ -26,15 +28,15 @@ import AgentAuthStatus from "../components/session/AgentAuthStatus.vue"
 import AgentNotice from "../components/session/AgentNotice.vue"
 import AgentOutline from "../components/session/AgentOutline.vue"
 import AgentPermissions from "../components/session/AgentPermissions.vue"
-import AgentSessionMenu from "../components/session/AgentSessionMenu.vue"
 import RenameSessionDialog from "../components/session/RenameSessionDialog.vue"
 import ForkSessionDialog from "../components/session/ForkSessionDialog.vue"
+import SessionConfirmDialog from "../components/session/SessionConfirmDialog.vue"
 import { useFleetStore } from "../stores/fleet.ts"
 import { useLayoutStore } from "../stores/layout.ts"
 import { useAgentSessionsStore } from "../stores/agent-sessions.ts"
 import { useTerminalsStore } from "../stores/terminals.ts"
 import { openSessionInNewWindow } from "@deskfleet/client/session-window"
-import { useConnectionResume } from "../composables/useConnectionResume.ts"
+import { useAgentSessionRecovery } from "../composables/useAgentSessionRecovery.ts"
 import { useAccountSession } from "../composables/useAccountSession.ts"
 import { useFileTarget } from "../composables/useFileTarget.ts"
 import { useSessionLabel } from "../composables/useSessionLabel.ts"
@@ -107,40 +109,11 @@ const activeTurn = computed(() => snapshot.value?.turns.find(turn => liveTurnSta
 const archiveState = computed(() => snapshot.value?.session.archiveState ?? location.value?.session.archiveState)
 const active = computed(() => !archiveState.value || archiveState.value === "active")
 const connected = computed(() => agents.state === "connected")
-// A suspended PWA can lose its peer without unmounting this view. Retry a
-// bounded number of times, then wait for a resume or network change.
-let reconnectTimer: ReturnType<typeof setTimeout> | undefined
-let reconnectAttempt = 0
-function clearReconnect(): void {
-  clearTimeout(reconnectTimer)
-  reconnectTimer = undefined
-}
-function reconnectSession(): void {
-  clearReconnect()
-  if (disposed || agents.state === "connecting") return
-  if (agents.state === "connected" && !view.value?.error) return
-  if (agents.relayDeniedReason || location.value?.machine.online === false) return
-  void agents.open(props.sessionId)
-}
-function scheduleReconnect(): void {
-  if (disposed || reconnectTimer || agents.relayDeniedReason
-    || location.value?.machine.online === false || reconnectAttempt >= 5) return
-  const delay = Math.min(1_000 * 2 ** reconnectAttempt, 15_000)
-  reconnectAttempt++
-  reconnectTimer = setTimeout(() => { reconnectTimer = undefined; reconnectSession() }, delay)
-}
-watch(() => [agents.state, location.value?.machine.online] as const, ([state, online]) => {
-  if (state === "connected") {
-    reconnectAttempt = 0
-    clearReconnect()
-  } else if (state === "error" && online !== false) scheduleReconnect()
-}, { immediate: true })
-useConnectionResume(() => {
-  reconnectAttempt = 0
-  clearReconnect()
-  if (agents.state !== "connected" || view.value?.error) reconnectSession()
+useAgentSessionRecovery(() => props.sessionId, () => {
+  // The machine target can recover before the account roster catches up.
+  if (fleet.localDesktopTarget.online) return true
+  return account?.machines.value.find(machine => machine.id === fleet.targetId)?.online ?? location.value?.machine.online
 })
-onScopeDispose(clearReconnect)
 const canResume = computed(() => !snapshot.value?.session.providerSessionId || !!snapshot.value.session.capabilities?.resume)
 const canSteer = computed(() => !!snapshot.value?.session.capabilities?.steering && activeTurn.value?.state === "running")
 const runActive = computed(() => !!run.value && ["starting", "running"].includes(run.value.state))
@@ -171,11 +144,13 @@ const terminalWorktree = computed(() => (location.value?.machine.online || termi
 const applicationTarget = computed(() => client.platform !== "web" && location.value?.machine.local && client.applications && snapshot.value?.session.lifecycle === "ready" && (active.value || snapshot.value.session.context === "directory") && location.value.worktree && location.value.worktree.directories.length > 0
   ? { api: client.applications, machineId: location.value.machine.id, worktreeId: location.value.worktree.id } : undefined)
 const openWithMenu = ref<InstanceType<typeof OpenWithMenu> | null>(null)
+const sessionMenu = useTemplateRef<InstanceType<typeof UiDropdownMenu>>("sessionMenu")
 const empty = computed(() => !view.value?.loading && !agents.optimisticInputs[props.sessionId] && !snapshot.value?.inputs.length && !snapshot.value?.elicitations.length && !view.value?.events.some(event => event.kind === "acp" || event.kind === "input") && snapshot.value?.session.lifecycle !== "provisioning" && run.value?.state !== "starting")
 const busy = ref(false)
 const forkOpen = ref(false)
 const expectedForkTurn = ref<string>()
 const renameOpen = ref(false)
+const confirmingAction = ref<"stop" | "archive" | "restore" | null>(null)
 const actionError = ref<string | null>(null)
 const draftError = computed(() => actionError.value ?? openWithMenu.value?.launchError ?? agents.draftErrors[props.sessionId])
 const scrollRevision = computed(() => [view.value?.events.length, view.value?.syncing])
@@ -185,6 +160,7 @@ watchImmediate(() => props.sessionId, id => {
   forkOpen.value = false
   expectedForkTurn.value = undefined
   renameOpen.value = false
+  confirmingAction.value = null
   actionError.value = null
   void agents.open(id)
 })
@@ -287,6 +263,13 @@ function openInNewWindow(): void {
     ...(machineId ? { machineId } : {}),
   })
 }
+const sessionActionsDisabled = computed(() => !location.value?.machine.online || busy.value || !!pendingFork.value)
+function confirmSessionAction(): void {
+  const kind = confirmingAction.value
+  confirmingAction.value = null
+  if (kind) void action(() => agents[kind](props.sessionId))
+}
+function restoreSessionMenuFocus(event: Event): void { event.preventDefault(); sessionMenu.value?.focusTrigger() }
 </script>
 
 <template>
@@ -300,7 +283,18 @@ function openInNewWindow(): void {
           <OpenWithMenu v-if="applicationTarget" ref="openWithMenu" :key="applicationTarget.worktreeId" v-bind="applicationTarget" :disabled="!location?.machine.online" split hide-error />
           <UiButton v-if="newTerminalWindow && !compact" variant="ghost" size="icon" :label="t('terminal.new')" :disabled="!location?.worktree" :class="applicationTarget && 'ml-0.5'" data-new-terminal-window @click="newTerminalWindow"><SquareTerminal :size="16" :stroke-width="1.75" aria-hidden="true" /></UiButton>
           <UiButton v-if="compact && !windowedMainWindow && terminalWorktree" variant="ghost" size="icon" :label="t(terminalPanelOpen ? 'terminal.hidePanel' : 'terminal.showPanel')" @click="terminalPanelOpen = !terminalPanelOpen"><SquareTerminal :size="16" :stroke-width="1.75" aria-hidden="true" /></UiButton>
-          <AgentSessionMenu :can-stop="canStop" :can-fork="canFork" :fork-disabled="forkDisabled" :can-open-in-new-window="canOpenInNewWindow" :disabled="!location?.machine.online || busy || !!pendingFork" :context="snapshot.session.context" :archive-state="snapshot.session.archiveState" @stop="action(() => agents.stop(sessionId))" @archive="action(() => agents.archive(sessionId))" @restore="action(() => agents.restore(sessionId))" @fork="forkOpen = true" @rename="renameOpen = true" @open-in-new-window="openInNewWindow" />
+          <div class="app-no-drag">
+            <UiDropdownMenu ref="sessionMenu" :label="t('agent.sessionActions')" trigger-variant="icon" align="end" menu-class="w-44" :disabled="sessionActionsDisabled" :prevent-outside-dismiss="!!confirmingAction">
+              <template #trigger><Ellipsis :size="16" :stroke-width="1.75" aria-hidden="true" /></template>
+              <UiMenuItem v-if="canOpenInNewWindow" :icon="ExternalLink" data-session-action="open-in-new-window" @select="openInNewWindow">{{ t("agent.openInNewWindow") }}</UiMenuItem>
+              <UiMenuItem :icon="Pencil" opens-dialog @select="renameOpen = true">{{ t("agent.rename") }}</UiMenuItem>
+              <UiMenuItem v-if="canFork" :icon="GitFork" :disabled="sessionActionsDisabled || forkDisabled" opens-dialog @select="forkOpen = true">{{ t("agent.fork") }}</UiMenuItem>
+              <UiMenuItem v-if="canStop" :icon="Square" @select="confirmingAction = 'stop'">{{ t("agent.stop") }}</UiMenuItem>
+              <UiMenuItem v-if="snapshot.session.archiveState === 'archived'" :icon="ArchiveRestore" @select="confirmingAction = 'restore'">{{ t("agent.restore") }}</UiMenuItem>
+              <UiMenuItem v-else :icon="Archive" @select="confirmingAction = 'archive'">{{ t(snapshot.session.archiveState === "archiving" ? "agent.retryArchive" : "agent.archive") }}</UiMenuItem>
+            </UiDropdownMenu>
+            <SessionConfirmDialog :action="confirmingAction" :context="snapshot.session.context" @close="confirmingAction = null" @confirm="confirmSessionAction" @close-auto-focus="restoreSessionMenuFocus" />
+          </div>
         </template>
         <UserAvatarStack v-if="faces.length" :people="faces" :size="22" :limit="5" :class="snapshot && 'ml-1'" />
       </div>
@@ -330,7 +324,7 @@ function openInNewWindow(): void {
       <AgentOutline v-if="snapshot" :events="view!.events" :snapshot="snapshot" :projection="projection" :active="activeEntry" class="absolute left-1 top-1/2 z-20 max-h-[calc(100%-2rem)] -translate-y-1/2" @select="locateEntry" />
     </template>
     <template #notices>
-      <ErrorNotice v-if="!view?.loading && (!connected || view?.error)" :title="t('agent.disconnected')" :description="view?.error || agents.error ? undefined : ''" :error="view?.error || agents.error" :relay-denied-reason="view?.error ? view.relayDeniedReason : agents.error ? agents.relayDeniedReason : undefined">
+      <ErrorNotice v-if="!view?.syncing && !view?.loading && (!connected || view?.error)" :title="t('agent.disconnected')" :description="view?.error || agents.error ? undefined : ''" :error="view?.error || agents.error" :relay-denied-reason="view?.error ? view.relayDeniedReason : agents.error ? agents.relayDeniedReason : undefined">
         <UiButton type="button" :disabled="agents.state === 'connecting'" @click="action(() => agents.open(sessionId))">{{ t('agent.reconnect') }}</UiButton>
       </ErrorNotice>
       <ErrorNotice v-for="operation in pending" :key="operation.operationId" :title="t('agent.operationPending')" description="" :error="operation.error">

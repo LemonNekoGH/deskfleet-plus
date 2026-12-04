@@ -50,7 +50,7 @@ Swift and Kotlin supply lifecycle and system IME adapters. Kotlin connects
 Android's clipboard to the shared Rust policy. On iOS the mounted Rust video
 view owns the policy and accesses UIKit's pasteboard through `objc2-ui-kit`.
 Decoded pixels stay in Rust. Control gathers input (pointer, keyboards, shortcuts, clipboard, and
-mobile pinch zoom); Config gathers display, control permission, full screen, and
+mobile pinch zoom); Config gathers display, video codec, control permission, full screen, and
 the connection; Monitor shows receiver-side stream health.
 One desktop viewer process keeps
 its window while Electron replaces or stops the receiving peer. Per-window
@@ -1503,12 +1503,13 @@ local and remote action checks, actor attribution, revocation, reconciliation,
 and maximum 24-hour grant expiry, including outgoing events. See
 [local authorization](webrtc-security.md#local-channel-authorization).
 
-Messages preserve string/binary form and ordering, with a 64 KiB frame limit,
-1 MiB byte budgets, and bounded pending-message counts. Daemon output waits for a
-preload delivery acknowledgement before the next frame; a five-second delivery
-deadline releases stalled viewers. The existing Agent and terminal service
-queues remain bounded, and terminal consumption acknowledgements still wait for
-xterm separately. One viewer cannot hold up another viewer or the Agent process.
+Messages preserve string/binary form and ordering, with a 64 KiB frame limit.
+The daemon pipelines up to 1 MiB of encoded output and 1,024 frames per control
+socket. Each one-way preload delivery acknowledgement releases the matching
+frame's credit. When the window fills, the writer waits for credit or socket
+drain. Closing the socket or revoking the grant releases pending writes.
+Agent and terminal service queues remain bounded. Terminal consumption credit
+advances separately when xterm consumes the bytes.
 
 Closing a channel, losing a renderer, or changing accounts releases
 its viewers while Agents and shells continue. Reconnection uses existing
@@ -1541,16 +1542,18 @@ sequences preserve order across lanes. A terminal attachment retains its existin
 output; ready and subsequent output use the terminal lane. Multiple embedded
 views retain separate replay and consumption state without extra physical peers.
 The lanes share SCTP congestion control and network bandwidth.
-Remote send-buffer backpressure allows up to 30 seconds for the current frame
-to drain while retaining the existing byte and message limits. A recovered
-sender continues in order; a permanently stalled transport still releases its
-resources. Transient peer disconnection has a separate 30-second recovery grace.
+When a Mux stream exhausts its receive credit, streams with credit can still
+use the same lane. Native writers await SCTP capacity and browser writers resume
+on the DataChannel's low-water event. Closing the peer releases waiting writers.
+Transient peer disconnection has a separate 30-second recovery grace.
 
 The [client registry](../../packages/client/src/mux-client.ts) shares pending
 negotiations and retains working peers independently of their individual views.
 The browser owns its registry with the authenticated central client. Electron
 owns its registry and native peers in the main process; renderer Agent/Terminal
 streams use a bounded, document-owned IPC bridge, and files use that same registry.
+Renderer delivery ACKs release IPC capacity. When that window fills, the bridge
+withholds further Mux credit for the affected stream until the renderer catches up.
 Closing a logical stream releases its handler without stopping a shell or Agent
 process, or closing sibling streams. Peer failure, grant expiry, revocation, and
 account changes release all streams. Business requests are never automatically
@@ -1754,8 +1757,11 @@ Agent reads and operations; both default off. The target daemon reads this
 consent on every request. These tools use the authenticated backend management
 RPC route with the source Machine, Team, user, and Session bound by the issuing
 daemon. Settings configures additional MCP servers separately; the built-in
-server is always injected. Cross-machine Agent messaging remains subsequent
-work. The [Scheduled Tasks and MCP guide](scheduled-tasks.md)
+server is always injected. Addressed Session questions and delegated results return
+through the Team control plane. The control store binds each exchange to its
+originating conversation and recipient. Target registrations own their execution
+journals. The [Super Agent delegation contract](super-agent-delegation.md)
+describes continuations, review dependencies and recovery. The [Scheduled Tasks and MCP guide](scheduled-tasks.md)
 owns timing, persistence, authorization, and provider injection details.
 
 ## History and authorization
@@ -1774,6 +1780,11 @@ flush the window first. Preview offsets never advance durable history cursors.
 An abnormal daemon exit can lose the uncommitted tail. Reconnecting viewers
 discard their old preview and obtain the current tail after their authorized
 snapshot, while central synchronization reads only committed history.
+The daemon captures the first history page, command receipts, and snapshot for
+up to 16 Sessions in one SQLite read transaction. It groups uploads by size.
+The central server commits and acknowledges each Session independently, so a
+failed Session can retry while others advance. The daemon advances the receipt
+cursor only after the server acknowledges the last page for that capture.
 The owning daemon remains
 the single writer even when multiple clients operate concurrently.
 Central event pages and their completeness watermark are read in one SQL

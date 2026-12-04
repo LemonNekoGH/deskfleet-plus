@@ -16,6 +16,7 @@ export declare class NativeCatalog {
   superAgentFollowUpRuns(userId: string, workspaceId: string | undefined | null, sourceKind: string | undefined | null, sourceId: string | undefined | null, beforeCreatedAt: string | undefined | null, beforeId: string | undefined | null, limit: number): Promise<Array<SuperAgentFollowUpRunRecord>>
   superAgentFollowUpRun(userId: string, workspaceId: string, sourceKind: string, sourceId: string, runKey: string): Promise<SuperAgentFollowUpRunRecord | null>
   upsertSuperAgentFollowUpRun(record: SuperAgentFollowUpRunRecord): Promise<SuperAgentFollowUpRunRecord>
+  setSuperAgentFollowUpRunArchive(userId: string, workspaceId: string, id: string, archived: boolean, archivedAt: string | undefined | null, updatedAt: string): Promise<SuperAgentFollowUpRunRecord | null>
   superAgentFollowUpActions(userId: string, status: string | undefined | null, limit: number, beforeCreatedAt?: string | undefined | null, beforeId?: string | undefined | null): Promise<Array<SuperAgentFollowUpActionRecord>>
   upsertSuperAgentFollowUpAction(record: SuperAgentFollowUpActionRecord): Promise<SuperAgentFollowUpActionRecord>
   snapshot(): Promise<CatalogSnapshot>
@@ -30,10 +31,15 @@ export declare class NativeCatalog {
   agentList(): Promise<string>
   agentSession(sessionId: string): Promise<string>
   agentSnapshot(sessionId: string): Promise<string>
+  agentSnapshots(sessionIds: Array<string>): Promise<string>
+  agentRecoveryIds(): Promise<string>
+  agentCreationActors(sessionIds: Array<string>): Promise<string>
   agentHistory(sessionId: string, afterSeq: string, limit: number): Promise<string>
   agentCommand(operationId: string): Promise<string>
   agentAdmissionDeleted(operationId: string): Promise<boolean>
   agentCommands(sessionId: string): Promise<string>
+  agentHistoryPages(cursors: string): Promise<string>
+  agentHistoryCaptures(cursors: string): Promise<string>
   agentCommandsSince(sessionId: string, afterRevision: string): Promise<string>
   agentCommit(transaction: string): Promise<string>
   agentCreateSession(request: string): Promise<string>
@@ -50,7 +56,8 @@ export declare class NativePeer {
   enablePortForwarding(expiresAtMs: number): Promise<void>
   /** Bind a loopback TCP listener and prepare its channel before creating an offer. */
   listenPortForward(localPort: number, targetHost: string, targetPort: number): Promise<number>
-  sendData(label: string, data: Buffer): Promise<void>
+  /** Ordered writers can wait for send capacity. Other callers receive backpressure immediately. */
+  sendData(label: string, data: Buffer, waitForCapacity?: boolean | undefined | null): Promise<void>
   sendText(label: string, text: string): Promise<void>
   /** Consume events from one daemon loop. Resolves with null after close. */
   nextEvent(): Promise<PeerEvent | null>
@@ -167,6 +174,7 @@ export interface DesktopConfig {
   displayId: number
   /** Enable mouse and keyboard input for this display after authorization. */
   control?: boolean
+  forceCodec?: boolean
   fps?: number
   /** Adaptive bitrate ceiling in bits/sec (default 8_000_000). */
   bitrateBps?: number
@@ -295,7 +303,7 @@ export interface PeerEvent {
   data?: Buffer
   isString?: boolean
   error?: string
-  /** `"encoder"` when the viewer may negotiate the next codec. Absent for every other failure. */
+  /** A codec fallback reason when the viewer should replace the peer. */
   reason?: string
 }
 

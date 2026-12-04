@@ -16,16 +16,18 @@ pub(crate) enum Command {
         relay_only: bool,
         control: bool,
         codec: Codec,
+        #[serde(default, rename = "forceCodec")]
+        force_codec: bool,
         width: u32,
         height: u32,
         /// Bound to this exact in-process Start when the mobile bridge submits it.
         #[cfg(target_os = "ios")]
         #[serde(skip)]
         clipboard: Option<crate::ios_clipboard_delivery::Receiver>,
-        /// True when both endpoints support PyroWave and the session may
-        /// probe direct high-bandwidth LAN eligibility for auto-upgrade.
-        #[serde(default, rename = "pyrowaveEligible")]
-        pyrowave_eligible: bool,
+        /// Present when both endpoints support PyroWave. Wait out any remaining
+        /// downgrade cooldown before probing on this peer.
+        #[serde(rename = "pyrowaveProbeDelayMs")]
+        pyrowave_probe_delay_ms: Option<u32>,
     },
     Answer {
         sdp: String,
@@ -62,7 +64,7 @@ pub(crate) enum Command {
     Close,
 }
 
-pub(crate) use deskfleet_viewer_controls::Status;
+pub(crate) use deskfleet_viewer_controls::{CodecPreference, Status};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -80,6 +82,10 @@ pub(crate) struct UiState {
     pub(crate) status: Status,
     pub(crate) title: String,
     pub(crate) codec: Option<Codec>,
+    #[serde(default)]
+    pub(crate) codec_preference: CodecPreference,
+    #[serde(default)]
+    pub(crate) available_codecs: Box<[Codec]>,
     pub(crate) displays: Vec<Display>,
     pub(crate) display_id: u32,
     pub(crate) control: bool,
@@ -100,6 +106,16 @@ pub(crate) enum Codec {
     H265,
     Av1,
     PyroWave,
+}
+impl From<Codec> for CodecPreference {
+    fn from(codec: Codec) -> Self {
+        match codec {
+            Codec::Av1 => Self::Av1,
+            Codec::H265 => Self::H265,
+            Codec::H264 => Self::H264,
+            Codec::PyroWave => Self::PyroWave,
+        }
+    }
 }
 impl From<Codec> for VideoCodec {
     fn from(value: Codec) -> Self {

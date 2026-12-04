@@ -1,3 +1,5 @@
+import { centralRequestFailure, HttpError } from "@deskfleet/client/request-diagnostics"
+import { dispatchAppForeground } from "@deskfleet/client/app-foreground"
 import { DOMWrapper, flushPromises, mount } from "@vue/test-utils"
 import { createPinia, disposePinia, setActivePinia } from "pinia"
 import { afterEach, beforeEach, expect, test, vi } from "vitest"
@@ -30,7 +32,7 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-async function setup(options: { yolo?: boolean } = {}) {
+async function setup(options: { yolo?: boolean; online?: boolean } = {}) {
   const { central } = fakeCentral({ teams: [{ id: "alpha", name: "Product", role: "admin" }] })
   account = createAccountSession(central)
   await flushPromises()
@@ -38,7 +40,9 @@ async function setup(options: { yolo?: boolean } = {}) {
   const fleet = useFleetStore()
   const agents = useAgentSessionsStore()
   const providers = useProvidersStore()
-  vi.spyOn(fleet, "refreshLocal").mockResolvedValue()
+  vi.spyOn(fleet, "refreshLocal").mockImplementation(async () => {
+    if (options.online) fleet.localDesktopTarget = { ...fleet.localDesktopTarget, online: true }
+  })
   vi.spyOn(agents, "refresh").mockResolvedValue()
   vi.spyOn(providers, "refresh").mockResolvedValue()
   vi.spyOn(agents, "open").mockResolvedValue()
@@ -78,6 +82,34 @@ async function setup(options: { yolo?: boolean } = {}) {
   await flushPromises()
   return { central, agents, wrapper, onSessionChange }
 }
+
+test("foregrounding a disconnected BYOA conversation reopens the selected Session", async () => {
+  const { agents, wrapper } = await setup()
+  await wrapper.setProps({ sessionId: "byoa-session" })
+  agents.state = "error"
+  await flushPromises()
+  vi.mocked(agents.open).mockClear()
+
+  dispatchAppForeground()
+  await flushPromises()
+  expect(agents.open).toHaveBeenCalledExactlyOnceWith("byoa-session")
+})
+
+test.each(["connecting", "connected"] as const)("an offline BYOA Session subscribes when its machine returns with a %s Agent transport", async state => {
+  const { agents, wrapper } = await setup()
+  const machine = wrapper.props("machine")
+  await wrapper.setProps({ sessionId: "byoa-session", machine: { ...machine, online: false } })
+  vi.mocked(agents.open).mockClear()
+  dispatchAppForeground()
+  await flushPromises()
+  expect(agents.open).not.toHaveBeenCalled()
+
+  agents.state = state
+  await wrapper.setProps({ machine })
+  agents.state = "connected"
+  await flushPromises()
+  expect(agents.open).toHaveBeenCalledExactlyOnceWith("byoa-session")
+})
 
 test("isolates BYOA YOLO from ordinary draftYolo and respects Team BYOA YOLO configuration", async () => {
   const { central, agents, wrapper, onSessionChange } = await setup({ yolo: false })
@@ -282,4 +314,82 @@ test("updates the Super Agent list when another view restores the local session"
   await flushPromises()
   expect(onSessionChange).toHaveBeenCalledExactlyOnceWith({ ...item, archived: false }, false)
   expect(wrapper.find("textarea").exists()).toBe(true)
+})
+
+test("a reopened machine coordinator restores its accepted result with no local assistant message", async () => {
+  const { central, wrapper } = await setup()
+  const result = { objectiveId: "release", revision: 3, acceptedAt: 20, conclusion: "Both verification machines passed.", evidence: [
+    { assignment: "review", role: "verify" as const, machineId: "m2", sessionId: "target", turnId: "9", reportId: "receipt",
+      artifact: "rev-8", references: ["ci/run-442"] },
+  ] }
+  central.superAgentConclusions.mockResolvedValue([result])
+  await wrapper.setProps({ sessionId: "byoa-session" })
+  await flushPromises()
+  expect(central.superAgentConclusions).toHaveBeenLastCalledWith("alpha", "byoa-session", "m1")
+  expect(wrapper.findAll("[data-accepted-objective]")).toHaveLength(1)
+  expect(wrapper.get("[data-accepted-objective]").text()).toContain(result.conclusion)
+  expect(wrapper.get("[data-accepted-objective] details").text()).toContain("ci/run-442")
+  central.superAgentConclusions.mockResolvedValue([{ ...result, evidence: [] }])
+  dispatchAppForeground()
+  await flushPromises()
+  expect(wrapper.get("[data-accepted-objective]").text()).toContain(result.conclusion)
+  expect(wrapper.find("[data-accepted-objective] details").exists()).toBe(false)
+  await wrapper.setProps({ sessionId: undefined })
+  await flushPromises()
+  expect(wrapper.find("[data-accepted-objective]").exists()).toBe(false)
+})
+
+test("a temporary read failure preserves accepted text until access is revoked and hides evidence until rechecked", async () => {
+  const { central, wrapper } = await setup()
+  const result = { objectiveId: "release", revision: 1, acceptedAt: 20, conclusion: "Checks passed.", evidence: [
+    { assignment: "review", role: "verify" as const, machineId: "m2", sessionId: "target", turnId: "9", reportId: "receipt",
+      artifact: "rev-8", references: ["ci/run-442"] },
+  ] }
+  central.superAgentConclusions.mockResolvedValue([result])
+  await wrapper.setProps({ sessionId: "byoa-session" })
+  await flushPromises()
+  const row = () => wrapper.find("[data-accepted-objective]")
+  const refresh = async () => { dispatchAppForeground(); await flushPromises() }
+  for (const failure of [
+    centralRequestFailure(new TypeError("Failed to fetch"), { method: "GET", path: "/api/test", elapsedMs: 100, kind: "network" }),
+    new HttpError(503, "Unavailable"),
+  ]) {
+    expect(row().text()).toContain("ci/run-442")
+    central.superAgentConclusions.mockRejectedValueOnce(failure)
+    await refresh()
+    expect(row().text()).toContain(result.conclusion)
+    expect(row().find("details").exists()).toBe(false)
+    await refresh()
+  }
+  for (const status of [401, 403, 404]) {
+    central.superAgentConclusions.mockRejectedValueOnce(new HttpError(status, "No access"))
+    await refresh()
+    expect(row().exists()).toBe(false)
+    await refresh()
+    expect(row().exists()).toBe(true)
+  }
+})
+
+test("a late conclusion response cannot cross a BYOA conversation switch", async () => {
+  const { central, wrapper } = await setup()
+  let resolve!: (v: Awaited<ReturnType<typeof central.superAgentConclusions>>) => void
+  central.superAgentConclusions.mockImplementationOnce(() => new Promise(done => { resolve = done }))
+  await wrapper.setProps({ sessionId: "first" })
+  await flushPromises()
+  await wrapper.setProps({ sessionId: "second" })
+  await flushPromises()
+  resolve([{ objectiveId: "first-task", acceptedAt: 10, revision: 1, conclusion: "Only the first conversation owns this.", evidence: [] }])
+  await flushPromises()
+  expect(central.superAgentConclusions).toHaveBeenLastCalledWith("alpha", "second", "m1")
+  expect(wrapper.find("[data-accepted-objective]").exists()).toBe(false)
+})
+
+test("marks automatic on-mount machine refreshes as background requests", async () => {
+  await setup({ online: true })
+  const fleet = useFleetStore()
+  const agents = useAgentSessionsStore()
+  const providers = useProvidersStore()
+  expect(fleet.refreshLocal).toHaveBeenCalledWith({ background: true })
+  expect(agents.refresh).toHaveBeenCalledWith(undefined, { background: true })
+  expect(providers.refresh).toHaveBeenCalledWith({ background: true })
 })

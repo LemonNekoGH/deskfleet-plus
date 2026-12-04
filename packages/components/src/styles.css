@@ -82,7 +82,7 @@ body {
   background: var(--ui-color-canvas);
   color: var(--ui-color-text);
   font-family: var(--ui-font-interface);
-  font-size: 14px;
+  font-size: calc(14px * var(--ui-text-scale, 1));
   -webkit-font-smoothing: antialiased;
   /* Application chrome is not selectable text; inputs and content opt back in. */
   user-select: none;
@@ -295,6 +295,9 @@ textarea {
   transform-origin: left;
   transition: background-color var(--ui-duration-base) var(--ui-ease-out);
 }
+:root[data-dynamic-hue="true"] .ui-meter-fill {
+  transition: none;
+}
 /* Progress without a known value continuously travels across the track. */
 .ui-meter-fill.ui-meter-indeterminate {
   width: 40%;
@@ -328,6 +331,11 @@ textarea {
     scale var(--ui-duration-base) var(--ui-ease-out),
     opacity var(--ui-duration-fast) var(--ui-ease-out),
     background-color var(--ui-duration-fast) var(--ui-ease-out);
+}
+:root[data-dynamic-hue="true"] .ui-tab::after {
+  transition:
+    scale var(--ui-duration-base) var(--ui-ease-out),
+    opacity var(--ui-duration-fast) var(--ui-ease-out);
 }
 @media (hover: hover) {
   .ui-tab:not(.ui-tab-active):hover::after {
@@ -549,7 +557,7 @@ textarea {
 .ui-markdown pre code {
   padding: 0;
   background: none;
-  font-size: 0.8125rem;
+  font-size: calc(0.8125rem * var(--ui-text-scale, 1));
 }
 .ui-markdown blockquote {
   padding-left: 0.875em;
@@ -603,7 +611,7 @@ textarea {
   overflow: hidden;
   color: var(--ui-color-text-muted);
   font-family: var(--ui-font-mono);
-  font-size: 0.75rem;
+  font-size: calc(0.75rem * var(--ui-text-scale, 1));
   line-height: 1.2;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -642,9 +650,20 @@ span[style*="--shiki-light"] {
   height: auto;
   margin: 0 auto;
 }
-:is([data-preview-located="true"], [data-conversation-located="true"]) {
+:is([data-preview-located="true"], [data-conversation-located="true"], [data-search-located="true"]) {
   outline: 2px solid var(--ui-color-focus);
   outline-offset: 2px;
+}
+
+::highlight(session-search-results) {
+  background-color: var(--ui-search-match-bg, #fde68a);
+  color: var(--ui-search-match-text, #1b1f2b);
+}
+
+::highlight(session-search-active) {
+  background-color: var(--ui-search-active-bg, #4a5bd4);
+  color: var(--ui-search-active-text, #ffffff);
+  text-decoration: underline;
 }
 
 /*

@@ -27,7 +27,8 @@ pub use congestion::{
     bitrate_ceiling,
 };
 pub use lan::{
-    BW_PROBE_CHANNEL, is_intranet_ip, pyrowave_downgrade_bandwidth_bps, pyrowave_min_bandwidth_bps,
+    BW_PROBE_CHANNEL, LanProbeOutcome, is_intranet_ip, pyrowave_downgrade_bandwidth_bps,
+    pyrowave_min_bandwidth_bps,
 };
 
 #[cfg(test)]
@@ -358,9 +359,8 @@ impl Peer {
             .clone()
     }
 
-    /// Record a capture/encoder failure and wake the daemon event loop.
+    /// Record a media failure and wake the daemon event loop.
     ///
-    /// `reason` is `"encoder"` when another negotiated codec may succeed.
     /// The latest failure stays available to the `startDesktop` caller because
     /// that RPC can return before the event loop forwards the same failure.
     pub(crate) fn report_media_error(&self, message: String, reason: Option<&str>) {
@@ -462,31 +462,20 @@ impl Peer {
     /// Inspect live ICE stats to check whether the active candidate pair is a
     /// direct `host` ↔ `host` intranet path with LAN-grade RTT.
     pub async fn lan_path_status(&self) -> LanPathStatus {
-        let report = self
-            .pc
-            .get_stats(
-                std::time::Instant::now(),
-                rtc::statistics::StatsSelector::None,
-            )
-            .await;
-        lan::classify_stats(&report)
+        lan::path_status(self.pc.as_ref()).await
     }
 
     /// Measure available throughput over the reserved LAN probe channel if and
     /// only if this peer is connected over a direct, unmetered intranet link.
     ///
-    /// Returns `Ok(None)` without sending any probe bytes on non-LAN or metered
-    /// connections, or if the remote daemon denies the probe.
-    pub async fn probe_lan_bandwidth(&self) -> Result<Option<u64>> {
+    /// Both endpoints report whether their LAN check or metered connection
+    /// prevented sending probe traffic.
+    pub async fn probe_lan_bandwidth(&self) -> Result<LanProbeOutcome> {
         self.ensure_open()?;
-        let status = self.lan_path_status().await;
-        if !status.is_direct_lan || crate::network_cost::is_network_metered().await {
-            return Ok(None);
-        }
         let Some(channel) = self.probe_channel.get().await else {
-            return Ok(None);
+            return Ok(LanProbeOutcome::Unavailable);
         };
-        lan::run_probe_client(channel, self.closed.subscribe()).await
+        lan::run_probe_client(channel, self.closed.subscribe(), self.pc.as_ref()).await
     }
 
     /// Authorize the responder before applying its offer. The daemon supplies
@@ -528,6 +517,12 @@ impl Peer {
     pub async fn send_data(&self, label: &str, data: Bytes) -> Result<()> {
         self.ensure_open()?;
         channels::send_data(&self.channels, label, data).await
+    }
+
+    /// Wait for SCTP capacity on an ordered writer. Closing the peer wakes pending sends.
+    pub async fn send_data_when_writable(&self, label: &str, data: Bytes) -> Result<()> {
+        self.ensure_open()?;
+        channels::send_data_when_writable(&self.channels, label, data).await
     }
 
     pub async fn send_text(&self, label: &str, text: &str) -> Result<()> {

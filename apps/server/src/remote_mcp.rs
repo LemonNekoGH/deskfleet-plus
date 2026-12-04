@@ -11,6 +11,10 @@ use std::time::Duration;
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
+mod exchanges;
+mod team_objective;
+pub(crate) use team_objective::published_conclusions;
+
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +41,7 @@ pub async fn call(
     dispatch(
         &state,
         Source {
+            login_id: None,
             team_id: &source.team_id,
             session_id: &body.session_id,
             machine_id: Some(&source.machine_id),
@@ -51,6 +56,7 @@ pub async fn call(
 }
 
 pub(crate) struct Source<'a> {
+    pub login_id: Option<&'a str>,
     pub team_id: &'a str,
     pub session_id: &'a str,
     /// Hosted Super Agent Sessions have no source Machine.
@@ -70,6 +76,22 @@ pub(crate) async fn dispatch(
     if actor.device_id.is_empty() || source.session_id.is_empty() || !arguments.is_object() {
         return Err(ApiError::bad("invalid Agent MCP delegation"));
     }
+    if operation == RemoteMcpOperation::TeamObjective {
+        return team_objective::handle(state, &source, &actor, arguments)
+            .await
+            .map(web::Json);
+    }
+    if matches!(
+        operation,
+        RemoteMcpOperation::SessionAsk
+            | RemoteMcpOperation::SessionReply
+            | RemoteMcpOperation::SessionWaits
+            | RemoteMcpOperation::SessionResult
+    ) {
+        return exchanges::handle(state, &source, &actor, operation, machine_id, arguments)
+            .await
+            .map(web::Json);
+    }
     let source_context = match source.machine_id {
         Some(id) if source.super_agent => {
             json!({"teamId": source.team_id, "machineId": id, "kind": "superAgent", "sessionId": source.session_id})
@@ -88,9 +110,9 @@ pub(crate) async fn dispatch(
             ));
         }
         let machines = state.store.machines(&actor.user_id, source.team_id).await?;
-        let online = state
+        let mut routes = state
             .hub
-            .online_machines(
+            .machine_routes(
                 &machines
                     .iter()
                     .map(|machine| machine.id.clone())
@@ -100,9 +122,13 @@ pub(crate) async fn dispatch(
         // Ask each target for current host consent. Offline machines and denied targets
         // expose no cached catalog or conversation data to an Agent.
         let mut pending = tokio::task::JoinSet::new();
-        for mut machine in machines.into_iter().filter(|machine| {
-            online.contains(&machine.id) && Some(machine.machine_id.as_str()) != source.machine_id
-        }) {
+        for mut machine in machines
+            .into_iter()
+            .filter(|machine| Some(machine.machine_id.as_str()) != source.machine_id)
+        {
+            let Some(route) = routes.remove(&machine.id) else {
+                continue;
+            };
             machine.online = true;
             let state = state.clone();
             let actor = actor.clone();
@@ -116,6 +142,7 @@ pub(crate) async fn dispatch(
                         source_context,
                         Some(actor),
                         DISCOVERY_TIMEOUT,
+                        Some(route),
                     )
                     .await
                     .ok()?;
@@ -166,6 +193,12 @@ pub(crate) async fn dispatch(
         .store
         .authorize_registration(&actor.user_id, source.team_id, machine_id, action)
         .await?;
+    if matches!(
+        operation,
+        RemoteMcpOperation::SessionCreate | RemoteMcpOperation::SessionSend
+    ) {
+        exchanges::bind_assignment(state, &source, &actor, operation, &target, arguments).await?;
+    }
     let result = state
         .hub
         .request(

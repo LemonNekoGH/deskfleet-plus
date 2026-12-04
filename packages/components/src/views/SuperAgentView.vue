@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import { Cloud, Cpu, Layers3, ListTree, LoaderCircle, Settings2, SquarePen, UsersRound } from "@lucide/vue"
-import { computed, nextTick, ref, useTemplateRef, watch } from "vue"
+import { Archive, ArchiveRestore, Cloud, Cpu, History, Layers3, ListTree, LoaderCircle, Settings2, SquarePen, Trash2, UsersRound } from "@lucide/vue"
+import { computed, nextTick, ref, shallowRef, useTemplateRef, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { useRoute, useRouter } from "vue-router"
 import ResourcePath from "../components/chrome/ResourcePath.vue"
+import ConfirmDialog from "../components/common/ConfirmDialog.vue"
 import ErrorNotice from "../components/common/ErrorNotice.vue"
 import UiButton from "../components/common/UiButton.vue"
+import UiDropdownMenu from "../components/common/UiDropdownMenu.vue"
+import { UiMenuItem, UiMenuLabel } from "../components/common/ui-menu.ts"
 import SessionComposer from "../components/composer/SessionComposer.vue"
 import AgentConversation from "../components/session/AgentConversation.vue"
 import AgentNotice from "../components/session/AgentNotice.vue"
@@ -13,8 +16,9 @@ import AgentOutline from "../components/session/AgentOutline.vue"
 import SessionConversationPane from "../components/session/SessionConversationPane.vue"
 import SessionHeader from "../components/session/SessionHeader.vue"
 import SessionWelcome from "../components/session/SessionWelcome.vue"
+import SuperAgentConclusions from "../components/super-agent/SuperAgentConclusions.vue"
+import { useSuperAgentConclusions } from "../composables/useSuperAgentConclusions.ts"
 import SuperAgentByoaHost from "../components/super-agent/SuperAgentByoaHost.vue"
-import SuperAgentSessionActions from "../components/super-agent/SuperAgentSessionActions.vue"
 import SuperAgentConfigDialog from "../components/super-agent/SuperAgentConfigDialog.vue"
 import { useAccountSession } from "../composables/account-session-context.ts"
 import { usePlatformClient } from "../composables/usePlatformClient.ts"
@@ -38,6 +42,11 @@ const configOpen = ref(false)
 const switchingCloud = ref(false)
 
 const projection = computed(() => projectSuperAgentConversation(messages.value, pending.value, turns.value, previews.value))
+const { conclusions, error: conclusionError, refresh: refreshConclusions } = useSuperAgentConclusions(
+  () => account?.teamId.value, () => activeEngine.value === "hosted" ? selected.value : undefined, () => undefined,
+  () => JSON.stringify([status.value, turns.value.at(-1)?.id, turns.value.at(-1)?.state]),
+)
+const readingRevision = computed(() => [projection.value, conclusions.value])
 const readingId = computed(() => JSON.stringify(["super-agent", account?.account.value.serverUrl, account?.account.value.user?.id, account?.teamId.value, selectedKey.value]))
 const loading = computed(() => loadingList.value || loadingHistory.value || (!selected.value && loadingConfig.value))
 const startupStatus = computed(() => {
@@ -67,6 +76,26 @@ const activeByoaMachine = computed(() => activeByoaMachineId.value
 
 const canConfigure = computed(() => !!config.value?.canConfigure)
 const hasMachines = computed(() => (account?.machines.value.length ?? 0) > 0)
+const includeActiveHistory = computed(() => !account?.machine.value)
+const sessionActionsDisabled = computed(() => selectedSession.value?.engine === "byoa" && !activeByoaMachine.value?.online)
+const historyGroups = computed(() => {
+  const activeItems = includeActiveHistory.value ? sessions.value.filter(item => !item.archived) : []
+  const archivedItems = sessions.value.filter(item => item.archived)
+  return [
+    ...(activeItems.length ? [{ label: t("superAgent.history"), items: activeItems }] : []),
+    ...(archivedItems.length ? [{ label: t("archivedSessions.title"), items: archivedItems }] : []),
+  ]
+})
+const sessionAction = shallowRef<"archive" | "restore" | "delete">()
+const sessionActionAvailable = computed(() => selectedSession.value && (sessionAction.value === "archive" ? !selectedSession.value.archived : selectedSession.value.archived))
+const sessionConfirmation = computed(() => {
+  if (!sessionAction.value) return
+  const sessionTitle = selectedSession.value?.title || t("superAgent.untitled")
+  return { label: t(`agent.${sessionAction.value}`), description: t(`superAgent.${sessionAction.value}Question`, { title: sessionTitle }) }
+})
+async function confirmSessionChange(): Promise<void> {
+  if (sessionActionAvailable.value && selectedSession.value && sessionAction.value) await changeSession(selectedSession.value, sessionAction.value)
+}
 
 const headerSegments = computed(() => {
   if (activeEngine.value === "byoa") {
@@ -106,6 +135,7 @@ watch(
 )
 
 watch(selectedKey, (key, previous) => {
+  sessionAction.value = undefined
   if (route.name !== "super-agent" || route.query.new === "1") return
   const current = typeof route.query.session === "string" ? route.query.session : undefined
   if (!key && previous === current && current) void router.replace({ name: "super-agent", query: {} })
@@ -140,7 +170,7 @@ async function switchToCloud(): Promise<void> {
           v-if="config"
           variant="ghost"
           size="sm"
-          class="h-7 gap-1.5 px-2 text-xs text-ui-text-muted"
+          class="min-h-7 gap-1.5 px-2 text-xs text-ui-text-muted"
           data-super-agent-config-trigger
           :title="t('superAgent.configure')"
           :aria-label="t('superAgent.configure')"
@@ -151,16 +181,18 @@ async function switchToCloud(): Promise<void> {
           <span class="hidden max-w-28 truncate sm:inline">{{ config.mode === "byoa" ? (config.byoa?.machineName || t("superAgent.byoaBadge")) : t("superAgent.cloudBadge") }}</span>
           <Settings2 :size="13" aria-hidden="true" />
         </UiButton>
-        <SuperAgentSessionActions
-          :key="selectedKey"
-          :sessions="sessions"
-          :include-active="!account?.machine.value"
-          :selected="selectedSession"
-          :disabled="selectedSession?.engine === 'byoa' && !activeByoaMachine?.online"
-          :sending="sending"
-          :change="changeSession"
-          @select="select"
-        />
+        <UiDropdownMenu v-if="historyGroups.length" :key="selectedKey" :label="t(includeActiveHistory ? 'superAgent.history' : 'archivedSessions.title')" trigger-variant="icon" align="end" menu-class="w-60" scrollable :disabled="sending">
+          <template #trigger><History :size="16" aria-hidden="true" /></template>
+          <template v-for="group in historyGroups" :key="group.label">
+            <UiMenuLabel class="px-2">{{ group.label }}</UiMenuLabel>
+            <UiMenuItem v-for="item in group.items" :key="superAgentSessionKey(item)" class="truncate" @select="select(item)">{{ item.title || t("superAgent.untitled") }}</UiMenuItem>
+          </template>
+        </UiDropdownMenu>
+        <template v-if="selectedSession?.archived">
+          <UiButton variant="ghost" size="icon" :label="t('agent.restore')" :disabled="sessionActionsDisabled" @click="sessionAction = 'restore'"><ArchiveRestore :size="16" aria-hidden="true" /></UiButton>
+          <UiButton variant="ghost" size="icon" :label="t('agent.delete')" :disabled="sessionActionsDisabled" @click="sessionAction = 'delete'"><Trash2 :size="16" aria-hidden="true" /></UiButton>
+        </template>
+        <UiButton v-else-if="selectedSession" variant="ghost" size="icon" :label="t('agent.archive')" :disabled="sessionActionsDisabled || sending" @click="sessionAction = 'archive'"><Archive :size="16" aria-hidden="true" /></UiButton>
         <UiButton v-if="selected" variant="ghost" size="icon" :label="t('superAgent.new')" :disabled="sending" @click="newConversation"><SquarePen :size="16" :stroke-width="1.75" aria-hidden="true" /></UiButton>
       </div>
     </template>
@@ -189,11 +221,11 @@ async function switchToCloud(): Promise<void> {
     </div>
   </template>
 
-  <SessionConversationPane v-else :reading-id="readingId" :loading="loading" :revision="projection" :ready="!!selected" :sidebar="!!account?.machine.value" show-composer :composer-active="!selectedSession?.archived">
+  <SessionConversationPane v-else :reading-id="readingId" :loading="loading" :revision="readingRevision" :ready="!!selected" :sidebar="!!account?.machine.value" show-composer :composer-active="!selectedSession?.archived">
     <template #default="{ focusedEntry }">
       <p v-if="loading" class="m-auto flex items-center gap-2 text-sm text-ui-text-muted" role="status"><LoaderCircle :size="16" :stroke-width="2" class="animate-spin" aria-hidden="true" />{{ t('agent.loading') }}</p>
       <AgentConversation v-else-if="projection.length || startupStatus" :session-id="selected" :projection="projection" :turns="turns" :startup-status="startupStatus" :unattributed-user-label="t('superAgent.teamMember')" :locate-entry="focusedEntry" />
-      <SessionWelcome v-else-if="!listError && !readError && !configError && activeEngine === 'hosted'" :heading="t('superAgent.heading')">
+      <SessionWelcome v-else-if="!conclusions.length && !listError && !readError && !configError && activeEngine === 'hosted'" :heading="t('superAgent.heading')">
         <p class="m-0 text-center text-sm text-ui-text-muted">{{ t("superAgent.intro") }}</p>
         <div v-if="canSend" class="mt-3 flex flex-wrap justify-center gap-2">
           <UiButton v-for="item in suggestions" :key="item.label" variant="ghost" @click="suggest(item.prompt)">
@@ -201,11 +233,15 @@ async function switchToCloud(): Promise<void> {
           </UiButton>
         </div>
       </SessionWelcome>
+      <SuperAgentConclusions :conclusions="conclusions" :projection="projection" />
     </template>
     <template #outline="{ activeEntry, locateEntry }">
       <AgentOutline v-if="projection.length" :projection="projection" :active="activeEntry" class="absolute left-1 top-1/2 z-20 max-h-[calc(100%-2rem)] -translate-y-1/2" @select="locateEntry" />
     </template>
     <template #notices>
+      <ErrorNotice v-if="conclusionError" :error="conclusionError" :title="t('superAgent.conclusionsError')">
+        <UiButton size="sm" @click="refreshConclusions">{{ t("errors.retry") }}</UiButton>
+      </ErrorNotice>
       <ErrorNotice v-if="configError" :error="configError" :title="t('superAgent.configError')">
         <UiButton size="sm" @click="refreshConfig()">{{ t("errors.retry") }}</UiButton>
       </ErrorNotice>
@@ -244,5 +280,15 @@ async function switchToCloud(): Promise<void> {
     :api="account.central"
     @saved="applyConfig"
     @close="configOpen = false"
+  />
+  <ConfirmDialog
+    v-if="sessionConfirmation && selectedSession"
+    :title="sessionConfirmation.label"
+    :description="sessionConfirmation.description"
+    :confirm-label="sessionConfirmation.label"
+    :tone="sessionAction === 'delete' ? 'danger' : 'primary'"
+    :confirm-disabled="sessionActionsDisabled || sending || !sessionActionAvailable"
+    :confirm="confirmSessionChange"
+    @close="sessionAction = undefined"
   />
 </template>

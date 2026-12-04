@@ -6,6 +6,9 @@ the direct local message channel used by Electron for its registered local machi
 This document owns the collaboration, persistence, and transport
 contract; [architecture](architecture.md) owns the resource hierarchy.
 
+The [Super Agent delegation contract](super-agent-delegation.md) describe
+proposed collaboration between Team coordinators and worker Sessions.
+
 The target [identity and billing requirements](identity-billing.md) add Team
 capacity admission and per-Session turn limits. These are planned capabilities;
 the current journal and execution behavior below are not proof of enforcement.
@@ -1101,9 +1104,9 @@ browser's negotiated SCTP limit when lower for WebRTC). Chunks are not JSON
 boundaries.
 Readers reconstruct split JSON and Unicode; writers finish a message before
 starting another. A reconstructed message has a 32 MiB limit, advertised at
-initialization. Viewer queues and outstanding requests are bounded. Native
-backpressure is retried within a bounded send deadline; a stalled viewer detaches
-without blocking the provider or other clients. Reconnection reads SQLite again.
+initialization. Viewer queues and outstanding requests are bounded. Each viewer's
+writer awaits transport capacity independently of the provider and other viewers.
+Reconnection reads SQLite again.
 
 The receive loop dispatches requests concurrently instead of waiting for one
 request to finish before accepting approvals and cancellation. Authentication is
@@ -1116,13 +1119,16 @@ use discovery credentials as Team authorization. Main claims a one-use secret
 from a centrally authorized local grant bound to the selected server, Team,
 Machine, and catalog origin. The host routes the claim to that registration;
 the renderer never receives the secret.
-Each binary frame waits for the preload delivery acknowledgement before the
-next frame, retaining the existing five-second send deadline.
+Local binary frames share a bounded delivery window. The owning renderer's ACKs
+replenish that window as it processes incoming messages.
 
 The Agent channel collects outgoing NDJSON bytes until the next event-loop turn
 and packs queued messages into frames of at most 16 KiB. A frame may contain
 several messages or a fragment of one; decoding preserves their byte order.
-Backpressure retries retain the same frame, and closing cancels pending delivery.
+The writer continues in order when capacity returns. The client starts a
+60-second RPC response deadline after submitting the full request to the
+channel. A late reply expires only that request. A timed-out initialization
+requires a fresh channel for the next handshake.
 
 | Operation | Contract |
 | --- | --- |
@@ -1131,7 +1137,7 @@ Backpressure retries retain the same frame, and closing cancels pending delivery
 | `_deskfleet/agent/configuration` | Discover provider configuration and advertised commands/skills for a draft in the Workspace's default directory, or home without a Workspace |
 | `_deskfleet/composer/references` | Search file or same-Workspace Session metadata for the current compose context; requires `agent:execute` |
 | `_deskfleet/composer/resolve` | Resolve selected references into prompt blocks against the receiving Session's captured context; requires `agent:execute` |
-| `_deskfleet/session/create` | Idempotently create a worktree or directory Session with a configured provider ID, apply optional model/reasoning/mode selections, and start it (or return the initial `provisioning` snapshot immediately when `deferStartup: true` while setup and startup proceed asynchronously); return snapshot |
+| `_deskfleet/session/create` | Idempotently create a worktree or directory Session with a configured provider ID, apply optional model/reasoning/mode selections (or `readOnly: true`, which strips inherited write modes and clamps startup mode to an advertised read-only or non-auto-write default execution mode while keeping ordinary `yolo` inheritance unchanged), and start it (or return the initial `provisioning` snapshot immediately when `deferStartup: true` while setup and startup proceed asynchronously); return snapshot |
 | `_deskfleet/session/fork` | Idempotently fork an idle Session's conversation into a new worktree or directory Session under the same Workspace and provider; return the child snapshot |
 | `_deskfleet/session/configuration` | Read the Session's confirmed configuration and advertised commands/skills |
 | `_deskfleet/session/configure` | Audit and apply model/reasoning/mode changes to a Session without changing its provider |
@@ -1353,9 +1359,14 @@ not hide a real permission mode. An
 explicit `supportsReasoningEffort: false`, or an empty effort list, leaves the
 control unavailable instead of reusing a stale catalog.
 
-New Session commands carry optional model, reasoning, and mode selections. Startup
-applies the model first, then an effort and mode supported by that model, before draining
-the backlog. Confirmed configuration is retained as ACP `config_option_update`
+New Session commands carry optional model, reasoning, mode, and `readOnly`
+selections. Startup applies the model first, then an effort and mode supported
+by that model, before draining the backlog. When `readOnly` is set without an
+explicit `mode`, startup clamps the provider's mode to an advertised read-only
+option (or a non-auto-write default mode when the provider's current default
+auto-approves writes) before draining the backlog; `readOnly` does not override
+the Session's `yolo` auto-approval setting.
+Confirmed configuration is retained as ACP `config_option_update`
 events and restored when the provider resumes. Until initial configuration
 succeeds, ordinary startup retries retain the choices from the create command.
 When an ACP response omits its optional configuration list, startup uses options

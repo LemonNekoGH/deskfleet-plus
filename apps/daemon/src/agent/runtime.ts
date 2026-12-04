@@ -7,9 +7,9 @@ import { AgentJournal, errorMessage, liveTurn, requireActiveSession, timestamp }
 import { autoApprovePermission, type AgentCommand, type AgentInput, type AgentPermission, type AgentRun, type AgentSessionRecord, type AgentSnapshot, type AgentTurn } from "@deskfleet/protocol/agent"
 
 import { applyAgentConfiguration, readAgentConfiguration } from "./configuration.ts"
-import { agentComposerCatalog, agentConfiguration, agentPromptCapabilities, normalizeAgentConfigurationSelection, type AgentConfiguration, type AgentConfigurationSelection } from "@deskfleet/protocol/agent-configuration"
+import { agentComposerCatalog, agentConfiguration, agentPromptCapabilities, normalizeAgentConfigurationSelection, selectAgentOption, type AgentConfiguration, type AgentConfigurationSelection } from "@deskfleet/protocol/agent-configuration"
 import { AgentComposerCommands } from "./composer-commands.ts"
-import { savedAgentConfiguration } from "./session-configuration.ts"
+import { savedAgentConfiguration, selectReadOnlyMode } from "./session-configuration.ts"
 import { withRestoredSessionMode } from "@deskfleet/agent-core"
 import { AgentElicitations } from "./elicitations.ts"
 import type { AgentMcp, AgentMcpLease } from "./mcp.ts"
@@ -345,10 +345,17 @@ export class AgentRuntime {
       ]
       if (snapshot.session.superAgent) {
         appendedInstructions.push(
-          "You are acting as the DeskFleet Super Agent coordinator for this Team. Help the user plan and orchestrate work across Workspaces on this machine and across other consenting machines in the Team using the DeskFleet MCP tools. Describe work as dispatched when a tool confirms creation or delivery, and as complete only when the target Session reports completion.",
+          "You are acting as the DeskFleet Super Agent coordinator for this Team. Help the user plan and orchestrate work across Workspaces on this machine and other consenting Team machines.",
+          "For multi-assignment or independently reviewed work, create one deskfleet_team_objective with exact shared user constraints, targets and prerequisites. Execute returned Session commands with their original request IDs. Use deskfleet_session_ask and deskfleet_session_reply for worker questions. Inspect outstanding requests with deskfleet_session_waits.",
+          "On automated worker returns or reconnect, advance that objective (list if needed). Revise changed criteria and stop when requested. Read cited reports, clarify ambiguous candidates, and put selected reports in sourceReports for the receiving assignment. Await matching artifact verification and accept with the final conclusion. The conversation shows this stored conclusion automatically. Let that entry stand as the final response, including after a retry.",
         )
       }
       if (hasDeskfleetMcp) {
+        if (!snapshot.session.superAgent) {
+          appendedInstructions.push(
+            "For an assignment from another Session, use deskfleet_session_ask without a target to ask your assigning coordinator. Give the specific missing fact and wait for the correlated reply. Keep worker conclusions distinct from human approvals.",
+          )
+        }
         appendedInstructions.push(
           "Use the DeskFleet MCP Session tools (deskfleet_session_create, deskfleet_session_send, deskfleet_sessions, deskfleet_session, and deskfleet_session_history, plus their remote equivalents) for task orchestration—such as coordinating independent tasks, cross-workspace or cross-machine workflows, or dispatching work to specific Agents and models—not for subagent scenarios; keep routine in-task subagent work in your native subagents instead of spawning separate DeskFleet Sessions. Inspect available Agents and model parameters with deskfleet_providers and deskfleet_provider_configuration (or deskfleet_remote_machine and deskfleet_remote_provider_configuration) before selecting provider or model configuration.",
         )
@@ -398,6 +405,10 @@ export class AgentRuntime {
         ? this.#availableConfiguration ?? availableConfiguration ?? savedConfiguration.options
         : withRestoredSessionMode(responseOptions, savedConfiguration.options)
       this.#availableConfiguration = configOptions
+      if (savedConfiguration.readOnly && requested.mode === undefined) {
+        const readOnlyMode = selectReadOnlyMode(selectAgentOption(configOptions, "mode", "mode"))
+        if (readOnlyMode) requested.mode = readOnlyMode
+      }
       configOptions = await applyAgentConfiguration(connection, providerSessionId, configOptions, requested,
         options => { this.#availableConfiguration = options }, responseOptions === undefined)
       await this.#recordConfiguration(providerSessionId, configOptions)

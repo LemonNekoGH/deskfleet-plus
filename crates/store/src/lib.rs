@@ -1,6 +1,7 @@
 //! Persistent resource catalog, separate from transport and shared domain types.
 
 mod agent;
+pub use agent::sync::{HistoryCapture, HistoryCursor};
 mod catalog;
 pub mod entities;
 mod local;
@@ -10,7 +11,8 @@ mod super_agent_follow_up;
 pub use catalog::{Catalog, CatalogWorkspace};
 pub use local::{LocalCatalog, LocalSnapshot};
 pub use super_agent_follow_up::{
-    FollowUpActionWrite, FollowUpRunQuery, FollowUpRunWrite, FollowUpSourceWrite,
+    FollowUpActionWrite, FollowUpRunArchiveWrite, FollowUpRunQuery, FollowUpRunWrite,
+    FollowUpSourceWrite,
 };
 
 use deskfleet_migration::{Migrator, MigratorTrait};

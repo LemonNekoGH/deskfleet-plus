@@ -15,10 +15,12 @@ import { createCoordinatorTriageModel } from "../super-agent/triage.ts"
 import { superWorkspaces } from "../super-agent/workspaces.ts"
 import { AgentProviders } from "../providers/providers.ts"
 import { AgentSessions } from "../agent/sessions.ts"
+import { SessionDefaultsStore } from "../agent/session-defaults.ts"
 import { CentralAgentQuotas, type AgentQuotaAuthority } from "../agent/quotas.ts"
 import { AgentMcp } from "../agent/mcp.ts"
 import { dispatchMcp } from "../mcp/dispatch.ts"
 import { readRemoteAgentSettings } from "./host-settings.ts"
+import { SessionResultDelivery } from "../mcp/results.ts"
 import { RemoteMcp } from "../mcp/remote.ts"
 import { ScheduledTasks } from "../schedules/scheduled-tasks.ts"
 import { McpServers } from "../mcp/servers.ts"
@@ -67,18 +69,20 @@ async function openMachine(directory: string, hostDirectory: string, options: Ma
   let schedules: ScheduledTasks | undefined
   let providerUpdates: ProviderUpdates | undefined
   let mcp: AgentMcp | undefined
+  let resultsDelivery: SessionResultDelivery | undefined
   let remoteMcp: RemoteMcp | undefined
   let cleanup: WorktreeCleanup | undefined
   let stopping: Promise<void> | undefined
   let closing: Promise<void> | undefined
   const stop = () => stopping ??= (async () => {
+    const resultsStopped = resultsDelivery?.close()
     const followUpStopped = followUp?.close()
     const frontDeskStopped = frontDesk?.close()
     const coordinatorStopped = coordinator.close()
     const cleanupResults = await Promise.allSettled([cleanup?.close()])
     remoteMcp?.close()
     // Providers must close before awaiting a create/configure RPC they can unblock.
-    const results = await Promise.allSettled([followUpStopped, frontDeskStopped, coordinatorStopped, providerUpdates?.close(), schedules?.close(), mcp?.close(), central?.stop(), agents?.close()])
+    const results = await Promise.allSettled([resultsStopped, followUpStopped, frontDeskStopped, coordinatorStopped, providerUpdates?.close(), schedules?.close(), mcp?.close(), central?.stop(), agents?.close()])
     // Provider shutdown releases its ACP handles through the still-live terminal registry.
     const terminalResults = await Promise.allSettled([terminals.close()])
     const failures = [...cleanupResults, ...results, ...terminalResults].flatMap(result => result.status === "rejected" ? [result.reason] : [])
@@ -145,7 +149,13 @@ async function openMachine(directory: string, hostDirectory: string, options: Ma
       if (!central) throw new Error("Team allowance is unavailable")
       return central.quotaRequest(method, path, body)
     })
-    agents = new AgentSessions(catalog, catalog.native, options.agentProvider, providers, mcp, terminals, quotas)
+    const sessionDefaults = new SessionDefaultsStore(directory)
+    await sessionDefaults.init()
+    agents = new AgentSessions(catalog, catalog.native, options.agentProvider, providers, mcp, terminals, quotas, {
+      store: sessionDefaults,
+      coordinatorOptions: coordinator.options,
+      authorize: async actor => (actor.kind === "user" && central ? authorize(actor) : actor),
+    })
     await agents.init()
     await terminals.init()
     agents.onSessionArchive(worktreeId => terminals.stopOwned(worktreeId))
@@ -187,6 +197,7 @@ async function openMachine(directory: string, hostDirectory: string, options: Ma
     const defaultCoordinator = process.platform === "darwin" ? "codex" : "claude-code"
     const triageModel = createCoordinatorTriageModel({
       superStore,
+      sessionDefaults,
       providers: () => providers.metadata().providers,
       defaultCoordinator,
       coordinatorModel: coordinator.model,
@@ -221,11 +232,15 @@ async function openMachine(directory: string, hostDirectory: string, options: Ma
       registration: () => central?.status(),
       defaultCoordinator,
       attachments: new SuperAttachmentStore(directory, (uid, path) => catalog.attachments.fileGrant(uid, path)),
-      store: superStore, followUp, schedules: scheduleHost, agents, authorize, route: options.superRoute, ...workspaceHelpers,
+      store: superStore, sessionDefaults, followUp, schedules: scheduleHost, agents, authorize, route: options.superRoute, ...workspaceHelpers,
       providers: () => providers.metadata().providers,
     })
     central = new CentralClient(directory, operations, options.peers, undefined, remoteMcp, options.centralTransport, frontDesk.handle.bind(frontDesk), frontDesk.subscribeFeedback.bind(frontDesk))
-    const stopCentralReady = central.onReady(() => followUp?.notifyAuthorizeRecovered())
+    resultsDelivery = new SessionResultDelivery(agents.journal, request => central!.remoteMcp(request))
+    const stopCentralReady = central.onReady(() => {
+      followUp?.notifyAuthorizeRecovered()
+      void resultsDelivery!.recover().catch(error => console.warn("Session result recovery failed", error))
+    })
     await central.init()
     await followUp.init()
     await frontDesk.init()

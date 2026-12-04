@@ -2,8 +2,8 @@
 
 use deskfleet_model::{DirectoryBinding, DirectoryBindings, WorkspaceSession, Worktree};
 use deskfleet_store::{
-    CatalogWorkspace as StoredWorkspace, FollowUpActionWrite, FollowUpRunQuery, FollowUpRunWrite,
-    FollowUpSourceWrite, LocalCatalog, LocalSnapshot,
+    CatalogWorkspace as StoredWorkspace, FollowUpActionWrite, FollowUpRunArchiveWrite,
+    FollowUpRunQuery, FollowUpRunWrite, FollowUpSourceWrite, LocalCatalog, LocalSnapshot,
 };
 use napi::Result;
 use napi_derive::napi;
@@ -389,6 +389,42 @@ impl NativeCatalog {
     }
 
     #[napi]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_super_agent_follow_up_run_archive(
+        &self,
+        user_id: String,
+        workspace_id: String,
+        id: String,
+        archived: bool,
+        archived_at: Option<String>,
+        updated_at: String,
+    ) -> Result<Option<SuperAgentFollowUpRunRecord>> {
+        Ok(self
+            .catalog
+            .set_super_agent_follow_up_run_archive(FollowUpRunArchiveWrite {
+                id,
+                user_id,
+                workspace_id,
+                archived,
+                archived_at,
+                updated_at,
+            })
+            .await
+            .map_err(native_error)?
+            .map(|saved| SuperAgentFollowUpRunRecord {
+                id: saved.id,
+                user_id: saved.user_id,
+                workspace_id: saved.workspace_id,
+                source_kind: saved.source_kind,
+                source_id: saved.source_id,
+                run_key: saved.run_key,
+                created_at: saved.created_at,
+                updated_at: saved.updated_at,
+                record_json: saved.record_json,
+            }))
+    }
+
+    #[napi]
     pub async fn super_agent_follow_up_actions(
         &self,
         user_id: String,
@@ -577,6 +613,44 @@ impl NativeCatalog {
     }
 
     #[napi]
+    pub async fn agent_snapshots(&self, session_ids: Vec<String>) -> Result<String> {
+        let ids = session_ids
+            .into_iter()
+            .map(parse_id)
+            .collect::<Result<Vec<_>>>()?;
+        json(
+            self.catalog
+                .agent_snapshots(&ids)
+                .await
+                .map_err(native_error)?,
+        )
+    }
+
+    #[napi]
+    pub async fn agent_recovery_ids(&self) -> Result<String> {
+        json(
+            self.catalog
+                .agent_recovery_ids()
+                .await
+                .map_err(native_error)?,
+        )
+    }
+
+    #[napi]
+    pub async fn agent_creation_actors(&self, session_ids: Vec<String>) -> Result<String> {
+        let ids = session_ids
+            .into_iter()
+            .map(parse_id)
+            .collect::<Result<Vec<_>>>()?;
+        json(
+            self.catalog
+                .agent_creation_actors(&ids)
+                .await
+                .map_err(native_error)?,
+        )
+    }
+
+    #[napi]
     pub async fn agent_history(
         &self,
         session_id: String,
@@ -614,6 +688,28 @@ impl NativeCatalog {
         json(
             self.catalog
                 .agent_commands(parse_id(session_id)?)
+                .await
+                .map_err(native_error)?,
+        )
+    }
+
+    #[napi]
+    pub async fn agent_history_pages(&self, cursors: String) -> Result<String> {
+        let cursors = serde_json::from_str(&cursors).map_err(native_error)?;
+        json(
+            self.catalog
+                .agent_history_pages(cursors)
+                .await
+                .map_err(native_error)?,
+        )
+    }
+
+    #[napi]
+    pub async fn agent_history_captures(&self, cursors: String) -> Result<String> {
+        let cursors = serde_json::from_str(&cursors).map_err(native_error)?;
+        json(
+            self.catalog
+                .agent_history_captures(cursors)
                 .await
                 .map_err(native_error)?,
         )

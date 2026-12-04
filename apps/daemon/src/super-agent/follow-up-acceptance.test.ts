@@ -672,8 +672,11 @@ test("A6: cross-Worker PR matching enforces repo/workspace/owner/objective bound
   await h.agents.handle("_deskfleet/input/submit", { sessionId: w2.id, operationId: randomUUID(), delivery: "backlog", content: [{ type: "text", text: "Need factual root cause on acme/app#42" }] }, userA)
   await eventually(
     () => h.agents.journal.read(w2.id),
-    s => s.inputs.some(input => input.content.some(block => block.type === "text" && /token-lock\.ts/u.test(block.text))),
+    s => s.elicitations.some(q => q.state === "resolved" && JSON.stringify(q.response).includes("token-lock.ts"))
+      && s.turns.length === 1 && s.turns[0]!.state === "completed",
   )
+  const answered = await h.agents.journal.history(w2.id, "0", 200)
+  assert.ok(JSON.stringify(answered).includes("Answered elicitation:"))
   assert.equal(h.followUp.metrics().autoSupplements, 1)
 })
 
@@ -912,6 +915,7 @@ test("A10: multi-member isolation, shared-turn redaction, missing-author rejecti
   const postedSchedules: unknown[] = []
   const sync = new CentralSync(h.agents, h.catalog, h.providers, async (path, body) => {
     if (path === "/api/daemon/schedules") postedSchedules.push(structuredClone(body))
+    if (Array.isArray(body)) return body.map(page => ({ sessionId: page.sessionId, lastEventSeq: page.events.at(-1)?.seq ?? page.snapshotSeq ?? page.snapshot.session.lastEventSeq }))
     const payload = body as { snapshot?: { session?: { lastEventSeq?: string } }; snapshotSeq?: string; events?: { seq: string }[] } | undefined
     return { lastEventSeq: payload?.snapshot?.session?.lastEventSeq ?? payload?.snapshotSeq ?? payload?.events?.at(-1)?.seq ?? "0" }
   }, async () => false, h.schedules, undefined, true)

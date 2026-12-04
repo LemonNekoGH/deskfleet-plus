@@ -7,6 +7,7 @@ import type { Machine } from "@deskfleet/client/central"
 import type { SuperAgentByoaTarget, SuperAgentSession } from "@deskfleet/client/super-agent"
 import type { AgentActor } from "@deskfleet/protocol/agent"
 import { useAccountSession } from "../../composables/useAccountSession.ts"
+import { useAgentSessionRecovery } from "../../composables/useAgentSessionRecovery.ts"
 import { useConversationProjection } from "../../composables/useConversationProjection.ts"
 import { useFileTarget } from "../../composables/useFileTarget.ts"
 import { usePlatformClient } from "../../composables/usePlatformClient.ts"
@@ -23,6 +24,8 @@ import UiButton from "../common/UiButton.vue"
 import SessionComposer from "../composer/SessionComposer.vue"
 import AgentAuthStatus from "../session/AgentAuthStatus.vue"
 import AgentBacklog from "../session/AgentBacklog.vue"
+import SuperAgentConclusions from "./SuperAgentConclusions.vue"
+import { useSuperAgentConclusions } from "../../composables/useSuperAgentConclusions.ts"
 import AgentConversation from "../session/AgentConversation.vue"
 import AgentNotice from "../session/AgentNotice.vue"
 import AgentOutline from "../session/AgentOutline.vue"
@@ -57,9 +60,9 @@ let disposed = false
 onBeforeUnmount(() => { disposed = true })
 
 const refreshMachine = () => {
-  void fleet.refreshLocal().then(() => {
-    if (fleet.localDesktopTarget.online || client.agent.history) void agents.refresh()
-    if (fleet.localDesktopTarget.online || client.providers.display) void providers.refresh()
+  void fleet.refreshLocal({ background: true }).then(() => {
+    if (fleet.localDesktopTarget.online || client.agent.history) void agents.refresh(undefined, { background: true })
+    if (fleet.localDesktopTarget.online || client.providers.display) void providers.refresh({ background: true })
   })
 }
 onMounted(refreshMachine)
@@ -94,6 +97,11 @@ const resourceTarget = useFileTarget(() => props.machine.id)
 const view = computed(() => props.sessionId ? agents.views[props.sessionId] : undefined)
 const snapshot = computed(() => view.value?.snapshot ?? null)
 const projection = useConversationProjection(() => view.value?.events ?? [], snapshot)
+const { conclusions, error: conclusionError, refresh: refreshConclusions } = useSuperAgentConclusions(
+  () => props.teamId, () => props.sessionId, () => props.machine.id,
+  () => JSON.stringify([props.machine.online, snapshot.value?.session.lastCompletedSeq, snapshot.value?.turns.at(-1)?.state]),
+)
+const readingRevision = computed(() => [projection.value, conclusions.value])
 const usage = computed(() => selectUsage(view.value?.events ?? []))
 const run = computed(() => snapshot.value?.runs.at(-1))
 const activeTurn = computed(() => snapshot.value?.turns.find(turn => liveTurnStates.includes(turn.state)))
@@ -147,9 +155,7 @@ watchImmediate(() => props.sessionId, id => {
     void agents.open(id)
   }
 })
-watch(() => props.machine.online, online => {
-  if (online && props.sessionId) void agents.open(props.sessionId)
-})
+useAgentSessionRecovery(() => props.sessionId, () => props.machine.online)
 
 const suggestions = computed(() => [
   { label: t("superAgent.plan"), prompt: t("superAgent.planPrompt"), icon: Layers3 },
@@ -324,7 +330,7 @@ const composerDisabled = computed(() => {
     :session-id="sessionId"
     :loading="!!sessionId && !!view?.loading"
     :ready="!sessionId || !!snapshot"
-    :revision="projection"
+    :revision="readingRevision"
     :sidebar="!!account?.machine.value"
     show-composer
     :composer-active="active"
@@ -356,6 +362,7 @@ const composerDisabled = computed(() => {
           </UiButton>
         </div>
       </SessionWelcome>
+      <SuperAgentConclusions :conclusions="conclusions" :projection="projection" />
     </template>
 
     <template #outline="{ activeEntry, locateEntry }">
@@ -363,12 +370,15 @@ const composerDisabled = computed(() => {
     </template>
 
     <template #notices>
+      <ErrorNotice v-if="conclusionError" :error="conclusionError" :title="t('superAgent.conclusionsError')">
+        <UiButton size="sm" @click="refreshConclusions">{{ t("errors.retry") }}</UiButton>
+      </ErrorNotice>
       <AgentNotice v-if="!machine.online" tone="warning" :text="t('superAgent.byoaMachineOffline', { machine: machine.name })">
         <UiButton v-if="canConfigure" size="sm" @click="onOpenConfig">{{ t("superAgent.configure") }}</UiButton>
         <UiButton v-if="canConfigure && hostedConfigured" size="sm" @click="onSwitchToCloud">{{ t("superAgent.switchToCloud") }}</UiButton>
       </AgentNotice>
       <ErrorNotice v-if="actionError" :error="actionError" />
-      <ErrorNotice v-if="sessionId && !view?.loading && machine.online && (!connected || view?.error)" :title="t('agent.disconnected')" :error="view?.error || agents.error" :relay-denied-reason="view?.error ? view.relayDeniedReason : agents.error ? agents.relayDeniedReason : undefined">
+      <ErrorNotice v-if="sessionId && !view?.syncing && !view?.loading && machine.online && (!connected || view?.error)" :title="t('agent.disconnected')" :error="view?.error || agents.error" :relay-denied-reason="view?.error ? view.relayDeniedReason : agents.error ? agents.relayDeniedReason : undefined">
         <UiButton type="button" size="sm" :disabled="agents.state === 'connecting'" @click="runAction(() => agents.open(sessionId!))">{{ t("agent.reconnect") }}</UiButton>
       </ErrorNotice>
       <template v-if="sessionId && snapshot">

@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util"
 import { AgentChannel, type AgentChannelSessions } from "../agent/channel.ts"
 import { AGENT_CHANNEL, type AgentActor, type AgentMethod } from "@deskfleet/protocol/agent"
 import type { ControlPeers } from "../control/server.ts"
-import { desktopErrorEvent, desktopStartupCleanupFailure, encoderFailure, type DesktopStart, type IceCandidate } from "@deskfleet/protocol/control"
+import { desktopErrorEvent, desktopStartupCleanupFailure, desktopStartupFailure, type DesktopStart, type IceCandidate } from "@deskfleet/protocol/control"
 import type { LocalPeerGrant, MachineCredentials, PeerAuthorization, PeerOffer, PeerSignal } from "@deskfleet/protocol/central"
 import { TerminalChannel } from "../terminals/channel.ts"
 import { TERMINAL_CHANNEL } from "@deskfleet/protocol/terminal"
@@ -22,6 +22,7 @@ const AGENT_READ = new Set<AgentMethod>([
   "_deskfleet/session/list", "_deskfleet/session/subscribe", "_deskfleet/session/history", "_deskfleet/command/get",
   "_deskfleet/session/read", "_deskfleet/session/unread",
   "_deskfleet/session/configuration", "_deskfleet/agent/configuration", "_deskfleet/agent/usage",
+  "_deskfleet/session-defaults/get", "_deskfleet/session-defaults/coordinator-options",
 ])
 const AGENT_EXECUTE = new Set<AgentMethod>([
   "_deskfleet/git/prepare",
@@ -29,6 +30,7 @@ const AGENT_EXECUTE = new Set<AgentMethod>([
   "_deskfleet/input/submit", "_deskfleet/input/steer", "_deskfleet/input/withdraw", "_deskfleet/input/retry",
   "_deskfleet/turn/cancel", "_deskfleet/permission/respond", "_deskfleet/session/resume", "_deskfleet/session/stop", "_deskfleet/session/yolo",
   "_deskfleet/elicitation/respond",
+  "_deskfleet/session-defaults/set",
 ])
 
 interface AuthorizedChannels {
@@ -185,8 +187,11 @@ export class AuthorizedPeers {
         this.#signal(params.peerId, { kind: "error", error: error instanceof Error ? error.message : String(error) })
         void this.close(params.peerId).catch(cleanup => console.error("Peer cleanup failed", cleanup))
       }
-      Object.assign(owned, this.#channels(params.peerId, owned, (data, isString) => isString
-        ? peer.sendText(TERMINAL_CHANNEL, data.toString("utf8")) : peer.sendData(purpose === "files" ? FILES_CHANNEL : AGENT_CHANNEL, data), failure))
+      Object.assign(owned, this.#channels(params.peerId, owned, (data, isString) => {
+        if (isString) return peer.sendText(TERMINAL_CHANNEL, data.toString("utf8"))
+        if (purpose === "files") return peer.sendData(FILES_CHANNEL, data)
+        return peer.sendData(AGENT_CHANNEL, data, true)
+      }, failure))
       if (purpose === "mux") owned.mux = new AuthorizedMux({
         peer,
         authorize: () => { this.#live(params.peerId) },
@@ -413,8 +418,7 @@ export class AuthorizedPeers {
       this.#live(id, "desktop:stream")
       owned.desktopStart = "started"
     } catch (error) {
-      const failure = native.takeMediaFailure?.()
-      const startupError = failure?.reason === "encoder" ? encoderFailure(failure.message) : error
+      const startupError = desktopStartupFailure(error, native.takeMediaFailure?.())
       try { await this.close(id) }
       catch (cleanup) {
         throw desktopStartupCleanupFailure(startupError, cleanup)

@@ -1,3 +1,4 @@
+import { stopObjective } from "./objective.ts"
 import { randomUUID } from "node:crypto"
 import { turnSteering, type AgentActor, type AgentInput, type AgentSnapshot } from "@deskfleet/protocol/agent"
 import type { SuperStop, SuperStopState } from "@deskfleet/protocol/super-agent"
@@ -41,9 +42,10 @@ export function requestWorkspaceStop(state: SuperUserState, request: SuperStop, 
     source.state = "stopped"
     return { intents, routeId: source.id }
   }
+  const stoppedBranches = stopObjective(room, source.id, request.ticketId)
   const branches = state.intents.filter(item => item.roomId === room.workspaceId && item.messageId === source.id &&
-    (!request.ticketId || item.ticketId === request.ticketId) && (item.phase !== "withdrawn" || item.stop))
-  if (request.ticketId && !branches.length) throw new Error("Ticket does not belong to this request")
+    (stoppedBranches ? stoppedBranches.includes(item.id) : !request.ticketId || item.ticketId === request.ticketId) && (item.phase !== "withdrawn" || item.stop))
+  if (request.ticketId && !stoppedBranches && !branches.length) throw new Error("Ticket does not belong to this request")
   for (const intent of branches) {
     if (intent.operation === "stop" || intent.phase === "failed" || intent.stop && visibleStopState(intent.stop) !== "unconfirmed") continue
     const prior = intent.stop
@@ -98,7 +100,7 @@ export async function stopWorkspaceDispatch(workers: SuperWorkers, intent: Dispa
   if (submitted && (submitted.method !== "_deskfleet/input/submit" || submitted.actor.userId !== actor.userId ||
     intent.sessionId && submitted.sessionId !== intent.sessionId)) return { state: "unconfirmed" }
   if (!intent.inputId && !submitted) {
-    if (intent.phase !== "working" && intent.phase !== "planned") return { state: "unconfirmed" }
+    if (intent.phase !== "working" && intent.phase !== "planned" && intent.phase !== "failed") return { state: "unconfirmed" }
     // A restart can land between native creation and storing the binding in the project.
     const creation = !intent.sessionId && await workers.journal.command(intent.createId)
     if (creation) {

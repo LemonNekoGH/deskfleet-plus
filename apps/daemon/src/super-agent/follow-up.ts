@@ -559,8 +559,12 @@ export class SuperFollowUpService {
           ?? inferDefaultDeliveryPolicy(task.title, task.prompt)
         const targetKind = task.target.kind === "existing" ? "existing" : task.target.context
 
-        if (!existing) {
-          await this.subscribeSchedule({
+        if (
+          !existing
+          || existing.state.pausedReason === "awaiting_authorization"
+          || (options.advanceExistingCursors && (!existing.state.enabled || existing.state.pausedReason === "user_stopped"))
+        ) {
+          const source = await this.subscribeSchedule({
             userId,
             workspaceId: task.workspaceId,
             scheduleId: task.id,
@@ -568,21 +572,11 @@ export class SuperFollowUpService {
             targetKind,
             deliveryPolicy,
             enabled: true,
+            preserveOptOut: !options.advanceExistingCursors,
             scheduleVersion: inspected.version,
           })
-          adoptedScheduleCount += 1
-        } else if (existing.state.pausedReason === "awaiting_authorization" || (options.advanceExistingCursors && (!existing.state.enabled || existing.state.pausedReason === "user_stopped"))) {
-          if (existing.state.deferredPrePauseRuns?.length) hasDeferredPrePause = true
-          await this.subscribeSchedule({
-            userId,
-            workspaceId: task.workspaceId,
-            scheduleId: task.id,
-            scheduleTitle: task.title,
-            targetKind,
-            deliveryPolicy,
-            enabled: true,
-            scheduleVersion: inspected.version,
-          })
+          if (source.state.optedOut) continue
+          if (source.state.deferredPrePauseRuns?.length) hasDeferredPrePause = true
           adoptedScheduleCount += 1
         } else if (existing.state.enabled && !existing.state.pausedReason) {
           if (existing.state.deferredPrePauseRuns?.length) hasDeferredPrePause = true
@@ -1277,6 +1271,7 @@ export class SuperFollowUpService {
     enabled: boolean
     awaitingAuthorization?: boolean
     optOutOnCreate?: boolean
+    preserveOptOut?: boolean
     reconfirmOwnership?: boolean
     scheduleVersion?: number
   }): Promise<FollowUpSourceRecord> {
@@ -1304,6 +1299,8 @@ export class SuperFollowUpService {
             : { pausedReason: "user_stopped" as const, pausedAt: now, optedOut: true }),
       }),
       state => {
+        // A user opt-out can commit after the takeover scan reads the source.
+        if (params.preserveOptOut && state.optedOut) return
         state.deliveryPolicy = params.deliveryPolicy
         state.scheduleTitle = params.scheduleTitle
         state.targetKind = params.targetKind
@@ -1550,6 +1547,39 @@ export class SuperFollowUpService {
       else if (run.evidenceAvailability !== "restricted" && run.evidenceAvailability !== "partial") run.evidenceAvailability = "available"
     }
     return page
+  }
+
+  async archiveRun(
+    params: { workspaceId: string; runRecordId: string; archived: boolean },
+    actor: AgentActor,
+  ): Promise<FollowUpRunRecord> {
+    if (actor.kind !== "user" || !actor.userId || !actor.deviceId) {
+      throw new Error("A verified user and device are required")
+    }
+    const uid = actor.userId
+    await this.#deps.authorize(actor)
+    const workspaces = await this.#deps.workspaces(uid)
+    if (!workspaces.some(ws => ws.id === params.workspaceId)) {
+      throw new Error("Workspace not found in this registration")
+    }
+    const now = this.#nowIso()
+    const updated = await this.#deps.followUpStore.setRunArchive({
+      userId: uid,
+      workspaceId: params.workspaceId,
+      runRecordId: params.runRecordId,
+      archived: params.archived,
+      archivedAt: params.archived ? now : undefined,
+      updatedAt: now,
+    })
+    if (!updated) throw new Error("Unknown follow-up run in this workspace")
+    if (updated.sessionId) {
+      const liveSessions = new Map((await this.#deps.agents.journal.list()).map(s => [s.id, s]))
+      const live = liveSessions.get(updated.sessionId)
+      if (!live) updated.evidenceAvailability = "deleted"
+      else if (live.archiveState !== "active") updated.evidenceAvailability = "archived"
+      else if (updated.evidenceAvailability !== "restricted" && updated.evidenceAvailability !== "partial") updated.evidenceAvailability = "available"
+    }
+    return updated
   }
 
   #triggerScheduleDrain(): void {

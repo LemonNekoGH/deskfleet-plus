@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve } from "node:path"
 import { openCatalog, type NativeCatalog } from "@deskfleet/native"
 import type { AgentSessionContext, AgentSessionRecord } from "@deskfleet/protocol/agent"
 import type { CatalogDirectory, CatalogEvent, CatalogMethods, CatalogRequest, CatalogSnapshot } from "@deskfleet/protocol/catalog"
-import { GitHubBranches } from "../git/github-branches.ts"
+import { checkoutGithubBranches, GitHubBranches } from "../git/github-branches.ts"
 import type { GitPreparedRevision } from "@deskfleet/protocol/git"
 import { SessionAttachments } from "../agent/attachments.ts"
 import { ManagedSessionWorktrees } from "../worktrees/session-worktrees.ts"
@@ -87,7 +87,17 @@ export class DaemonCatalog {
     const sessions = JSON.parse(records) as AgentSessionRecord[]
     const inactive = new Set(sessions
       .filter(session => session.archiveState !== "active" || session.lifecycle !== "ready").map(session => session.id))
-    return { ...snapshot, sessionIds: sessions.map(session => session.id), ...await this.#github.snapshot(snapshot, inactive) }
+    const sessionArchiveStates: NonNullable<CatalogSnapshot["sessionArchiveStates"]> = {}
+    for (const session of sessions) {
+      if (session.lifecycle === "deleting") continue
+      sessionArchiveStates[session.id] = { archiveState: session.archiveState, lastEventSeq: session.lastEventSeq }
+    }
+    return {
+      ...snapshot,
+      sessionIds: sessions.map(session => session.id),
+      sessionArchiveStates,
+      ...await this.#github.snapshot(snapshot, inactive),
+    }
   }
 
   async provisionSession(id: string, workspaceId: string | undefined, context: AgentSessionContext, baseBranch?: string, baseRevisions?: GitPreparedRevision[], cwd?: string): Promise<void> {
@@ -110,6 +120,8 @@ export class DaemonCatalog {
     if (!this.#sessions) throw new Error("Local catalog is not available")
     await this.#sessions.prepareArchive(sessionId)
   }
+
+  checkoutGithubBranches = checkoutGithubBranches
 
   getWorktreePreferences() { return readWorktreePreferences(this.#hostDirectory) }
 

@@ -50,6 +50,8 @@ export interface DesktopStart {
   sessionId: string
   displayId: number
   control?: boolean
+  /** Keep the negotiated codec when automatic network policy would replace it. */
+  forceCodec?: boolean
   /** Initial delivery on the negotiated audio track, applied before capture starts. */
   audio?: boolean
   fps?: number
@@ -60,13 +62,13 @@ export interface DesktopStart {
   maxHeight?: number
 }
 
-/** Omitted by older daemons. Only `"encoder"` may open another peer. */
-export type DesktopErrorReason = "encoder" | "accessibility"
+/** Native viewers can retry PyroWave after a low-bandwidth downgrade. */
+export type DesktopErrorReason = "encoder" | "lowBandwidth" | "accessibility"
 
 const ACCESSIBILITY_PERMISSION_FAILURE = "desktop control needs Accessibility permission on the remote Mac"
 
 export function isDesktopErrorReason(reason: unknown): reason is DesktopErrorReason {
-  return reason === "encoder" || reason === "accessibility"
+  return reason === "encoder" || reason === "lowBandwidth" || reason === "accessibility"
 }
 
 /** Classify desktop failures at the native boundary and preserve a reason already carried by transport errors. */
@@ -87,6 +89,13 @@ export type DesktopEvent =
 
 export function desktopErrorEvent(sessionId: string, error: string, reason?: string | null): Extract<DesktopEvent, { kind: "error" }> {
   return { sessionId, kind: "error", error, ...(isDesktopErrorReason(reason) ? { reason } : {}) }
+}
+
+/** Native startup can fail before the daemon forwards the matching peer event. */
+export function desktopStartupFailure(error: unknown, failure?: { message: string; reason?: string | null } | null): unknown {
+  return failure && isDesktopErrorReason(failure.reason)
+    ? Object.assign(new Error(failure.message), { reason: failure.reason })
+    : error
 }
 
 export function encoderFailure(message: string): Error & { reason: DesktopErrorReason } {
@@ -146,6 +155,7 @@ export interface ControlMethods extends CatalogMethods, FilesystemMethods, Provi
   centralEnroll: { params: MachineEnrollment; result: CentralStatus }
   localOpen: { params: { peerId: string; token: string; teamId: string; machineId: string }; result: null }
   localSend: { params: { peerId: string; data: string; isString: boolean }; result: null }
+  /** One-way credit release on the claiming control socket. */
   localAck: { params: { peerId: string; sequence: number }; result: null }
   localClose: { params: { peerId: string }; result: null }
   hello: { params: { token: string }; result: LocalDaemonInfo }
@@ -180,3 +190,5 @@ export interface DaemonDiscovery {
 export const MAX_CONTROL_MESSAGE_BYTES = 256 * 1024
 /** DataChannel messages are chunked before crossing the discovery IPC socket. */
 export const MAX_LOCAL_MESSAGE_BYTES = 64 * 1024
+export const LOCAL_CHANNEL_BUFFER_BYTES = 1024 * 1024
+export const LOCAL_CHANNEL_BUFFER_MESSAGES = 1024

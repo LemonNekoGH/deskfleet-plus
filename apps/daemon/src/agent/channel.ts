@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto"
-import { setTimeout as delay } from "node:timers/promises"
 import { promisify } from "node:util"
 import { gzip } from "node:zlib"
 import type { AgentLiveUpdate } from "@deskfleet/protocol/agent-live"
@@ -45,7 +44,9 @@ interface GitSubscription { stop?: () => void }
 
 const METHODS = new Set<AgentMethod>([
   "_deskfleet/composer/references", "_deskfleet/composer/resolve",
-  "_deskfleet/agent/configuration", "_deskfleet/agent/usage", "_deskfleet/session/configuration", "_deskfleet/session/configure", "_deskfleet/session/switch-agent",
+  "_deskfleet/agent/configuration", "_deskfleet/agent/usage",
+  "_deskfleet/session-defaults/get", "_deskfleet/session-defaults/set", "_deskfleet/session-defaults/coordinator-options",
+  "_deskfleet/session/configuration", "_deskfleet/session/configure", "_deskfleet/session/switch-agent",
   "_deskfleet/session/list", "_deskfleet/session/create", "_deskfleet/session/fork", "_deskfleet/session/subscribe", "_deskfleet/session/history",
   "_deskfleet/session/read", "_deskfleet/session/unread",
   "_deskfleet/input/submit", "_deskfleet/input/steer", "_deskfleet/input/withdraw", "_deskfleet/input/retry",
@@ -57,7 +58,6 @@ const METHODS = new Set<AgentMethod>([
 ])
 const MAX_PENDING_REQUESTS = 128
 const MAX_QUEUED_BYTES = AGENT_MESSAGE_BYTES * 2
-const SEND_TIMEOUT_MS = 30_000
 const gzipAsync = promisify(gzip)
 
 function object(value: unknown): value is JsonObject {
@@ -85,7 +85,6 @@ export class AgentChannel {
   readonly #permissionCalls = new Map<string, PermissionCall>()
   readonly #requests = new Set<RpcId>()
   readonly #decoder = new TextDecoder("utf-8", { fatal: true })
-  readonly #closing = new AbortController()
   #fragments: Uint8Array[] = []
   #fragmentBytes = 0
   #requestBytes = 0
@@ -141,7 +140,6 @@ export class AgentChannel {
   close(): void {
     if (this.#closed) return
     this.#closed = true
-    this.#closing.abort()
     clearImmediate(this.#writeScheduled)
     this.#writeScheduled = undefined
     this.#sessions.leaveAll?.(this.#connectionId)
@@ -218,7 +216,7 @@ export class AgentChannel {
         this.#initialized = true
         this.#queue({ jsonrpc: "2.0", id, result: {
           protocolVersion: 1,
-          agentInfo: { name: "deskfleet", title: "DeskFleet", version: "0.25.0" },
+          agentInfo: { name: "deskfleet", title: "DeskFleet", version: "0.27.1" },
           agentCapabilities: { _meta: { deskfleet: { sessions: true, maxMessageBytes: AGENT_MESSAGE_BYTES } } },
           _meta: { deskfleet: { identity: this.#sessions.journal.identity } },
         } })
@@ -260,7 +258,7 @@ export class AgentChannel {
         if (!this.#closed) this.#queue({ jsonrpc: "2.0", id, result: null })
         return
       }
-      if (this.#sessions.superAgent && ["snapshot", "summary", "markRead", "send", "stop", "correct", "linkMessage", "createTicket", "settings", "history", "archiveTicket", "followUpAuth", "followUpSources", "followUpUpdateSource", "followUpRuns", "feedbackProcess"].some(name => method === `_deskfleet/super-agent/${name}`)) {
+      if (this.#sessions.superAgent && ["snapshot", "summary", "markRead", "send", "stop", "correct", "linkMessage", "createTicket", "settings", "history", "archiveTicket", "archiveFollowUpRun", "followUpAuth", "followUpSources", "followUpUpdateSource", "followUpRuns", "feedbackProcess"].some(name => method === `_deskfleet/super-agent/${name}`)) {
         const result = await this.#sessions.superAgent(method, params, this.#actor)
         if (!this.#closed) this.#queue({ jsonrpc: "2.0", id, result })
         return
@@ -513,34 +511,9 @@ export class AgentChannel {
     this.#writing = true
     try {
       while (!this.#closed && this.#outgoing.length) {
-        // NDJSON is a byte stream: a frame can contain several messages or part
-        // of one. Keep the same bytes in flight when retrying backpressure.
+        // Each transport waits for capacity and releases the write on close.
         const chunk = this.#chunk()
-        const deadline = Date.now() + SEND_TIMEOUT_MS
-        for (;;) {
-          let timer: ReturnType<typeof setTimeout> | undefined
-          const stopped = () => rejectStopped(new Error("ACP channel closed"))
-          let rejectStopped!: (error: Error) => void
-          try {
-            const stopping = new Promise<never>((_, reject) => { rejectStopped = reject })
-            this.#closing.signal.addEventListener("abort", stopped, { once: true })
-            await Promise.race([
-              this.#send(chunk),
-              stopping,
-              new Promise<never>((_, reject) => {
-                timer = setTimeout(() => reject(new Error("ACP send buffer stalled")), Math.max(1, deadline - Date.now()))
-              }),
-            ])
-            break
-          } catch (error) {
-            if (!/backpressure|send buffer is full/i.test(errorMessage(error)) || Date.now() >= deadline) throw error
-            await delay(10, undefined, { signal: this.#closing.signal })
-            if (this.#closed) return
-          } finally {
-            clearTimeout(timer)
-            this.#closing.signal.removeEventListener("abort", stopped)
-          }
-        }
+        await this.#send(chunk)
         this.#queuedBytes = Math.max(0, this.#queuedBytes - chunk.byteLength)
       }
     } catch (error) { this.#fail(error) }
