@@ -100,6 +100,7 @@ if (import.meta.main) {
     {
       ...process.env,
       ...iosDeviceCargoEnv(),
+      ...(process.env.LIBCLANG_PATH ? {} : { LIBCLANG_PATH: join(rustyV8Dir, "third_party/rust-toolchain/lib") }),
       V8_FROM_SOURCE: "1",
       EXTRA_GN_ARGS: TXM_V8_EXTRA_GN_ARGS,
     },

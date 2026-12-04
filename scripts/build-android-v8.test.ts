@@ -83,12 +83,22 @@ test("packageAndroidV8Archive tars librusty_v8.a, src_binding.rs, args.gn, and w
   assert.equal(shaFile, `${sha256}  ${ANDROID_V8_ARCHIVE_FILENAME}\n`)
 })
 
-test("android-v8 GitHub workflow publishes prerelease archive without marking latest", () => {
+test("android-v8 and ios-v8-txm workflows use locked setup-mise tools and publish prereleases", () => {
   const workflowPath = join(repoRoot, ".github/workflows/android-v8.yml")
   assert.equal(existsSync(workflowPath), true)
   const yaml = readFileSync(workflowPath, "utf8")
+  assert.match(yaml, /uses:\s*\.\/\.github\/actions\/setup-mise\b/)
+  assert.match(yaml, /tools:\s*node rust\b/)
+  assert.doesNotMatch(yaml, /tools:.*\b(?:ninja|python)\b/)
+  assert.match(yaml, /ninja-build/)
   assert.match(yaml, /node scripts\/build-android-v8\.ts/)
   assert.match(yaml, /android-v8-152\.2\.0/)
   assert.match(yaml, /--prerelease/)
   assert.match(yaml, /--latest=false/)
+
+  const iosWorkflowPath = join(repoRoot, ".github/workflows/ios-v8-txm.yml")
+  const iosYaml = readFileSync(iosWorkflowPath, "utf8")
+  assert.match(iosYaml, /uses:\s*\.\/\.github\/actions\/setup-mise\b/)
+  assert.match(iosYaml, /tools:\s*node rust\b/)
+  assert.doesNotMatch(iosYaml, /tools:.*\b(?:ninja|python)\b/)
 })

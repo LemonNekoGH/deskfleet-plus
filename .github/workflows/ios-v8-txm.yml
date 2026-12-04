@@ -29,12 +29,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up build environment
-        uses: ./.github/actions/setup-build
+      - name: Install locked toolchain
+        uses: ./.github/actions/setup-mise
         with:
           github-token: ${{ github.token }}
-          tools: node rust ninja python
-          install-native-deps: "false"
+          tools: node rust
+
+      - name: Ensure ninja and python3 are available
+        run: |
+          python3 --version
+          if ! command -v ninja >/dev/null 2>&1; then
+            brew install ninja
+          fi
 
       - name: Build TXM-patched librusty_v8.a for iOS arm64
         run: node scripts/build-ios-v8-txm.ts

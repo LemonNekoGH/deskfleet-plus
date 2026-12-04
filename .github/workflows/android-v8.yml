@@ -29,12 +29,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up build environment
-        uses: ./.github/actions/setup-build
+      - name: Install locked toolchain
+        uses: ./.github/actions/setup-mise
         with:
           github-token: ${{ github.token }}
-          tools: node rust ninja python
-          install-native-deps: "false"
+          tools: node rust
+
+      - name: Install V8 GN build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            ca-certificates curl git unzip xz-utils python3 ninja-build build-essential pkg-config libglib2.0-dev
 
       - name: Build librusty_v8.a for Android arm64
         run: node scripts/build-android-v8.ts
