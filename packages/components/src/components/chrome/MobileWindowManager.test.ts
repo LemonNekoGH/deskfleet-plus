@@ -6,10 +6,12 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest"
 import { platformClientKey } from "../../composables/usePlatformClient.ts"
 import { i18n } from "../../i18n/index.ts"
 import { router } from "../../router/index.ts"
+import { useAppearanceStore } from "../../stores/appearance.ts"
 import { useFleetStore } from "../../stores/fleet.ts"
 import { useLayoutStore } from "../../stores/layout.ts"
 import { useTerminalsStore } from "../../stores/terminals.ts"
 import { catalogFixture, sessionId, workspaceId } from "../../test/catalog.ts"
+import { finishFakeAnim, mockElementAnimate, type FakeAnim } from "../../test/waapi-animate.ts"
 import MobileWindowManager from "./MobileWindowManager.vue"
 
 let wrapper: VueWrapper | undefined
@@ -21,6 +23,8 @@ beforeEach(() => {
 afterEach(async () => {
   wrapper?.unmount(); wrapper = undefined
   disposePinia(pinia)
+  delete document.documentElement.dataset.keyboardOpen
+  delete document.documentElement.dataset.visualKeyboardOpen
   window.localStorage.clear()
   vi.restoreAllMocks()
   await router.replace("/")
@@ -184,12 +188,8 @@ test("mobile overview creates, persists lazily, activates, and closes web previe
 
 test("selecting a non-first view from animated overview aligns pager scrollLeft after overflow-x-auto is restored", async () => {
   vi.spyOn(window, "matchMedia").mockImplementation(query => Object.assign(new EventTarget(), { matches: query.includes("max-width"), media: query }) as MediaQueryList)
-  const anims: Array<{ onfinish: (() => void) | null; cancel: ReturnType<typeof vi.fn> }> = []
-  const animSpy = vi.spyOn(HTMLElement.prototype, "animate").mockImplementation(() => {
-    const anim = { onfinish: null as (() => void) | null, cancel: vi.fn() }
-    anims.push(anim)
-    return anim as unknown as Animation
-  })
+  const anims: FakeAnim[] = []
+  const animSpy = mockElementAnimate(anims)
   const origClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth")
   Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get() { return 390 } })
   try {
@@ -206,13 +206,13 @@ test("selecting a non-first view from animated overview aligns pager scrollLeft 
     await view.get("[data-open-overview]").trigger("click")
     await flushPromises()
     expect(anims.length).toBeGreaterThan(0)
-    anims.splice(0).forEach(a => a.onfinish?.())
+    anims.splice(0).forEach(finishFakeAnim)
     await flushPromises()
 
     await view.get('[data-view-overview] [aria-label="Changes"]').trigger("click")
     await flushPromises()
     expect(anims.length).toBeGreaterThan(0)
-    anims.splice(0).forEach(a => a.onfinish?.())
+    anims.splice(0).forEach(finishFakeAnim)
     await flushPromises()
 
     expect(pager.classList.contains("overflow-x-auto")).toBe(true)
@@ -221,4 +221,50 @@ test("selecting a non-first view from animated overview aligns pager scrollLeft 
     animSpy.mockRestore()
     if (origClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientWidth)
   }
+})
+
+test("keeps the session bar at the top until mobileBottomBar is enabled, then docks it below the viewport and hides it on keyboard open", async () => {
+  const view = await setup({ platform: "web", mobile: true })
+  const appearance = useAppearanceStore(pinia)
+  const main = view.get("[data-mobile-windows]").element
+  const viewportEl = view.get("[data-mobile-viewport]").element
+  const bar = view.get<HTMLElement>("main[data-mobile-windows] > header").element
+
+  // Default off: top bar stays above the viewport even when the soft keyboard opens.
+  expect(main.firstElementChild).toBe(bar)
+  expect(bar.hasAttribute("data-mobile-bottom-bar")).toBe(false)
+  document.documentElement.dataset.keyboardOpen = "true"
+  await flushPromises()
+  expect(bar.style.display).not.toBe("none")
+  delete document.documentElement.dataset.keyboardOpen
+  await flushPromises()
+
+  // Enabled in Appearance: frees top space, docks below the viewport, and hides on keyboard open.
+  appearance.settings.mobileBottomBar = true
+  await flushPromises()
+  expect(main.firstElementChild).toBe(viewportEl)
+  expect(main.lastElementChild).toBe(bar)
+  expect(bar.hasAttribute("data-mobile-bottom-bar")).toBe(true)
+  expect(viewportEl.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  expect(bar.style.display).not.toBe("none")
+
+  document.documentElement.dataset.keyboardOpen = "true"
+  await flushPromises()
+  expect(bar.style.display).toBe("none")
+
+  delete document.documentElement.dataset.keyboardOpen
+  document.documentElement.dataset.visualKeyboardOpen = "true"
+  await flushPromises()
+  expect(bar.style.display).toBe("none")
+
+  delete document.documentElement.dataset.visualKeyboardOpen
+  await flushPromises()
+  expect(bar.style.display).not.toBe("none")
+
+  // Opening the overview keeps its close control reachable even if keyboardOpen lags.
+  await view.get("[data-open-overview]").trigger("click")
+  await flushPromises()
+  document.documentElement.dataset.keyboardOpen = "true"
+  await flushPromises()
+  expect(bar.style.display).not.toBe("none")
 })

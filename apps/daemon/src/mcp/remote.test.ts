@@ -247,11 +247,29 @@ test("remote requests cannot cross Teams, impersonate the source, or tunnel Agen
     await assert.rejects(f.service.handle("remoteMcpDiscover", changed, actor, target), /delegated user/)
   }
   await assert.rejects(f.service.handle("remoteMcpDiscover", source, undefined, target), /delegated user/)
-  for (const method of ["_deskfleet/input/submit", "scheduleRun", "remoteMcp/mcpCall"]) await assert.rejects(f.call(method), /Unsupported/)
+  for (const method of ["_deskfleet/input/submit", "providerRemove", "remoteMcp/mcpCall"]) await assert.rejects(f.call(method), /Unsupported/)
   await assert.rejects(f.call("mcpCall", { serverId: "deskfleet", name: "deskfleet_schedule_run", arguments: {} }), /not found/)
   await assert.rejects(f.call("history", { sessionId: "s", afterSeq: "0", limit: 201 }), /limit/)
   await assert.rejects(f.call("history", { sessionId: "s", afterSeq: "-1" }), /afterSeq/)
   await assert.rejects(f.call("sessions", { userId: "forged" }), /Unrecognized key/i)
   f.service.close()
   await assert.rejects(f.call("sessions"), /stopping/)
+})
+
+test("delegated file handles retain their owner's cleanup rights when access changes", async t => {
+  const f = await fixture(t)
+  await writeRemoteAgentSettings(f.directory, { allowRead: true, allowOperate: true })
+  const path = join(f.directory, "notes.txt")
+  await writeFile(path, "notes")
+  const call = (sessionId: string, operation: "filesRead" | "filesWrite", method: string, params: Record<string, unknown>) =>
+    f.service.handle("remoteMcp", { source: { ...source, sessionId }, operation, arguments: { method, params } }, actor, target)
+  const { value: { readId } } = await call("reader", "filesRead", "openRead", { path }) as { value: { readId: string } }
+  const { value: { transferId } } = await call("writer", "filesWrite", "begin", {
+    directory: f.directory, name: "pending.txt", kind: "file", conflict: "ask",
+  }) as { value: { transferId: string } }
+  await writeRemoteAgentSettings(f.directory, { allowRead: false, allowOperate: false })
+  await assert.rejects(call("writer", "filesRead", "closeRead", { readId }), /does not allow/)
+  await assert.rejects(call("reader", "filesWrite", "abort", { transferId }), /does not allow/)
+  assert.deepEqual(await call("reader", "filesRead", "closeRead", { readId }), { value: null })
+  assert.deepEqual(await call("writer", "filesWrite", "abort", { transferId }), { value: null })
 })

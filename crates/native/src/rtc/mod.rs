@@ -42,12 +42,12 @@ use std::time::Duration;
 
 use bytes::Bytes;
 pub use channels::MAX_DATA_MESSAGE_SIZE;
-pub use receive::{ReceivedVideoPacket, VideoReceiver};
+pub use receive::{AudioReceiver, ReceivedVideoPacket, VideoReceiver};
 use rtc::interceptor::Slot;
 use rtc::media::Sample;
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 use sample_track::SampleTrack;
-use tokio::sync::{Mutex, broadcast, watch};
+use tokio::sync::{Mutex, Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 pub use types::{
     IceCandidate, IceServer, LanPathStatus, PeerConfig, PeerError, PeerEvent, PeerState, Result,
@@ -57,10 +57,12 @@ use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
 use webrtc::peer_connection::{
     CongestionFeedback, PeerConnection, PeerConnectionBuilder, RTCConfigurationBuilder,
     RTCIceCandidateInit, RTCIceServer, RTCIceTransportPolicy, RTCSessionDescription, Registry,
-    configure_congestion_control, register_default_interceptors,
+    SettingEngineBuilder, configure_congestion_control, register_default_interceptors,
 };
 
-const EVENT_CAPACITY: usize = 256;
+const EVENT_CAPACITY: usize = 4_096;
+const SCTP_MAX_RECEIVE_BUFFER_BYTES: u32 = 8 * 1024 * 1024;
+const _: () = assert!(channels::DATA_EVENT_CAPACITY < EVENT_CAPACITY);
 
 /// One independently owned peer connection. Call [`close`](Self::close) when
 /// its session ends; dropping it schedules best-effort asynchronous cleanup.
@@ -72,11 +74,13 @@ pub struct Peer {
     video_codec: Option<VideoCodec>,
     receiving_video: bool,
     video_receiver: StdMutex<Option<VideoReceiver>>,
+    audio_receiver: StdMutex<Option<AudioReceiver>>,
     channels: channels::Channels,
     ports: ports::Forwarding,
     probe_channel: lan::ProbeChannelSlot,
     events: broadcast::Sender<PeerEvent>,
     receiver: Mutex<broadcast::Receiver<PeerEvent>>,
+    data_permits: Arc<Semaphore>,
     keyframe_requested: Arc<AtomicBool>,
     /// TWCC/GCC target bitrate (bits/sec) for sending video peers; `None` otherwise.
     target_bitrate: StdMutex<Option<watch::Receiver<f64>>>,
@@ -108,11 +112,11 @@ impl Peer {
     /// is advertised in the offer, and no local media track is created.
     ///
     /// Take the single packet consumer with [`Self::take_video_receiver`].
-    /// Audio is not supported by this video-only receive path.
+    /// When requested, an independent receive-only Opus track is also negotiated.
     pub async fn new_video_receiver(config: PeerConfig) -> Result<Self> {
-        if config.video.is_none() || config.audio {
+        if config.video.is_none() {
             return Err(PeerError::VideoReceive(
-                "video reception requires a video codec and audio disabled",
+                "video reception requires a video codec",
             ));
         }
         let media = codecs::media_engine(&config)?;
@@ -189,6 +193,7 @@ impl Peer {
             })
             .build();
         let (events, receiver) = broadcast::channel(EVENT_CAPACITY);
+        let data_permits = Arc::new(Semaphore::new(channels::DATA_EVENT_CAPACITY));
         let (closed, _) = watch::channel(false);
         let (incoming_video, video_receiver) = match (receiving_video, config.video) {
             (true, Some(codec)) => {
@@ -197,6 +202,9 @@ impl Peer {
             }
             _ => (None, None),
         };
+        let (incoming_audio, audio_receiver) = (receiving_video && config.audio)
+            .then(|| receive::audio_channel(closed.subscribe()))
+            .unzip();
         let keyframe_requested = Arc::new(AtomicBool::new(sending_video));
         let channels = Arc::new(Mutex::new(HashMap::new()));
         let ports = ports::Forwarding::default();
@@ -205,15 +213,22 @@ impl Peer {
         let pc: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
                 .with_runtime(Arc::new(runtime::BufferedRuntime::default()))
+                .with_setting_engine(
+                    SettingEngineBuilder::new()
+                        .with_sctp_max_receive_buffer_size(SCTP_MAX_RECEIVE_BUFFER_BYTES)
+                        .build(),
+                )
                 .with_configuration(rtc_config)
                 .with_media_engine(media)
                 .with_interceptor_registry(interceptors)
                 .with_handler(Arc::new(events::Handler {
                     channels: Arc::clone(&channels),
                     events: events.clone(),
+                    data_permits: Arc::clone(&data_permits),
                     keyframe: Arc::clone(&keyframe_requested),
                     has_video: sending_video,
                     incoming_video,
+                    incoming_audio,
                     ports: ports.clone(),
                     pc_slot: pc_slot.clone(),
                     closed: closed.subscribe(),
@@ -232,11 +247,13 @@ impl Peer {
             video_codec: config.video,
             receiving_video,
             video_receiver: StdMutex::new(video_receiver),
+            audio_receiver: StdMutex::new(audio_receiver),
             channels,
             ports,
             probe_channel,
             events,
             receiver: Mutex::new(receiver),
+            data_permits,
             keyframe_requested,
             target_bitrate: StdMutex::new(target_bitrate),
             pacing,
@@ -249,15 +266,19 @@ impl Peer {
         };
         if receiving_video {
             use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
-            peer.pc
-                .add_transceiver_from_kind(
-                    RtpCodecKind::Video,
-                    Some(RTCRtpTransceiverInit {
-                        direction: RTCRtpTransceiverDirection::Recvonly,
-                        ..Default::default()
-                    }),
-                )
-                .await?;
+            for kind in std::iter::once(RtpCodecKind::Video)
+                .chain(config.audio.then_some(RtpCodecKind::Audio))
+            {
+                peer.pc
+                    .add_transceiver_from_kind(
+                        kind,
+                        Some(RTCRtpTransceiverInit {
+                            direction: RTCRtpTransceiverDirection::Recvonly,
+                            ..Default::default()
+                        }),
+                    )
+                    .await?;
+            }
         } else if let Some(codec) = config.video {
             let track = Arc::new(
                 SampleTrack::new(
@@ -276,7 +297,7 @@ impl Peer {
             ));
             peer.video = Some(track);
         }
-        if config.audio {
+        if config.audio && !receiving_video {
             peer.audio = Some(Arc::new(
                 SampleTrack::new(
                     peer.pc.as_ref(),
@@ -314,6 +335,16 @@ impl Peer {
             .ok_or(PeerError::VideoReceive(
                 "video receiver is unavailable or already taken",
             ))
+    }
+
+    /// Take the single Opus consumer for a receiver configured with audio.
+    pub fn take_audio_receiver(&self) -> Result<AudioReceiver> {
+        self.ensure_open()?;
+        self.audio_receiver
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .ok_or(PeerError::MissingTrack("received audio"))
     }
 
     pub fn has_audio(&self) -> bool {
@@ -437,8 +468,13 @@ impl Peer {
             return Err(PeerError::InvalidDataChannelLabel);
         }
         let channel = self.pc.create_data_channel(&label, None).await?;
-        if let Err(error) =
-            channels::register(Arc::clone(&channel), &self.channels, &self.events).await
+        if let Err(error) = channels::register(
+            Arc::clone(&channel),
+            &self.channels,
+            &self.events,
+            Arc::clone(&self.data_permits),
+        )
+        .await
         {
             channel.close().await?;
             return Err(error);
@@ -512,7 +548,7 @@ impl Peer {
         Ok(port)
     }
 
-    /// Reject messages above 64 KiB or writes that exceed the 1 MiB send budget.
+    /// Reject messages above 64 KiB or writes that exceed the 8 MiB send budget.
     /// A full send buffer is reported as [`PeerError::Backpressure`].
     pub async fn send_data(&self, label: &str, data: Bytes) -> Result<()> {
         self.ensure_open()?;
@@ -556,6 +592,15 @@ impl Peer {
 
     /// Send one Opus packet, with the duration of the encoded PCM frames.
     pub async fn write_audio(&self, data: Bytes, duration: Duration) -> Result<()> {
+        self.write_audio_at(data, duration, None).await
+    }
+
+    pub(crate) async fn write_audio_at(
+        &self,
+        data: Bytes,
+        duration: Duration,
+        timestamp_ns: Option<u64>,
+    ) -> Result<()> {
         if !self.audio_enabled.load(Ordering::Relaxed) {
             self.ensure_open()?;
             let track = self
@@ -565,10 +610,10 @@ impl Peer {
             if data.is_empty() || duration.is_zero() {
                 return Err(PeerError::InvalidSample);
             }
-            track.skip_sample(duration).await;
+            track.skip_sample(duration, timestamp_ns).await;
             return Ok(());
         }
-        self.write_sample(self.audio.as_deref(), "audio", data, duration, None)
+        self.write_sample(self.audio.as_deref(), "audio", data, duration, timestamp_ns)
             .await
     }
 
@@ -609,7 +654,8 @@ impl Peer {
         Ok(())
     }
 
-    /// Receive one event. The queue holds 256 events; an overrun is reported as
+    /// Receive one event. The queue holds 4,096 events (with DataChannel reads
+    /// gated to 2,048 queued frames); an overrun is reported as
     /// [`PeerError::EventsLagged`] so signaling cannot silently lose candidates.
     /// Returns `None` once close completes and queued events have been drained.
     pub async fn next_event(&self) -> Result<Option<PeerEvent>> {
@@ -617,7 +663,12 @@ impl Peer {
         let mut closed = self.closed.subscribe();
         if *closed.borrow() {
             return match receiver.try_recv() {
-                Ok(event) => Ok(Some(event)),
+                Ok(event) => {
+                    if matches!(event, PeerEvent::Data { .. }) {
+                        self.data_permits.add_permits(1);
+                    }
+                    Ok(Some(event))
+                }
                 Err(broadcast::error::TryRecvError::Lagged(count)) => {
                     Err(PeerError::EventsLagged(count))
                 }
@@ -627,7 +678,12 @@ impl Peer {
         tokio::select! {
             biased;
             event = receiver.recv() => match event {
-                Ok(event) => Ok(Some(event)),
+                Ok(event) => {
+                    if matches!(event, PeerEvent::Data { .. }) {
+                        self.data_permits.add_permits(1);
+                    }
+                    Ok(Some(event))
+                }
                 Err(broadcast::error::RecvError::Lagged(count)) => Err(PeerError::EventsLagged(count)),
                 Err(broadcast::error::RecvError::Closed) => Ok(None),
             },
@@ -643,6 +699,7 @@ impl Peer {
             return Ok(());
         }
         self.closing.store(true, Ordering::Release);
+        self.data_permits.close();
         self.ports.close().await;
         self.probe_channel.clear().await;
         let result = self.pc.close().await;
@@ -659,6 +716,7 @@ impl Peer {
 
 impl Drop for Peer {
     fn drop(&mut self) {
+        self.data_permits.close();
         for task in self.readers.get_mut().drain(..) {
             task.abort();
         }

@@ -37,6 +37,21 @@ Unanswered and undeliverable questions remain visible with their destination
 and the action needed. Existing backlog and steer remain available for
 ordinary prompts.
 
+When a delegated provider pauses on a structured question, the worker daemon
+sends the assigning Team coordinator the form, its Session and elicitation IDs,
+and the assignment request ID. The notification can wake an idle hosted or
+BYOA coordinator. It leaves the assignment open. The coordinator submits the
+field values with `deskfleet_session_answer` on the same Machine or
+`deskfleet_remote_session_answer` on another Machine. The worker validates the
+values against the live form and resumes the waiting provider call in its
+original turn. Duplicate delivery of the same answer reuses its receipt.
+
+For a Workspace ticket, the Workspace Agent can fill the worker's form from
+an answer in the user's assignment instructions or a later chat reply. When
+the available instructions leave a choice open, the pending form stays
+available to the user. Permission prompts, URL consent, provider approval
+dialogs and secret fields continue through their human interaction paths.
+
 | Acceptance case | Observable outcome |
 | --- | --- |
 | Q1. B asks A two questions and A replies in reverse order while B is busy. | Each answer appears against its own question. Only the associated wait is released. A duplicate answer causes no second continuation. |
@@ -44,6 +59,7 @@ ordinary prompts.
 | Q3. A followed ordinary Session awaits a factual ACP form answer. | With authorized evidence and a valid answer for that form, the daemon resolves the exact live elicitation and the waiting provider proceeds. Otherwise the question remains actionable for a person. Verify the request state and the next provider action. |
 | Q4. A worker asks for tool approval, consent or a product choice. | The authorized human sees the original request. Peer evidence can inform the decision. Only a human decision resolves it through the existing approval or consent path. |
 | Q5. Access is revoked before delivery, or the same local Session ID exists in another Team. | The original wait shows that delivery failed or access is unavailable. No message content reaches the other registration. |
+| Q6. A delegated worker opens a form after its coordinator's turn ends. | The coordinator receives the form and can submit the typed values to the exact worker turn. A stale or conflicting answer cannot resume a different request. The worker's final report still returns to its owner. |
 
 ## Give one owner responsibility for the whole objective
 
@@ -175,3 +191,44 @@ both coordinator entry points. The
 a worker result after the human turns have ended and counts admissions in the
 actual conversation stream. CI runs the first test with `mise run backend:test`
 and the second against the built Super Agent image.
+
+## Machine telemetry, worktree isolation, and conflict-aware scheduling
+
+Coordinators need live machine state, Git/worktree visibility, and worker
+lifecycle controls to schedule multi-machine work without collisions:
+
+- **Runtime telemetry & discovery.** `remoteMcpDiscover` (for authorized
+  callers only), `deskfleet_remote_machine`, and machine-scoped
+  `deskfleet_context` surface live `SystemStatus` (OS/arch, CPU, memory,
+  battery), active turn/session/terminal/permission counts, busy directory
+  Workspaces, and active resource locks. `deskfleet_remote_machines` derives a
+  `scheduling` summary (`idle`, `busyScore`, `os`, `arch`, `activeLocks`,
+  `busyDirectoryWorkspaces`) for each available machine and reports
+  `unavailableMachines` (`offline`, `access_denied`, `discovery_timeout`)
+  without leaking private catalog or transcript state. Session list tools
+  (`deskfleet_sessions` / `deskfleet_remote_sessions`) include per-Session live
+  `runtime` summaries (`runState`, `busy`, `activeTurnId`, pending input and
+  approval counts, `worktreePaths`, `resourceLocks`).
+- **Git/worktree orchestration & conflict guards.** Local and remote MCP expose
+  read-only `git_branches`, `git_status`, and `git_diff` backed by the daemon's
+  existing Git policy layer. `deskfleet_team_objective` assignments support
+  `context` (`worktree` or `directory`), `baseBranch`, `configuration`, `yolo`,
+  and `resourceLocks`. Both `deskfleet_team_objective` planning and daemon
+  `sessionCreate` reject colliding concurrent `directory` dispatches on the same
+  `(machine, Workspace)` unless explicitly overridden with
+  `allowConcurrentDirectory: true`, and reject overlapping `resourceLocks`
+  (auto-released when the holding Session becomes idle, stops, archives, or
+  deletes) unless overridden with `forceResourceLock: true`.
+- **Full lifecycle, unified inspection, and branch recovery.** Local and remote
+  MCP expose Session lifecycle controls (`session_cancel`, `session_stop`,
+  `session_archive`, `session_restore`, `session_fork`, `session_delete`),
+  bounded read-only remote file listing/reading (`file_list`, `file_read`),
+  remote Schedule management, Workspace update/delete, and provider
+  `provider_probe` / `agent_usage`. `deskfleet_team_objective` adds branch-level
+  `retry` (supporting re-routing a single blocked/failed branch to an idle
+  machine without invalidating unrelated completed branches), scoped `revise`
+  via `affectedAssignments`, and resilient structured result extraction.
+- **Workspace Super Agent parity.** The local Workspace Super Agent supports
+  `baseBranch` on `create` and `objective` assignments, `gitBranches` and
+  `gitStatus` evidence lookups, and inspecting files inside a worker Session's
+  isolated worktree via `sessionId`.

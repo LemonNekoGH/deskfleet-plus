@@ -345,21 +345,12 @@ authorized remote signaling.
 
 ## Desktop playback
 
-With the local Agent running, open **Remote control → Desktop** under the real
-local machine. Select a display, then connect. The viewer uses the first of AV1,
-HEVC, and H.264 that both the display's encoder and Chromium support, shows that
-codec as status text, and opens a new peer for the next codec only when the
-encoder fails. System audio is optional and defaults off.
-The video surface hides Chromium's playback controls; the page provides its own
-fullscreen toggle, keeping the floating toolbar available in fullscreen.
-Switching away from the Desktop tab disconnects capture while preserving its
-display and stream settings. Returning to Desktop requires reconnecting manually.
-Leaving the Remote control page also releases capture. The daemon keeps running.
-
-Electron's main process discovers the local daemon through
-`<userData>/daemon/daemon.json`, using the app's existing Electron profile.
-The preload carries signaling and control only;
-Chromium's `RTCPeerConnection` and `<video>` handle incoming media. Remote signaling goes through the backend; keyboard/mouse control remains separate work.
+Open **Remote control → Desktop** for a remote machine and select a display.
+The native viewer opens a separate window. When the host advertises system audio,
+the viewer receives an Opus track and plays it through the local default output.
+Switch **System audio** in the window’s Config panel to mute or unmute playback.
+The window retains that setting when changing displays or reconnecting.
+Display preview cards are silent.
 
 See [media integration](../../agents/docs/media.md) for supported capture
 platforms, permissions, ownership, and the native pipeline.
@@ -699,8 +690,9 @@ approval. The application remains a per-user install; merely opening Settings
 does not request elevation. NSIS updates do not prompt for UAC or block
 restarting the updated app. After restart, the app automatically applies signed
 updates to an already-installed `DeskFleetDesktop` service through
-`DeskFleetMaintenance` without UAC; unsigned builds and legacy installations
-without `DeskFleetMaintenance` expose an online **Update** button in Settings.
+`DeskFleetMaintenance` without UAC. Existing installations with an older
+maintenance service use **Update** in Settings once to install the ML-DSA-65
+verifier with administrator approval. Unsigned builds also use this action.
 An ordinary uninstall removes both services, while the uninstall phase of an
 application update preserves them. Service updates stage a protected recovery
 copy before stopping the previous process and restore it if the replacement
@@ -749,7 +741,7 @@ Configure these secrets in the same environment:
 | `APPLE_API_KEY_P8` | Base64-encoded App Store Connect API `.p8` private key. |
 | `APPLE_API_KEY_ID` | App Store Connect API key ID. |
 | `APPLE_API_ISSUER` | App Store Connect API issuer ID. |
-| `WINDOWS_SERVICE_SIGNING_KEY` | Optional base64-encoded PKCS#8 Ed25519 private key used to sign `deskfleet-desktop-service.manifest.json` during Windows packaging (paired with the `DESKFLEET_WINDOWS_SERVICE_PUBLIC_KEYS` variable). |
+| `WINDOWS_SERVICE_SIGNING_KEY` | Optional base64-encoded PKCS#8 ML-DSA-65 private key for signing `deskfleet-desktop-service.manifest.json`. Configure it together with `DESKFLEET_WINDOWS_SERVICE_PUBLIC_KEYS` using the [release key setup](../../agents/docs/ci.md#windows-service-signing-key). |
 
 The release workflow decodes the API key into a temporary runner file and passes
 it as `APPLE_API_KEY`, alongside `APPLE_API_KEY_ID` and `APPLE_API_ISSUER`.

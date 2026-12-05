@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Globe, Grid3x3, MonitorPlay, Plus, SquareTerminal, X } from "@lucide/vue"
 import { useElementSize, useLocalStorage, usePreferredReducedMotion } from "@vueuse/core"
-import { computed, defineAsyncComponent, nextTick, provide, reactive, ref, useTemplateRef, watch } from "vue"
+import { computed, defineAsyncComponent, nextTick, provide, reactive, ref, useId, useTemplateRef, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { truncateGeneratedTitle } from "@deskfleet/protocol/titles"
 import { usePlatformClient } from "../../composables/usePlatformClient.ts"
@@ -13,6 +13,7 @@ import {
   isWebPreviewSupported,
   normalizeWebPreviewUrl,
 } from "../../services/web-preview.ts"
+import { useAppearanceStore } from "../../stores/appearance.ts"
 import { useFleetStore } from "../../stores/fleet.ts"
 import { useLayoutStore, type SessionWindowRequest } from "../../stores/layout.ts"
 import { pendingPreviewLocate } from "../../stores/previews.ts"
@@ -27,7 +28,7 @@ import SessionWebPreviewPanel from "../preview/SessionWebPreviewPanel.vue"
 import SessionPreviewWindow from "../session/SessionPreviewWindow.vue"
 import WindowToolbar from "./WindowToolbar.vue"
 import MobileViewFrame from "./MobileViewFrame.vue"
-import { windowHeaderActionsId, windowHeaderActionsTarget, windowHeaderActionsTargetKey } from "./windowHeaderActions.ts"
+import { allocatePaneBottomBarId, windowHeaderActionsId, windowHeaderActionsTarget, windowHeaderActionsTargetKey } from "./windowHeaderActions.ts"
 
 interface StoredMobileWebPreview {
   id: string
@@ -54,24 +55,27 @@ function parseStoredMobileWebPreviews(raw: string): StoredMobileWebPreview[] {
   }
 }
 
-const props = defineProps<{ sessionId: string }>()
+const props = defineProps<{ sessionId?: string }>()
 const { t } = useI18n()
 const platformClient = usePlatformClient()
 const platform = platformClient.platform
 const webPreviewAvailable = isWebPreviewSupported(platformClient)
+const appearance = useAppearanceStore()
 const fleet = useFleetStore()
 const layout = useLayoutStore()
+const mobileBottomBar = computed(() => layout.compact && appearance.settings.mobileBottomBar)
+const mainId = allocatePaneBottomBarId()
 const terminals = useTerminalsStore()
 const sessionLabel = useSessionLabel()
 const SessionView = defineAsyncComponent(() => import("../../views/SessionView.vue"))
 const TerminalShellWindow = defineAsyncComponent(() => import("../terminal/TerminalShellWindow.vue"))
-const location = computed(() => fleet.findSession(props.sessionId))
+const location = computed(() => props.sessionId ? fleet.findSession(props.sessionId) : null)
 const worktree = computed(() => location.value?.worktree)
 const hasGithub = computed(() => !!location.value?.workspace?.githubRepositories?.length)
-const githubOpen = useLocalStorage(() => `deskfleet.mobile-github-tab:${props.sessionId}`, false)
+const githubOpen = useLocalStorage(() => `deskfleet.mobile-github-tab:${props.sessionId ?? "__draft__"}`, false)
 const previews = ref<Extract<MobileView, { kind: "preview" }>[]>([])
 const storedWebPreviews = useLocalStorage<StoredMobileWebPreview[]>(
-  () => `deskfleet.mobile-web-previews:${props.sessionId}`,
+  () => `deskfleet.mobile-web-previews:${props.sessionId ?? "__draft__"}`,
   [],
   { serializer: { read: parseStoredMobileWebPreviews, write: JSON.stringify } },
 )
@@ -80,11 +84,12 @@ const visited = ref(new Set(["chat"]))
 const overviewOpen = ref(false)
 const busy = ref(false)
 const error = ref<string>()
-const headerId = computed(() => windowHeaderActionsId(`mobile-${props.sessionId}`))
-provide(windowHeaderActionsTargetKey, computed(() => windowHeaderActionsTarget(`mobile-${props.sessionId}`)))
+const mobileHeaderKey = `mobile-${useId()}`
+const headerId = windowHeaderActionsId(mobileHeaderKey)
+provide(windowHeaderActionsTargetKey, computed(() => windowHeaderActionsTarget(mobileHeaderKey)))
 
 const webPreviewViews = computed<Extract<MobileView, { kind: "webPreview" }>[]>(() => {
-  if (!webPreviewAvailable) return []
+  if (!props.sessionId || !webPreviewAvailable) return []
   return storedWebPreviews.value.map(entry => ({
     id: `web-preview:${entry.id}`,
     kind: "webPreview" as const,
@@ -94,7 +99,7 @@ const webPreviewViews = computed<Extract<MobileView, { kind: "webPreview" }>[]>(
   }))
 })
 
-const views = computed<MobileView[]>(() => [
+const views = computed<MobileView[]>(() => props.sessionId ? [
   { id: "chat", kind: "chat", title: location.value ? sessionLabel(location.value.session) : t("panel.chat") },
   { id: "changes", kind: "changes", title: t("panel.changes") },
   { id: "desktops", kind: "desktops", title: t("desktopOverview.title") },
@@ -105,7 +110,7 @@ const views = computed<MobileView[]>(() => [
   })),
   ...previews.value,
   ...webPreviewViews.value,
-])
+] : [{ id: "chat", kind: "chat", title: t("panel.chat") }])
 const activeIndex = computed(() => Math.max(0, views.value.findIndex(view => view.id === activeId.value)))
 const activeView = computed(() => views.value[activeIndex.value]!)
 
@@ -130,16 +135,18 @@ function openGithub(): void {
 watch(() => props.sessionId, () => {
   activeId.value = "chat"
   visited.value = new Set(["chat"])
+  previews.value = []
+  overviewOpen.value = false
 })
 watch(views, next => {
   if (!next.some(view => view.id === activeId.value)) { activeId.value = "chat"; reveal(0) }
 })
 watch(() => layout.sidebarOpen, open => { if (open && overviewOpen.value) void transitionOverview(false) })
 watch(() => layout.detailsOpen, open => {
-  if (open) { layout.closeCompactPanel(); selectId("changes") }
+  if (open && props.sessionId) { layout.closeCompactPanel(); selectId("changes") }
 })
 watch(() => layout.sessionWindowRequest, request => {
-  if (!request) return
+  if (!request || !props.sessionId) return
   const title = request.kind === "resource"
     ? (request.item.title || request.item.request.uri.replace(/[?#].*$/u, "").split(/[\\/]/u).filter(Boolean).at(-1) || request.item.request.uri)
     : request.item.title || previewDefaultTitle(request.item.kind, t)
@@ -264,13 +271,22 @@ const { scrolling } = useMobileViewportSwipe({
 </script>
 
 <template>
-  <main data-mobile-windows class="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-ui-canvas" @keydown.esc="dismissOverview">
-    <header class="box-content flex h-12 shrink-0 items-center gap-2 px-3" :class="{ 'titlebar-overlay-inset': platform === 'win32' || platform === 'linux' }">
-      <WindowToolbar :history="false" />
-      <h1 class="m-0 min-w-0 flex-1 truncate text-sm font-medium">{{ overviewOpen ? t('mobileViews.overview') : activeView.title }}</h1>
-      <div :id="headerId" v-show="activeId === 'chat' && !overviewOpen" />
-      <UiButton variant="ghost" size="icon" :label="overviewOpen ? t('common.close') : t('mobileViews.overview')" :aria-expanded="overviewOpen" data-open-overview @click="toggleOverview"><component :is="overviewOpen ? X : Grid3x3" :size="16" :stroke-width="1.75" aria-hidden="true" /></UiButton>
-    </header>
+  <main :id="mainId" data-mobile-windows class="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-ui-canvas" @keydown.esc="dismissOverview">
+    <Teleport :disabled="!mobileBottomBar" defer :to="`#${mainId}`">
+      <header
+        v-show="!mobileBottomBar || !layout.keyboardOpen || overviewOpen"
+        :data-mobile-bottom-bar="mobileBottomBar ? '' : undefined"
+        class="box-content flex h-12 shrink-0 items-center gap-2 px-3"
+        :class="mobileBottomBar
+          ? 'mobile-bottom-bar border-t border-ui-border bg-ui-canvas pb-[var(--safe-area-bottom,0px)]'
+          : { 'titlebar-overlay-inset': platform === 'win32' || platform === 'linux' }"
+      >
+        <WindowToolbar :history="false" />
+        <h1 class="m-0 min-w-0 flex-1 truncate text-sm font-medium">{{ overviewOpen ? t('mobileViews.overview') : activeView.title }}</h1>
+        <div :id="headerId" v-show="activeId === 'chat' && !overviewOpen" />
+        <UiButton v-if="sessionId" variant="ghost" size="icon" :label="overviewOpen ? t('common.close') : t('mobileViews.overview')" :aria-expanded="overviewOpen" data-open-overview @click="toggleOverview"><component :is="overviewOpen ? X : Grid3x3" :size="16" :stroke-width="1.75" aria-hidden="true" /></UiButton>
+      </header>
+    </Teleport>
     <ErrorNotice v-if="error" :error="error" />
     <div ref="viewport" data-mobile-viewport class="relative min-h-0 flex-1 overflow-hidden" :class="{ dragging: scrolling, zooming }">
       <div
@@ -295,11 +311,11 @@ const { scrolling } = useMobileViewportSwipe({
             <template v-if="visited.has(view.id)">
               <SessionView v-if="view.kind === 'chat'" :session-id="sessionId" />
               <ChangesPanel v-else-if="view.kind === 'changes'" windowed standalone />
-              <GithubPanel v-else-if="view.kind === 'github'" :session-id="sessionId" @insert="selectId('chat')" />
-              <SessionDesktopPanel v-else-if="view.kind === 'desktops'" :session-id="sessionId" :active="activeId === view.id && !overviewOpen && !zooming && !layout.sidebarOpen" class="h-full" />
+              <GithubPanel v-else-if="sessionId && view.kind === 'github'" :session-id="sessionId" @insert="selectId('chat')" />
+              <SessionDesktopPanel v-else-if="sessionId && view.kind === 'desktops'" :session-id="sessionId" :active="activeId === view.id && !overviewOpen && !zooming && !layout.sidebarOpen" class="h-full" />
               <TerminalShellWindow v-else-if="view.kind === 'terminal'" :terminal-id="view.terminalId" @title="terminals.titles[view.terminalId] = truncateGeneratedTitle($event)" />
               <SessionPreviewWindow v-else-if="view.kind === 'preview'" :request="view.request" />
-              <SessionWebPreviewPanel v-else-if="view.kind === 'webPreview'" :session-id="sessionId" :initial-url="view.url" class="h-full" @change="updateWebPreviewUrl(view.previewId, $event)" />
+              <SessionWebPreviewPanel v-else-if="sessionId && view.kind === 'webPreview'" :session-id="sessionId" :initial-url="view.url" class="h-full" @change="updateWebPreviewUrl(view.previewId, $event)" />
             </template>
             <div v-else-if="view.kind === 'terminal'" data-unopened-terminal class="flex h-full flex-col items-center justify-center gap-6 px-8 text-center text-ui-text-muted">
               <SquareTerminal :size="80" :stroke-width="1.25" aria-hidden="true" />

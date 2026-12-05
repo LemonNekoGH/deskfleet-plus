@@ -14,14 +14,14 @@ pub(crate) struct Configuration {
 }
 
 impl Configuration {
-    pub(crate) fn request(&mut self, control: bool) -> Result<String, Error> {
+    pub(crate) fn request(&mut self, control: bool, audio: bool) -> Result<String, Error> {
         if self.pending.is_some() {
             return Err("desktop configuration already pending".into());
         }
         self.next += 1;
         self.pending = Some((self.next, Instant::now() + Duration::from_secs(10)));
         Ok(
-            json!({"type":"configure", "requestId":self.next, "audio":false, "control":control})
+            json!({"type":"configure", "requestId":self.next, "audio":audio, "control":control})
                 .to_string(),
         )
     }
@@ -57,9 +57,11 @@ impl Configuration {
         }
     }
 
-    pub(crate) fn timeout(&mut self) -> Result<(), Error> {
-        self.pending = None;
-        acknowledge(false, Some("Desktop settings update timed out".into()))
+    pub(crate) fn fail(&mut self, reason: &str) -> Result<(), Error> {
+        if self.pending.take().is_some() {
+            acknowledge(false, Some(reason.into()))?;
+        }
+        Ok(())
     }
 }
 
@@ -77,13 +79,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn channel_close_settles_the_request_before_its_late_reply() {
+        let mut state = Configuration::default();
+        state.request(true, false).unwrap();
+        state.fail("Desktop input channel closed").unwrap();
+        assert!(!state.pending());
+        state.request(true, false).unwrap();
+        assert!(!state.accept(1));
+        assert!(state.accept(2));
+    }
+
+    #[test]
     fn late_configuration_reply_cannot_enable_a_new_request() {
         let mut state = Configuration::default();
-        let first: serde_json::Value = serde_json::from_str(&state.request(true).unwrap()).unwrap();
-        assert_eq!(first["audio"], false);
-        assert!(state.request(false).is_err());
+        let first: serde_json::Value =
+            serde_json::from_str(&state.request(true, true).unwrap()).unwrap();
+        assert_eq!(first["audio"], true);
+        assert!(state.request(false, false).is_err());
         assert!(state.accept(1));
-        state.request(false).unwrap();
+        state.request(false, false).unwrap();
         assert!(!state.accept(1));
         assert!(state.pending());
         assert!(state.accept(2));

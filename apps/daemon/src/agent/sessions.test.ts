@@ -1,19 +1,24 @@
 import { TestAgentQuotas } from "../fixtures/agent-quotas.ts"
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
-import { promisify } from "node:util"
+import { promisify, stripVTControlCharacters } from "node:util"
 import { setTimeout as delay } from "node:timers/promises"
 import { test } from "node:test"
 import type * as acp from "@agentclientprotocol/sdk/unstable"
-import { openInMemoryCatalog } from "@deskfleet/native"
+import { createTerminal, openInMemoryCatalog } from "@deskfleet/native"
 import type { AgentClient, AgentConfig, AgentConnection, AgentProvider } from "../acp/connection.ts"
+import { TerminalSessions } from "../terminals/terminals.ts"
+import { AcpTerminals } from "../acp/terminals.ts"
+import { HistorySync } from "../central/history-sync.ts"
+import { canonicalJson } from "./params.ts"
 import { AgentProviders } from "../providers/providers.ts"
 import { DaemonCatalog } from "../machine/catalog.ts"
+import { AgentChannel } from "./channel.ts"
 import { AgentSessions } from "./sessions.ts"
 import { CentralSync } from "../central/sync.ts"
 import type { AgentConfiguration, AgentConfigurationSelection } from "@deskfleet/protocol/agent-configuration"
@@ -107,11 +112,11 @@ class Provider implements AgentProvider {
   finish(stopReason: acp.PromptResponse["stopReason"] = "end_turn", usage?: acp.Usage | null): void {
     const active = this.active; this.active = undefined; active?.resolve({ stopReason, usage })
   }
-  askPermission(): Promise<acp.RequestPermissionResponse> {
-    return this.client.requestPermission!({
+  askPermission(signal = new AbortController().signal, client = this.client): Promise<acp.RequestPermissionResponse> {
+    return client.requestPermission!({
       sessionId: "provider-conversation", toolCall: { toolCallId: "tool-1", title: "Write file" },
       options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "reject", name: "Reject", kind: "reject_once" }],
-    }, new AbortController().signal)
+    }, signal)
   }
   askQuestion(request = questionRequest, signal = new AbortController().signal): Promise<acp.CreateElicitationResponse> {
     return this.client.requestElicitation!(request, signal)
@@ -127,7 +132,7 @@ async function until<T>(read: () => Promise<T>, predicate: (value: T) => boolean
   throw new Error("Timed out waiting for Agent state")
 }
 
-async function setup(t: { after(callback: () => Promise<void>): void }, selection: AgentConfigurationSelection = {}, failConfiguration = false) {
+async function setup(t: { after(callback: () => Promise<void>): void }, selection: AgentConfigurationSelection = {}, failConfiguration = false, terminals?: TerminalSessions) {
   const directory = await mkdtemp(join(tmpdir(), "df-agent-session-"))
   const repository = join(directory, "repository")
   await mkdir(repository)
@@ -147,7 +152,7 @@ async function setup(t: { after(callback: () => Promise<void>): void }, selectio
   const providers = new AgentProviders(daemon, provider)
   await providers.init()
   const configured = await providers.create({ template: "codex", name: "Codex", inheritShellEnvironment: false, env: {} })
-  const service = new AgentSessions(catalog, catalog.native, provider, providers, undefined, undefined, new TestAgentQuotas())
+  const service = new AgentSessions(catalog, catalog.native, provider, providers, undefined, terminals, new TestAgentQuotas())
   await service.init()
   const actor: AgentActor = { ...service.actor(), kind: "user", userId: "alice" }
   const bob: AgentActor = { ...actor, userId: "bob", sourceMachine: { originId: "other-origin", id: "2" } }
@@ -403,7 +408,7 @@ test("finished turns stay unread until a person acknowledges them, shared across
 test("restart recovery marks an interrupted active turn unread without starting a provider", async t => {
   const f = await setup(t)
   await f.submit("interrupted work").result
-  const active = await until(f.read, snapshot => snapshot.turns[0]?.state === "running")
+  const active = await until(f.read, snapshot => snapshot.turns[0]?.state === "running" && snapshot.turns[0].consumed === true)
   await f.service.handle("_deskfleet/session/read", {
     sessionId: f.sessionId, operationId: randomUUID(), throughSeq: active.session.lastEventSeq,
   }, f.bob)
@@ -1052,6 +1057,12 @@ test("steering consumes a selected candidate once and keeps its author separate 
   assert.deepEqual(f.provider.steers, ["change direction"])
   assert.equal(state.turns.filter(turn => turn.consumed).length, 1, "current-turn steering does not consume another turn")
   await assert.rejects(f.service.handle("_deskfleet/turn/cancel", { sessionId: f.sessionId, operationId: randomUUID(), turnId: turn.id, requireUnshared: true }, f.actor), /sharing this turn/)
+  const answer = f.provider.askQuestion()
+  const pending = await until(f.read, s => s.elicitations.some(q => q.state === "pending"))
+  const form = { sessionId: f.sessionId, elicitationId: pending.elicitations[0]!.id, response: { action: "accept", content: { direction: "left" } } }
+  await assert.rejects(f.service.handle("_deskfleet/elicitation/respond", { ...form, operationId: randomUUID(), requireUnshared: true }, f.actor), /sharing this turn/)
+  await f.service.handle("_deskfleet/elicitation/respond", { ...form, operationId: randomUUID() }, f.actor)
+  assert.deepEqual(await answer, form.response)
   assert.equal(f.provider.cancelCount, 0)
   f.provider.finish()
   await until(f.read, state => state.turns.every(turn => turn.state === "completed"))
@@ -1189,6 +1200,95 @@ test("questions persist before response and concurrent viewers share the first v
   assert.equal((events[1]!.payload as AgentElicitation).state, "resolved")
 })
 
+test("a signed-in desktop on the roster without a session subscription gets exit 2 and creates no question", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "df-credential-roster-"))
+  const sessions = new TerminalSessions({ directory })
+  await sessions.init()
+  t.after(async () => { await sessions.close(); await rm(directory, { recursive: true, force: true }) })
+  const f = await setup(t, {}, false, sessions)
+  let wire = ""
+  const channel = new AgentChannel(f.service, f.actor, async chunk => { wire += Buffer.from(chunk).toString("utf8") }, error => { throw error })
+  t.after(() => channel.close())
+  channel.receive(Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } }) + "\n"))
+  await until(f.read, () => wire.includes('"id":1'))
+  assert.deepEqual(f.service.presence(), [])
+  await f.submit("hold").result
+  await until(f.read, () => f.provider.prompts.length === 1)
+  const controller = new AcpTerminals(f.provider.client.terminals!, () => {})
+  const diagnostic = "deskfleet: could not obtain a credential (nobody is attached to answer)"
+  // Check redirection independently: an answer belongs on stdout, diagnostics on stderr.
+  // OpenSSH pipes the answer but inherits stderr. Also cover a caller inheriting all streams.
+  const script = `const {spawnSync} = require("node:child_process")
+    const helper = process.env.GIT_ASKPASS
+    const piped = spawnSync(helper, ["Credential?"], {encoding:"utf8", stdio:["ignore","pipe","pipe"]})
+    if (piped.status !== 2 || piped.stdout !== "" || piped.stderr.trimEnd() !== process.argv[1]) process.exit(98)
+    const mixed = spawnSync(helper, ["Credential?"], {encoding:"utf8", stdio:["ignore","pipe","inherit"]})
+    if (mixed.status !== 2 || mixed.stdout !== "") process.exit(97)
+    process.exit(spawnSync(helper, ["Credential?"], {stdio:"inherit"}).status ?? 99)`
+  const sessionId = "provider-conversation"
+  const terminal = { ...await controller.create({ sessionId, command: process.execPath, args: ["-e", script, diagnostic] }), sessionId }
+  assert.equal((await controller.waitForExit(terminal, AbortSignal.timeout(15000))).exitCode, 2)
+  const acp = (await controller.output(terminal)).output
+  const transcript = await readFile(join(directory, terminal.terminalId, "output.bin"), "utf8")
+  for (const [source, bytes] of [["ACP output", acp], ["persisted transcript", transcript]] as const) {
+    assert.deepEqual(stripVTControlCharacters(bytes).split(/\r?\n/u).filter(Boolean), [diagnostic, diagnostic], source)
+  }
+  assert.deepEqual((await f.read()).elicitations, [])
+  assert.ok(!(await f.service.journal.history(f.sessionId, "0", 200)).some(event => event.kind === "elicitation"))
+  await controller.close()
+})
+
+test("runtime credential wiring delivers to a real ACP child and redacts the history upload", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "df-runtime-askpass-"))
+  let inputBytes = 0
+  const sessions = new TerminalSessions({ directory, factory: async config => {
+    const pty = await createTerminal(config)
+    const write = pty.write.bind(pty)
+    pty.write = bytes => { inputBytes += bytes.length; return write(bytes) }
+    return pty
+  } })
+  await sessions.init()
+  t.after(async () => { await sessions.close(); await rm(directory, { recursive: true, force: true }) })
+  const f = await setup(t, {}, false, sessions)
+  f.service.subscribed(f.sessionId, "test-client")
+  await f.submit("hold").result
+  await until(f.read, () => f.provider.prompts.length === 1)
+  const controller = new AcpTerminals(f.provider.client.terminals!, () => {})
+  const secret = randomUUID()
+  const digest = (value: string) => createHash("sha256").update(value).digest("hex")
+  const script = `const {execFileSync} = require("node:child_process")
+    const answer = execFileSync(process.env.GIT_ASKPASS, ["Credential?"], {encoding:"utf8"}).trimEnd()
+    console.log(require("node:crypto").createHash("sha256").update(answer).digest("hex"))`
+  const handle = await controller.create({ sessionId: "provider-conversation", command: process.execPath, args: ["-e", script] })
+  const state = await until(f.read, snap => snap.elicitations.some(row => row.state === "pending"))
+  const question = state.elicitations[0]!
+  assert.equal(question.runGeneration, state.turns[0]!.runGeneration)
+  const response = { action: "accept", content: { secret } }
+  const operationId = randomUUID()
+  const result = await f.service.handle("_deskfleet/elicitation/respond", {
+    sessionId: f.sessionId, operationId, elicitationId: question.id, response,
+  }, f.actor) as AgentElicitation
+  assert.equal(result.state, "resolved")
+  const terminal = { ...handle, sessionId: "provider-conversation" }
+  assert.equal((await controller.waitForExit(terminal, AbortSignal.timeout(10000))).exitCode, 0)
+  const transcript = (await controller.output(terminal)).output
+  assert.ok(transcript.includes(digest(secret)), "the child hashed the bytes it received on helper stdout")
+  assert.ok(!transcript.includes(secret))
+  assert.equal(inputBytes, 0)
+  const snapshot = await f.read()
+  let uploads = 0
+  await new HistorySync(f.service.journal, async (_route, body) => {
+    uploads++
+    const command = (body as { commands: AgentCommand[] }).commands.find(row => row.operationId === operationId)
+    assert.deepEqual(command?.params.response, { secret: true })
+    assert.ok(!JSON.stringify(body).includes(secret))
+    assert.ok(!JSON.stringify(body).includes(digest(canonicalJson(response))))
+    return { lastEventSeq: snapshot.session.lastEventSeq }
+  }, () => true).flush([snapshot.session])
+  assert.equal(uploads, 1)
+  await controller.close()
+})
+
 test("secret answers reach the provider but never enter the journal or command audit", async t => {
   const f = await setup(t)
   const request: acp.CreateElicitationRequest = { ...questionRequest, mode: "form", requestedSchema: {
@@ -1201,9 +1301,26 @@ test("secret answers reach the provider but never enter the journal or command a
   assert.deepEqual(await answer, params.response)
   assert.deepEqual(result.response, { action: "accept", content: { token: "[redacted]" } })
   assert.deepEqual(await f.service.handle("_deskfleet/elicitation/respond", params, f.actor), result)
-  await assert.rejects(f.service.handle("_deskfleet/elicitation/respond", { ...params, response: { action: "accept", content: { token: "another-secret" } } }, f.actor), /reused/u)
-  const persisted = JSON.stringify([await f.read(), await f.service.journal.history(f.sessionId, "0", 200), await f.service.journal.command(params.operationId)])
+  // Reusing this operation ID with a different secret replays the recorded
+  // outcome instead of being rejected as a conflict. Detecting that conflict
+  // would require storing a value derived from the answer, and an unsalted
+  // digest of a user-chosen secret is offline-crackable once the command syncs
+  // upstream. The audit therefore records a constant marker for secret
+  // answers, trading conflict detection for not exporting crackable material.
+  assert.deepEqual(
+    await f.service.handle("_deskfleet/elicitation/respond", { ...params, response: { action: "accept", content: { token: "another-secret" } } }, f.actor),
+    result, "a reused operation ID replays its recorded outcome rather than applying a second secret")
+  const audit = await f.service.journal.command(params.operationId)
+  assert.deepEqual(audit!.params.response, { secret: true }, "the audit stores no value derived from the answer")
+
+  const persisted = JSON.stringify([await f.read(), await f.service.journal.history(f.sessionId, "0", 200), audit])
   for (const secret of ["private-answer", "secret-default", "another-secret"]) assert.equal(persisted.includes(secret), false)
+  // A digest of the real answer must not appear either: that is the crackable
+  // form, and it would travel upstream with the command.
+  for (const secret of ["private-answer", "another-secret"]) {
+    const digest = createHash("sha256").update(canonicalJson({ action: "accept", content: { token: secret } })).digest("hex")
+    assert.equal(persisted.includes(digest), false, "no fingerprint of a secret answer may be persisted")
+  }
 })
 
 test("questions cancel on provider abort, turn completion, cancellation, stop, and process loss", async t => {
@@ -2098,6 +2215,63 @@ test("delegated terminal output reaches its bound owner after reconnect and retr
   } finally {await outbox.close()}
 })
 
+test("a coordinator recovers outstanding worker forms and retries each notification with its original identity", async t => {
+  const { sendMcpSession } = await import("../mcp/dispatch.ts")
+  const { SessionResultDelivery, verifyResult } = await import("../mcp/results.ts")
+  const f = await setup(t)
+  const owner = { teamId: "team", sessionId: "coordinator", kind: "superAgent" as const }
+  const actor = { ...f.actor, deviceId: "browser" }
+  const requestId = randomUUID()
+  const receipt = await sendMcpSession(f.service, { sessionId: f.sessionId, requestId, prompt: "check the fixture" }, actor, owner) as AgentReceipt
+  await until(f.read, () => f.provider.prompts.length === 1)
+  const first = f.provider.askQuestion()
+  const pending = await until(f.read, s => s.elicitations.length === 1)
+  const row = pending.elicitations[0]!
+  const proof = { elicitationId: row.id, requestId, inputId: receipt.inputId!, turnId: row.turnId! }
+  const verify = (snapshot: AgentSnapshot, source = owner) => verifyResult(f.service.journal, snapshot, actor.userId!, source, false, proof)
+  assert.ok(await verify(pending))
+  assert.equal(await verify(pending, { ...owner, sessionId: "other" }), false)
+  const { deliverSessionExchange } = await import("../mcp/exchanges.ts")
+  const readForm = () => deliverSessionExchange(f.service, owner, false, false, {
+    sessionId: f.sessionId, exchangeId: "bound-assignment", returning: false, text: null, proof,
+  }, actor)
+  assert.deepEqual(await readForm(), { message: questionRequest.message, requestedSchema: questionRequest.requestedSchema })
+  const attempts: Record<string, unknown>[] = []
+  const outbox = new SessionResultDelivery(f.service.journal, async message => {
+    attempts.push(message.arguments)
+    if (attempts.length === 1) throw new Error("lost acknowledgement")
+    return {}
+  })
+  try {
+    await outbox.recover()
+    await until(f.read, () => attempts.length === 1)
+    await outbox.recover()
+    const delivered = (id: string) => until(() => f.service.journal.commands(f.sessionId), commands =>
+      commands.some(c => c.method === "_deskfleet/mcp/result" && c.params.elicitationId === id))
+    await delivered(row.id)
+    assert.deepEqual(attempts[0], { owner, ...proof })
+    assert.deepEqual(attempts[1], attempts[0])
+    const second = f.provider.askQuestion()
+    const both = await until(f.read, s => s.elicitations.length === 2)
+    const next = both.elicitations.find(q => q.id !== row.id)!
+    await delivered(next.id)
+    assert.deepEqual(attempts.map(a => a.elicitationId), [row.id, row.id, next.id])
+    for (const id of [row.id, next.id]) {
+      await f.service.handle("_deskfleet/elicitation/respond", {
+        sessionId: f.sessionId, operationId: randomUUID(), elicitationId: id, response: { action: "accept", content: { direction: "right" } },
+      }, actor)
+    }
+    await Promise.all([first, second])
+    assert.equal(await verify(await f.read()), false)
+    await assert.rejects(readForm(), /do not match/)
+    f.provider.finish()
+    await until(f.read, () => attempts.some(a => a.completedInputId === receipt.inputId))
+    assert.equal(attempts.length, 4)
+  } finally {
+    await outbox.close()
+  }
+})
+
 test("a delegated worker proves its latest answer before returning the continuation", async t => {
   const { sendMcpSession } = await import("../mcp/dispatch.ts")
   const { deliverSessionExchange } = await import("../mcp/exchanges.ts")
@@ -2177,4 +2351,60 @@ test("same-machine stop cancels only the named active delegation and fences its 
     { sessionId: f.sessionId, exchangeId: "late-answer", text: "revision", returning: true, continueInputId: direct.inputId }, actor)
   assert.deepEqual(reply, { retained: true })
   assert.equal((await f.read()).inputs.length, 1)
+})
+
+test("a superseding assignment cancels the replaced turn's open form so the replacement can start", async t => {
+  const { sendMcpSession } = await import("../mcp/dispatch.ts")
+  const f = await setup(t)
+  const actor = { ...f.actor, deviceId: "device" }
+  const owner = { sessionId: "owner", kind: "superAgent" as const }
+  const first = randomUUID()
+  await sendMcpSession(f.service, { sessionId: f.sessionId, requestId: first, prompt: "check revision one" }, actor, owner)
+  await until(f.read, () => f.provider.prompts.length === 1)
+  const pendingAnswer = f.provider.askQuestion()
+  const waiting = await until(f.read, s => s.elicitations.some(q => q.state === "pending"))
+  const formId = waiting.elicitations[0]!.id
+  const replacement = randomUUID()
+  await sendMcpSession(f.service, {
+    sessionId: f.sessionId, requestId: replacement, supersedesRequestId: first, prompt: "check revision two",
+  }, actor, owner)
+  const cancelled = await until(f.read, s => s.elicitations.find(q => q.id === formId)?.state === "cancelled")
+  assert.equal(cancelled.elicitations[0]?.state, "cancelled")
+  assert.deepEqual(await pendingAnswer, { action: "cancel" })
+  f.provider.finish()
+  await until(f.read, s => s.turns[0]?.state === "cancelled")
+  await until(f.read, () => f.provider.prompts.length === 2)
+  assert.deepEqual(f.provider.prompts, ["check revision one", "check revision two"])
+})
+
+for (const departure of ["leave", "disconnect"] as const) {
+  test(`a pending attendance lookup cannot republish a viewer after ${departure}`, async t => {
+    const f = await setup(t)
+    const session = await f.service.journal.session(f.sessionId)
+    let finish!: (record: typeof session) => void
+    const lookup = new Promise<typeof session>(resolve => { finish = resolve })
+    t.mock.method(f.service.journal, "session", () => lookup)
+    const pending = f.service.attend(f.sessionId, "browser", f.bob)
+    if (departure === "leave") f.service.leave(f.sessionId, "browser")
+    else f.service.leaveAll("browser")
+    finish(session)
+    await pending
+    assert.deepEqual(f.service.presence(), [])
+    assert.equal((await f.read()).session.viewers, undefined)
+  })
+}
+
+test("cancelled and replaced provider callbacks cannot select a Session permission", async t => {
+  const f = await setup(t)
+  await f.service.handle("_deskfleet/session/yolo", { sessionId: f.sessionId, operationId: randomUUID(), enabled: true }, f.actor)
+  const previous = f.provider.client
+  const cancelled = new AbortController()
+  cancelled.abort()
+  assert.equal((await f.provider.askPermission(cancelled.signal)).outcome.outcome, "cancelled")
+  await f.service.handle("_deskfleet/session/stop", { sessionId: f.sessionId, operationId: randomUUID() }, f.actor)
+  await f.service.handle("_deskfleet/session/resume", { sessionId: f.sessionId, operationId: randomUUID() }, f.actor)
+  assert.notEqual(previous, f.provider.client)
+  assert.equal((await f.provider.askPermission(new AbortController().signal, previous)).outcome.outcome, "cancelled")
+  assert.equal((await f.read()).permissions.length, 0)
+  assert.equal((await f.provider.askPermission()).outcome.outcome, "selected")
 })

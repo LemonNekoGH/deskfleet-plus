@@ -5,7 +5,7 @@
 //! local named pipes; this crate has no network or daemon authority.
 //!
 //! An accompanying on-demand maintenance service (`DeskFleetMaintenance`) can
-//! apply Ed25519-signed updates to `DeskFleetDesktop` without prompting for UAC.
+//! apply ML-DSA-65-signed updates to `DeskFleetDesktop` without prompting for UAC.
 
 pub mod manifest;
 
@@ -31,6 +31,6 @@ pub mod desktop;
 mod platform;
 #[cfg(windows)]
 pub use platform::{
-    Pipe, connect, run_cli, run_maintenance_cli, secure_attention_available, send_secure_attention,
-    status,
+    Pipe, connect, current_user_pipe, run_cli, run_maintenance_cli, secure_attention_available,
+    send_secure_attention, status,
 };

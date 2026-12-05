@@ -110,20 +110,60 @@ async fn video_receiver_shutdown_cancels_waiting_for_the_first_track() {
 }
 
 #[tokio::test]
-async fn video_receiver_requires_video_and_rejects_unsupported_audio() {
+async fn video_receiver_requires_video() {
     assert!(matches!(
         Peer::new_video_receiver(PeerConfig::default()).await,
         Err(PeerError::VideoReceive(_))
     ));
-    assert!(matches!(
-        Peer::new_video_receiver(PeerConfig {
-            video: Some(VideoCodec::H264),
-            audio: true,
-            ..Default::default()
-        })
-        .await,
-        Err(PeerError::VideoReceive(_))
-    ));
+}
+
+#[tokio::test]
+async fn negotiated_audio_reaches_receive_only_native_viewer() {
+    let config = PeerConfig {
+        video: Some(VideoCodec::H264),
+        audio: true,
+        ..Default::default()
+    };
+    let viewer = Peer::new_video_receiver(config.clone()).await.unwrap();
+    let sender = Peer::new(config).await.unwrap();
+    assert!(!viewer.has_audio()); // No sending audio track on the native viewer.
+    let mut audio = viewer.take_audio_receiver().unwrap();
+    assert!(viewer.take_audio_receiver().is_err());
+    connect(&viewer, &sender).await;
+    let silence = Bytes::from_static(&[0xf8, 0xff, 0xfe]);
+    let duration = Duration::from_millis(20);
+    sender
+        .write_audio_at(silence.clone(), duration, Some(0))
+        .await
+        .unwrap();
+    let packet = tokio::time::timeout(Duration::from_secs(5), audio.next_packet())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(packet.payload, silence);
+    let first_timestamp = packet.header.timestamp;
+    sender.set_audio_enabled(false).unwrap();
+    sender
+        .write_audio_at(silence.clone(), duration, Some(2_000_000_000))
+        .await
+        .unwrap();
+    sender.set_audio_enabled(true).unwrap();
+    for (timestamp_ns, ticks) in [(2_020_000_000, 96_960), (2_040_000_000, 97_920)] {
+        sender
+            .write_audio_at(silence.clone(), duration, Some(timestamp_ns))
+            .await
+            .unwrap();
+        let packet = tokio::time::timeout(Duration::from_secs(5), audio.next_packet())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet.header.timestamp.wrapping_sub(first_timestamp), ticks);
+    }
+    viewer.close().await.unwrap();
+    assert!(audio.next_packet().await.unwrap().is_none());
+    sender.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -606,6 +646,47 @@ async fn bounded_event_queue_reports_lag_and_close_finishes_pending_receive() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn data_channel_burst_exceeding_permit_budget_applies_backpressure_without_lag() {
+    let left = Peer::new_loopback_for_test(PeerConfig::default(), false)
+        .await
+        .unwrap();
+    let right = Peer::new_loopback_for_test(PeerConfig::default(), false)
+        .await
+        .unwrap();
+    connect(&left, &right).await;
+
+    let total = channels::DATA_EVENT_CAPACITY + 256;
+    let sender = async {
+        for index in 0..total {
+            let mut payload = vec![0u8; 256];
+            payload[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            left.send_data_when_writable("operations", Bytes::from(payload))
+                .await
+                .unwrap();
+        }
+    };
+    let receiver = async {
+        // Pause briefly so the reader saturates DATA_EVENT_CAPACITY before draining.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for expected in 0..total {
+            let (_, data, is_string) = next_data(&right).await;
+            assert!(!is_string);
+            let mut header = [0u8; 8];
+            header.copy_from_slice(&data[..8]);
+            assert_eq!(u64::from_be_bytes(header) as usize, expected);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(sender, receiver);
+    })
+    .await
+    .expect("data channel burst should drain without lagging the event queue");
+    let (a, b) = tokio::join!(left.close(), right.close());
+    a.unwrap();
+    b.unwrap();
 }
 
 #[tokio::test]

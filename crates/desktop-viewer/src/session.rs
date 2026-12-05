@@ -86,6 +86,8 @@ pub(crate) async fn run_peer(
             ice_servers,
             relay_only,
             mut control,
+            audio,
+            audio_muted,
             codec,
             width,
             height,
@@ -104,7 +106,7 @@ pub(crate) async fn run_peer(
         let peer = Arc::new(
             Peer::new_video_receiver(PeerConfig {
                 video: Some(codec),
-                audio: false,
+                audio,
                 relay_only,
                 ice_servers: ice_servers.into_iter().map(Into::into).collect(),
             })
@@ -126,6 +128,17 @@ pub(crate) async fn run_peer(
             let receiver = peer.take_video_receiver()?;
             let decode_proxy = proxy.clone();
             let (decode_stop, mut decode_shutdown) = watch::channel(false);
+            let mute = Arc::new(std::sync::atomic::AtomicBool::new(audio_muted));
+            let playback = if audio {
+                let receiver = peer.take_audio_receiver()?;
+                let mute = Arc::clone(&mute);
+                let shutdown = decode_stop.subscribe();
+                Some(tokio::spawn(async move {
+                    if let Err(error) = crate::audio::receive(receiver, mute, shutdown).await {
+                        tracing::warn!(%error, "native viewer audio stopped");
+                    }
+                }))
+            } else { None };
             let (video_ready_tx, video_ready_rx) = watch::channel(false);
             let (connected_tx, connected_rx) = watch::channel(false);
             let decode = tokio::spawn(async move {
@@ -193,14 +206,17 @@ pub(crate) async fn run_peer(
                                     crate::input_wire::send(&peer, &InputEvent::ReleaseAll).await?;
                                 }
                                 control = false;
-                                let message = configuration.request(enabled)?;
+                                let message = configuration.request(enabled, audio)?;
                                 if input_open {
                                     peer.send_text("deskfleet-input", &message).await?;
                                 } else {
                                     deferred_configuration = Some(message);
                                 }
                             },
-                            Some(Command::Ui { state }) => crate::session_manager::ui(&proxy, state),
+                            Some(Command::Ui { state }) => {
+                                mute.store(state.audio_muted, std::sync::atomic::Ordering::Relaxed);
+                                crate::session_manager::ui(&proxy, state);
+                            },
                             Some(Command::Clipboard { text }) => {
                                 if control && input_open && input_ready && !input_paused && !text.is_empty() && text.len() <= deskfleet_input::MAX_CLIPBOARD_BYTES {
                                     crate::input_wire::send(&peer, &InputEvent::Clipboard { text }).await?;
@@ -241,7 +257,7 @@ pub(crate) async fn run_peer(
                             } else { break; }
                         },
                         _ = tokio::time::sleep_until(configuration.deadline()), if configuration.pending() => {
-                            configuration.timeout()?;
+                            configuration.fail("Desktop settings update timed out")?;
                             deferred_configuration = None;
                             control = false;
                         },
@@ -272,11 +288,16 @@ pub(crate) async fn run_peer(
                                     peer.send_text("deskfleet-input", &message).await?;
                                 }
                             },
-                            Some(PeerEvent::DataChannelClosed { label }) if control && label == "deskfleet-input" => {
+                            Some(PeerEvent::DataChannelClosed { label }) if label == "deskfleet-input" => {
                                 input_open = false;
-                                return Err("desktop input channel closed".into());
+                                input_ready = false;
+                                if control {
+                                    return Err("desktop input channel closed".into());
+                                }
+                                deferred_configuration = None;
+                                configuration.fail("Desktop input channel closed")?;
                             },
-                            Some(PeerEvent::Data { label, data, is_string }) if label == "deskfleet-input" => {
+                            Some(PeerEvent::Data { label, data, is_string }) if input_open && label == "deskfleet-input" => {
                                 use crate::input_reply::Reply;
                                 match crate::input_reply::parse(&data, is_string)? {
                                     Reply::Ready => {
@@ -349,6 +370,7 @@ pub(crate) async fn run_peer(
             }
             let closed = peer.close().await;
             let decoded = decode.await;
+            if let Some(playback) = playback { playback.await?; }
             loop_result?;
             closed?;
             decoded??;

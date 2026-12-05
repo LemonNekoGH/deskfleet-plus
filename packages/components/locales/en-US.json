@@ -329,6 +329,8 @@
     "newWorker": "New Worker",
     "workerModels": "Model and reasoning for new Workers",
     "thisWorker": "This Worker",
+    "workerBadge": "Worker",
+    "workerBadgeTitle": "Worker session managed by Owner Agent",
     "attachmentsUnsupported": "Update DeskFleet on this machine to send attachments.",
     "reselectAttachments": "Add the previous attachments again, or remove them to send only the text.",
     "workerScope": "Applies when this workspace creates a Worker session.",
@@ -1090,6 +1092,8 @@
     "readingSpotlightStyleHint": "Under washes the active line; Aside draws a left accent bar.",
     "readingSpotlightUnder": "Under",
     "readingSpotlightAside": "Aside",
+    "mobileBottomBar": "Bottom navigation bar",
+    "mobileBottomBarHint": "Move the top toolbar to the bottom on narrow screens and hide it while the soft keyboard is open.",
     "outlineAudio": "Audio-reactive outline",
     "outlineAudioHint": "Animate the outline with playing audio.",
     "outlineAudioWebHint": "Share a tab or screen with audio to animate the outline.",
@@ -2131,7 +2135,24 @@
     "forkUnsupported": "This Worker’s provider does not support session forks.",
     "forkUnavailable": "Wait until this Worker is ready and any turn, question, approval, or previous fork has finished.",
     "searchLabel": "Search session",
-    "searchPlaceholder": "Find in session…"
+    "searchPlaceholder": "Find in session…",
+    "paneContextMenu": "Conversation actions",
+    "contextMenu": {
+      "undo": "Undo",
+      "redo": "Redo",
+      "cut": "Cut",
+      "copy": "Copy",
+      "paste": "Paste",
+      "selectAll": "Select all",
+      "quoteSelection": "Quote selection",
+      "openLink": "Open link",
+      "copyLink": "Copy link address",
+      "copyCode": "Copy code",
+      "copyMessage": "Copy message",
+      "search": "Find in session",
+      "searchSelection": "Find selection in session",
+      "inspect": "Inspect element"
+    }
   },
   "providers": {
     "workspaceImport": {
