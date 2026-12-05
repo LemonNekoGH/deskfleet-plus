@@ -219,19 +219,39 @@ internal class WirelessAdbController private constructor(
     }
 
     fun startPairingDiscovery(): WirelessAdbState = runOnWorker {
+        startPairingDiscoveryOnWorker()
+    }
+
+    fun startPairingDiscoveryAsync() {
+        executor.execute {
+            runCatching { startPairingDiscoveryOnWorker() }
+        }
+    }
+
+    private fun startPairingDiscoveryOnWorker(): WirelessAdbState {
         val next = manager.setPairingDiscoveryActive(true)
         stopDiscovery(WirelessAdbManager.SERVICE_TYPE_PAIRING)
         startServiceDiscovery(WirelessAdbManager.SERVICE_TYPE_PAIRING)
         startServiceDiscovery(WirelessAdbManager.SERVICE_TYPE_CONNECT)
-        next
+        return next
     }
 
     fun stopPairingDiscovery(): WirelessAdbState = runOnWorker {
+        stopPairingDiscoveryOnWorker()
+    }
+
+    fun stopPairingDiscoveryAsync() {
+        executor.execute {
+            runCatching { stopPairingDiscoveryOnWorker() }
+        }
+    }
+
+    private fun stopPairingDiscoveryOnWorker(): WirelessAdbState {
         val next = manager.setPairingDiscoveryActive(false)
         if (!monitoring) {
             stopDiscovery(WirelessAdbManager.SERVICE_TYPE_PAIRING)
         }
-        next
+        return next
     }
 
     fun pair(port: Int, code: String): WirelessAdbState = runOnWorker {
@@ -250,6 +270,12 @@ internal class WirelessAdbController private constructor(
 
     fun connect(port: Int?): WirelessAdbState = runOnWorker {
         manager.connect(port)
+    }
+
+    fun reconnectAsync() {
+        executor.execute {
+            runCatching { manager.connect(null) }
+        }
     }
 
     fun setKeepAlive(enabled: Boolean): WirelessAdbState = runOnWorker {
@@ -548,20 +574,10 @@ internal class WirelessAdbController private constructor(
         when (tapBehavior) {
             NotificationTapBehavior.NONE -> Unit
             NotificationTapBehavior.OPEN_DEVELOPER_OPTIONS -> {
-                val devIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                val resolvedIntent = if (devIntent.resolveActivity(appContext.packageManager) != null) {
-                    devIntent
-                } else {
-                    Intent(Settings.ACTION_SETTINGS).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                }
                 val devPendingIntent = PendingIntent.getActivity(
                     appContext,
                     REQUEST_CODE_OPEN_DEV_OPTIONS,
-                    resolvedIntent,
+                    createDeveloperOptionsIntent(appContext),
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 )
                 builder.setContentIntent(devPendingIntent)
@@ -639,6 +655,19 @@ internal class WirelessAdbController private constructor(
             if (existing != null) return existing
             return synchronized(this) {
                 instance ?: WirelessAdbController(context.applicationContext).also { instance = it }
+            }
+        }
+
+        internal fun createDeveloperOptionsIntent(context: Context): Intent {
+            val devIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            return if (devIntent.resolveActivity(context.packageManager) != null) {
+                devIntent
+            } else {
+                Intent(Settings.ACTION_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
             }
         }
     }
