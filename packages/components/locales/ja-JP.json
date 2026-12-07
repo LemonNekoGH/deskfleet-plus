@@ -1202,7 +1202,7 @@
     "wirelessAdb": {
       "title": "ワイヤレス ADB",
       "statusLabel": "接続状態",
-      "statusDescription": "この Android デバイスでリモートデスクトップの画面共有と入力操作を行うために必要です。",
+      "statusDescription": "この Android デバイスでリモートデスクトップの画面共有と入力操作を行うために必要です。接続後は自動で TCP/IP ポート 5555 キープアライブを有効にし、再起動までネットワーク切り替え後も ADB を維持します。",
       "phase": {
         "unprovisioned": "Linux コンテナーはまだ初期化されていません",
         "disconnected": "未接続",
@@ -1216,8 +1216,6 @@
       "openDeveloperOptions": "開発者向けオプション",
       "reconnect": "再接続",
       "manualPairToggle": "手動ペアリング",
-      "keepAliveLabel": "TCP/IP ポート 5555 で接続を維持",
-      "keepAliveDescription": "接続後に adb tcpip 5555 を実行し、端末を再起動するまで Wi-Fi 切り替えやモバイル回線でも ADB を維持します。",
       "pairingPortLabel": "ペアリングポート",
       "pairingCodeLabel": "ペアリングコード",
       "pairAction": "ペアリング",
