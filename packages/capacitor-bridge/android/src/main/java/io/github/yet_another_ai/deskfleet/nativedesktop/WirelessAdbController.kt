@@ -82,6 +82,7 @@ internal class WirelessAdbController private constructor(
                 text = "Open Developer options > Wireless debugging > Pair device with pairing code.",
                 port = null,
                 ongoing = true,
+                autoCancel = false,
                 reAlert = false,
                 useMessagingStyle = false,
                 tapBehavior = NotificationTapBehavior.OPEN_DEVELOPER_OPTIONS,
@@ -90,10 +91,11 @@ internal class WirelessAdbController private constructor(
 
         override fun showPairingCodePrompt(port: Int) {
             postPairingNotification(
-                title = "Wireless ADB pairing port $port",
-                text = "Enter the 6-digit pairing code shown on your screen.",
+                title = "ADB pairing · $port",
+                text = "Enter the 6-digit pairing code",
                 port = port,
-                ongoing = true,
+                ongoing = false,
+                autoCancel = false,
                 reAlert = true,
                 useMessagingStyle = true,
                 tapBehavior = NotificationTapBehavior.NONE,
@@ -102,10 +104,11 @@ internal class WirelessAdbController private constructor(
 
         override fun showPairingProgress(port: Int) {
             postPairingNotification(
-                title = "Pairing Wireless ADB ($port)...",
+                title = "Pairing ADB ($port)...",
                 text = "Running adb pair inside the local Linux container.",
                 port = null,
                 ongoing = true,
+                autoCancel = false,
                 reAlert = false,
                 useMessagingStyle = false,
                 tapBehavior = NotificationTapBehavior.NONE,
@@ -123,6 +126,7 @@ internal class WirelessAdbController private constructor(
                 text = text,
                 port = null,
                 ongoing = false,
+                autoCancel = true,
                 reAlert = true,
                 useMessagingStyle = false,
                 tapBehavior = NotificationTapBehavior.OPEN_APP,
@@ -135,6 +139,7 @@ internal class WirelessAdbController private constructor(
                 text = message,
                 port = manager.currentState().pairingPort,
                 ongoing = false,
+                autoCancel = true,
                 reAlert = true,
                 useMessagingStyle = false,
                 tapBehavior = NotificationTapBehavior.OPEN_APP,
@@ -269,13 +274,21 @@ internal class WirelessAdbController private constructor(
     }
 
     fun connect(port: Int?): WirelessAdbState = runOnWorker {
-        manager.connect(port)
+        connectOnWorker(port)
     }
 
     fun reconnectAsync() {
         executor.execute {
-            runCatching { manager.connect(null) }
+            runCatching { connectOnWorker(null) }
         }
+    }
+
+    private fun connectOnWorker(port: Int?): WirelessAdbState {
+        val next = manager.connect(port)
+        if (port == null && next.phase != WirelessAdbPhase.CONNECTED) {
+            restartDiscoveryIfMonitoring(WirelessAdbManager.SERVICE_TYPE_CONNECT)
+        }
+        return next
     }
 
     fun setKeepAlive(enabled: Boolean): WirelessAdbState = runOnWorker {
@@ -522,6 +535,7 @@ internal class WirelessAdbController private constructor(
         text: String,
         port: Int?,
         ongoing: Boolean,
+        autoCancel: Boolean,
         reAlert: Boolean,
         useMessagingStyle: Boolean,
         tapBehavior: NotificationTapBehavior,
@@ -549,7 +563,7 @@ internal class WirelessAdbController private constructor(
             .setOnlyAlertOnce(!reAlert)
             .setSilent(!reAlert)
             .setOngoing(ongoing)
-            .setAutoCancel(!ongoing)
+            .setAutoCancel(autoCancel)
 
         if (useMessagingStyle) {
             val selfUser = Person.Builder()
@@ -631,6 +645,7 @@ internal class WirelessAdbController private constructor(
                     NotificationManager.IMPORTANCE_HIGH,
                 ).apply {
                     description = "Prompts to enter the Android Wireless Debugging pairing code"
+                    enableVibration(true)
                 },
             )
         }
