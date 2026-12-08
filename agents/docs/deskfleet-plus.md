@@ -33,7 +33,7 @@ without root access, external Termux setup, or a separate desktop host.
     `deskfleet-linux-arm64.tar.gz` daemon installation inside the guest (no `proot`, no external
     child processes, immune to Android Phantom Process Killer).
   - **Android Wireless ADB**: mDNS pairing discovery, notification pairing-code input, TLS
-    reconnection, optional `tcpip 5555` keep-alive over `10.0.2.2` host-loopback routing, and
+    reconnection, automatic `tcpip 5555` keep-alive over `10.0.2.2` host-loopback routing, and
     daemon capability refresh (`WirelessAdbManager.kt`, `WirelessAdbController.kt`,
     `packages/client/src/wireless-adb.ts`,
     `packages/components/src/components/settings/AndroidWirelessAdbSettings.vue`).

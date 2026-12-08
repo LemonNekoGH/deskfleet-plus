@@ -1206,7 +1206,7 @@
     "wirelessAdb": {
       "title": "无线 ADB",
       "statusLabel": "连接状态",
-      "statusDescription": "用于此 Android 设备的远程桌面画面采集与键鼠控制。",
+      "statusDescription": "用于此 Android 设备的远程桌面画面采集与键鼠控制。连接后会自动启用 TCP/IP 5555 端口保活，使 ADB 在网络切换后持续可用直至设备重启。",
       "phase": {
         "unprovisioned": "Linux 容器尚未初始化",
         "disconnected": "未连接",
@@ -1220,8 +1220,6 @@
       "openDeveloperOptions": "开发者选项",
       "reconnect": "重新连接",
       "manualPairToggle": "手动配对",
-      "keepAliveLabel": "使用 TCP/IP 5555 端口保活",
-      "keepAliveDescription": "连接后执行 adb tcpip 5555，使 ADB 在 Wi-Fi 切换和移动网络下持续可用，直到设备重启。",
       "pairingPortLabel": "配对端口",
       "pairingCodeLabel": "配对码",
       "pairAction": "配对",

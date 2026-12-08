@@ -3,7 +3,6 @@ package io.github.yet_another_ai.deskfleet.nativedesktop
 import org.json.JSONObject
 import java.io.File
 import java.net.InetAddress
-import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 
 internal data class AdbDevice(
@@ -24,7 +23,7 @@ internal data class WirelessAdbState(
     val phase: WirelessAdbPhase,
     val endpoint: String? = null,
     val tcpip5555Active: Boolean = false,
-    val keepAliveTcpip5555: Boolean = false,
+    val keepAliveTcpip5555: Boolean = true,
     val pairingDiscoveryActive: Boolean = false,
     val pairingPort: Int? = null,
     val connectPort: Int? = null,
@@ -60,24 +59,24 @@ internal interface WirelessAdbNotifier {
 }
 
 /**
- * Coordinates wireless ADB pairing, TLS reconnection, optional `tcpip 5555` keep-alive,
+ * Coordinates wireless ADB pairing, TLS reconnection, automatic `tcpip 5555` keep-alive,
  * and stale `offline` device cleanup inside the embedded Linux container.
  */
 internal class WirelessAdbManager(
+    @Suppress("UNUSED_PARAMETER")
     filesDir: File,
     private val commandRunner: WirelessAdbCommandRunner,
     private val notifier: WirelessAdbNotifier,
     private val sleepMillis: (Long) -> Unit = Thread::sleep,
 ) {
-    private val baseDir = File(filesDir, UnkernelDaemonHost.VM_DIR_NAME)
-    private val configFile = File(baseDir, CONFIG_FILENAME)
     private val operationLock = Any()
     private val listeners = CopyOnWriteArrayList<(WirelessAdbState) -> Unit>()
+    private var failedTcpipUpgradeSerial: String? = null
 
     @Volatile
     private var state: WirelessAdbState = WirelessAdbState(
         phase = if (commandRunner.isAdbAvailable()) WirelessAdbPhase.DISCONNECTED else WirelessAdbPhase.UNPROVISIONED,
-        keepAliveTcpip5555 = loadKeepAlivePreference(),
+        keepAliveTcpip5555 = true,
     )
 
     fun currentState(): WirelessAdbState = state
@@ -88,7 +87,7 @@ internal class WirelessAdbManager(
     }
 
     fun setKeepAliveTcpip5555(enabled: Boolean): WirelessAdbState = synchronized(operationLock) {
-        saveKeepAlivePreference(enabled)
+        failedTcpipUpgradeSerial = null
         updateState { it.copy(keepAliveTcpip5555 = enabled) }
         reconcileLocked(forceCapabilityRefresh = false)
     }
@@ -206,6 +205,7 @@ internal class WirelessAdbManager(
     }
 
     fun connect(port: Int? = null): WirelessAdbState = synchronized(operationLock) {
+        failedTcpipUpgradeSerial = null
         if (!commandRunner.isAdbAvailable()) {
             val message = "Local Linux container is not provisioned yet. Add this device as a machine first."
             return updateState {
@@ -267,15 +267,22 @@ internal class WirelessAdbManager(
         val currentDevices = listAdbDevices()
         val healthySerial = findSingleHealthyDevice(currentDevices)
         if (healthySerial != null) {
-            return if (previous.keepAliveTcpip5555 && healthySerial != TCPIP_ENDPOINT) {
+            return if (
+                previous.keepAliveTcpip5555 &&
+                healthySerial != TCPIP_ENDPOINT &&
+                failedTcpipUpgradeSerial != healthySerial
+            ) {
                 completeConnection(healthySerial, forceCapabilityRefresh = forceCapabilityRefresh || previous.phase != WirelessAdbPhase.CONNECTED)
             } else {
+                if (healthySerial == TCPIP_ENDPOINT) {
+                    failedTcpipUpgradeSerial = null
+                }
                 val next = updateState {
                     it.copy(
                         phase = WirelessAdbPhase.CONNECTED,
                         endpoint = healthySerial,
                         tcpip5555Active = healthySerial == TCPIP_ENDPOINT,
-                        detail = null,
+                        detail = if (failedTcpipUpgradeSerial == healthySerial) it.detail else null,
                     )
                 }
                 if (previous.phase != WirelessAdbPhase.CONNECTED || forceCapabilityRefresh) {
@@ -285,6 +292,7 @@ internal class WirelessAdbManager(
             }
         }
 
+        failedTcpipUpgradeSerial = null
         if (currentDevices.isNotEmpty()) {
             // Clear stale offline/duplicate entries so android_scrcpy.rs sees one target.
             commandRunner.runAdb("disconnect")
@@ -304,9 +312,6 @@ internal class WirelessAdbManager(
             if (tcpipAttempt.connectedSerial != null) {
                 return completeConnection(tcpipAttempt.connectedSerial, forceCapabilityRefresh = true)
             }
-            if (state.keepAliveTcpip5555) {
-                failureDetail = tcpipAttempt.error
-            }
         }
 
         if (connectPort != null) {
@@ -322,7 +327,7 @@ internal class WirelessAdbManager(
             if (tlsAttempt.connectedSerial != null) {
                 return completeConnection(tlsAttempt.connectedSerial, forceCapabilityRefresh = true)
             }
-            failureDetail = tlsAttempt.error ?: failureDetail
+            failureDetail = tlsAttempt.error
         }
 
         val next = updateState {
@@ -344,6 +349,7 @@ internal class WirelessAdbManager(
         if (previous.keepAliveTcpip5555 && serial != TCPIP_ENDPOINT) {
             val upgrade = upgradeToTcpip5555(serial)
             if (upgrade.upgraded) {
+                failedTcpipUpgradeSerial = null
                 val next = updateState {
                     it.copy(
                         phase = WirelessAdbPhase.CONNECTED,
@@ -359,6 +365,7 @@ internal class WirelessAdbManager(
             }
             val reconnected = connectAndVerify(serial)
             if (reconnected.connectedSerial != null) {
+                failedTcpipUpgradeSerial = reconnected.connectedSerial
                 val next = updateState {
                     it.copy(
                         phase = WirelessAdbPhase.CONNECTED,
@@ -374,6 +381,9 @@ internal class WirelessAdbManager(
             }
         }
 
+        if (serial == TCPIP_ENDPOINT) {
+            failedTcpipUpgradeSerial = null
+        }
         val next = updateState {
             it.copy(
                 phase = WirelessAdbPhase.CONNECTED,
@@ -465,29 +475,6 @@ internal class WirelessAdbManager(
             device.serial
         } else {
             null
-        }
-    }
-
-    private fun loadKeepAlivePreference(): Boolean {
-        if (!configFile.isFile) return false
-        return runCatching {
-            JSONObject(configFile.readText(Charsets.UTF_8)).optBoolean("keepAliveTcpip5555", false)
-        }.getOrDefault(false)
-    }
-
-    private fun saveKeepAlivePreference(enabled: Boolean) {
-        baseDir.mkdirs()
-        val temp = File(baseDir, "$CONFIG_FILENAME.${UUID.randomUUID()}.tmp")
-        try {
-            temp.writeText(
-                JSONObject().put("keepAliveTcpip5555", enabled).toString(2) + "\n",
-                Charsets.UTF_8,
-            )
-            if (!temp.renameTo(configFile)) {
-                temp.copyTo(configFile, overwrite = true)
-            }
-        } finally {
-            if (temp.exists()) temp.delete()
         }
     }
 

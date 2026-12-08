@@ -73,6 +73,7 @@ class WirelessAdbManagerTest {
     fun reconcileDisconnectsStaleOfflineEntriesAndRefreshesCapabilitiesOnce() {
         val commands = mutableListOf<List<String>>()
         var devices = listOf(AdbDevice("10.0.2.2:38407", "offline"))
+        var tcpip5555Listening = false
         var refreshes = 0
         val notifier = RecordingNotifier()
 
@@ -97,13 +98,25 @@ class WirelessAdbManagerTest {
                             devices = emptyList()
                             ShellResult(0, "disconnected everything", "")
                         }
-                        list == listOf("connect", "10.0.2.2:5555") -> ShellResult(1, "", "connection refused")
+                        list == listOf("connect", "10.0.2.2:5555") -> {
+                            if (tcpip5555Listening) {
+                                devices = listOf(AdbDevice("10.0.2.2:5555", "device"))
+                                ShellResult(0, "connected to 10.0.2.2:5555", "")
+                            } else {
+                                ShellResult(1, "", "connection refused")
+                            }
+                        }
                         list == listOf("connect", "10.0.2.2:41234") -> {
                             devices = listOf(AdbDevice("10.0.2.2:41234", "device"))
                             ShellResult(0, "connected to 10.0.2.2:41234", "")
                         }
-                        list == listOf("-s", "10.0.2.2:41234", "get-state") -> {
-                            val online = devices.any { it.serial == "10.0.2.2:41234" && it.state == "device" }
+                        list == listOf("-s", "10.0.2.2:41234", "tcpip", "5555") -> {
+                            tcpip5555Listening = true
+                            devices = emptyList()
+                            ShellResult(0, "restarting in TCP mode port: 5555", "")
+                        }
+                        list.size == 3 && list[0] == "-s" && list[2] == "get-state" -> {
+                            val online = devices.any { it.serial == list[1] && it.state == "device" }
                             if (online) ShellResult(0, "device\n", "") else ShellResult(1, "", "offline")
                         }
                         else -> ShellResult(1, "", "unexpected: $list")
@@ -120,20 +133,22 @@ class WirelessAdbManagerTest {
 
         val connected = manager.onConnectServiceFound(41234)
         assertEquals(WirelessAdbPhase.CONNECTED, connected.phase)
-        assertEquals("10.0.2.2:41234", connected.endpoint)
-        assertEquals(false, connected.tcpip5555Active)
+        assertEquals("10.0.2.2:5555", connected.endpoint)
+        assertTrue(connected.tcpip5555Active)
+        assertTrue(connected.keepAliveTcpip5555)
         assertEquals(1, refreshes)
         assertTrue(commands.contains(listOf("disconnect")))
 
         val again = manager.reconcile()
         assertEquals(WirelessAdbPhase.CONNECTED, again.phase)
-        assertEquals("10.0.2.2:41234", again.endpoint)
+        assertEquals("10.0.2.2:5555", again.endpoint)
+        assertTrue(again.tcpip5555Active)
         assertEquals(1, refreshes)
         assertFalse(commands.takeLast(2).contains(listOf("disconnect")))
     }
 
     @Test
-    fun keepAliveTcpip5555UpgradesTlsConnectionPersistsPreferenceAndProbes5555FirstOnRestart() {
+    fun keepAliveTcpip5555UpgradesTlsConnectionByDefaultAndProbes5555FirstOnRestart() {
         var devices = emptyList<AdbDevice>()
         var tcpip5555Listening = false
         var refreshes = 0
@@ -188,15 +203,18 @@ class WirelessAdbManagerTest {
         }
 
         val manager = WirelessAdbManager(tempDir, runner, notifier, sleepMillis = {})
-        manager.onConnectServiceFound(37890)
-        assertEquals("10.0.2.2:37890", manager.currentState().endpoint)
+        assertTrue(manager.currentState().keepAliveTcpip5555)
+        // Before any pairing/connection, probing 5555 should stay cleanly disconnected without error noise.
+        val idle = manager.reconcile()
+        assertEquals(WirelessAdbPhase.DISCONNECTED, idle.phase)
+        assertNull(idle.detail)
 
-        val upgraded = manager.setKeepAliveTcpip5555(true)
+        val upgraded = manager.onConnectServiceFound(37890)
         assertEquals(WirelessAdbPhase.CONNECTED, upgraded.phase)
         assertEquals("10.0.2.2:5555", upgraded.endpoint)
         assertTrue(upgraded.tcpip5555Active)
         assertTrue(upgraded.keepAliveTcpip5555)
-        assertEquals(2, refreshes)
+        assertEquals(1, refreshes)
 
         // Simulate process restart with adb daemon reset, while tcpip 5555 stays active until reboot.
         devices = emptyList()
@@ -211,6 +229,8 @@ class WirelessAdbManagerTest {
     @Test
     fun keepAliveFallsBackToTlsWhenTcpip5555IsRejectedByDevice() {
         var devices = emptyList<AdbDevice>()
+        var tcpipAttempts = 0
+        var disconnectCount = 0
         val manager = WirelessAdbManager(
             filesDir = tempDir,
             commandRunner = object : WirelessAdbCommandRunner {
@@ -228,6 +248,7 @@ class WirelessAdbManagerTest {
                             "",
                         )
                         list == listOf("disconnect") -> {
+                            disconnectCount += 1
                             devices = emptyList()
                             ShellResult(0, "", "")
                         }
@@ -237,6 +258,7 @@ class WirelessAdbManagerTest {
                             ShellResult(0, "connected to 10.0.2.2:40111", "")
                         }
                         list == listOf("-s", "10.0.2.2:40111", "tcpip", "5555") -> {
+                            tcpipAttempts += 1
                             ShellResult(1, "", "error: closed")
                         }
                         list == listOf("-s", "10.0.2.2:40111", "get-state") -> ShellResult(0, "device\n", "")
@@ -250,12 +272,20 @@ class WirelessAdbManagerTest {
             sleepMillis = {},
         )
 
-        manager.setKeepAliveTcpip5555(true)
         val state = manager.onConnectServiceFound(40111)
         assertEquals(WirelessAdbPhase.CONNECTED, state.phase)
         assertEquals("10.0.2.2:40111", state.endpoint)
         assertFalse(state.tcpip5555Active)
         assertTrue(state.detail.orEmpty().contains("adb tcpip 5555 failed"))
+        assertEquals(1, tcpipAttempts)
+
+        // Subsequent reconciles keep the healthy TLS session without repeatedly interrupting it.
+        val disconnectsBefore = disconnectCount
+        val stable = manager.reconcile()
+        assertEquals(WirelessAdbPhase.CONNECTED, stable.phase)
+        assertEquals("10.0.2.2:40111", stable.endpoint)
+        assertEquals(1, tcpipAttempts)
+        assertEquals(disconnectsBefore, disconnectCount)
     }
 
     @Test
