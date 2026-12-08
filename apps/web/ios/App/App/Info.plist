@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>DeskFleetAppGroupIdentifier</key>
@@ -34,6 +36,10 @@
 	<string>DeskFleet uses your microphone to dictate messages and share audio input with the local Linux VM.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>DeskFleet uses system speech recognition to turn your speech into message drafts.</string>
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>ai.yetanother.deskfleet.open-session</string>
+	</array>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
@@ -54,7 +60,7 @@
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
-		<false/>
+		<true/>
 	</dict>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>

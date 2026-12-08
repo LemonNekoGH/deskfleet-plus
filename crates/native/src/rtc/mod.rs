@@ -34,9 +34,9 @@ pub use lan::{
 #[cfg(test)]
 mod tests;
 
+use parking_lot::Mutex as StdMutex;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -62,6 +62,10 @@ use webrtc::peer_connection::{
 
 const EVENT_CAPACITY: usize = 4_096;
 const SCTP_MAX_RECEIVE_BUFFER_BYTES: u32 = 8 * 1024 * 1024;
+// Allow about five seconds of checks at rtc-ice's default 200 ms cadence.
+// Give a signaled host candidate a head start over a working peer-reflexive pair.
+const ICE_MAX_BINDING_REQUESTS: u16 = 25;
+const ICE_PRFLX_ACCEPTANCE_MIN_WAIT: Duration = Duration::from_millis(100);
 const _: () = assert!(channels::DATA_EVENT_CAPACITY < EVENT_CAPACITY);
 
 /// One independently owned peer connection. Call [`close`](Self::close) when
@@ -83,7 +87,7 @@ pub struct Peer {
     data_permits: Arc<Semaphore>,
     keyframe_requested: Arc<AtomicBool>,
     /// TWCC/GCC target bitrate (bits/sec) for sending video peers; `None` otherwise.
-    target_bitrate: StdMutex<Option<watch::Receiver<f64>>>,
+    target_bitrate: Option<watch::Receiver<f64>>,
     pacing: Option<pacing::PacingHandle>,
     media_failure: StdMutex<Option<(String, Option<String>)>>,
     closing: AtomicBool,
@@ -216,6 +220,8 @@ impl Peer {
                 .with_setting_engine(
                     SettingEngineBuilder::new()
                         .with_sctp_max_receive_buffer_size(SCTP_MAX_RECEIVE_BUFFER_BYTES)
+                        .with_ice_connection_attempts(None, Some(ICE_MAX_BINDING_REQUESTS))
+                        .with_prflx_acceptance_min_wait(Some(ICE_PRFLX_ACCEPTANCE_MIN_WAIT))
                         .build(),
                 )
                 .with_configuration(rtc_config)
@@ -255,7 +261,7 @@ impl Peer {
             receiver: Mutex::new(receiver),
             data_permits,
             keyframe_requested,
-            target_bitrate: StdMutex::new(target_bitrate),
+            target_bitrate,
             pacing,
             media_failure: StdMutex::new(None),
             closing: AtomicBool::new(false),
@@ -330,7 +336,6 @@ impl Peer {
         self.ensure_open()?;
         self.video_receiver
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
             .ok_or(PeerError::VideoReceive(
                 "video receiver is unavailable or already taken",
@@ -342,7 +347,6 @@ impl Peer {
         self.ensure_open()?;
         self.audio_receiver
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
             .take()
             .ok_or(PeerError::MissingTrack("received audio"))
     }
@@ -384,10 +388,7 @@ impl Peer {
     /// Only sending video peers install congestion control. Receivers and
     /// DataChannel-only peers return `None`.
     pub fn subscribe_target_bitrate(&self) -> Option<watch::Receiver<f64>> {
-        self.target_bitrate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.target_bitrate.clone()
     }
 
     /// Record a media failure and wake the daemon event loop.
@@ -396,20 +397,13 @@ impl Peer {
     /// that RPC can return before the event loop forwards the same failure.
     pub(crate) fn report_media_error(&self, message: String, reason: Option<&str>) {
         let reason = reason.map(str::to_owned);
-        *self
-            .media_failure
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some((message.clone(), reason.clone()));
+        *self.media_failure.lock() = Some((message.clone(), reason.clone()));
         let _ = self.events.send(PeerEvent::Error { message, reason });
     }
 
     /// Take the media failure reported by the capture worker, if any.
     pub fn take_media_failure(&self) -> Option<(String, Option<String>)> {
-        self.media_failure
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
+        self.media_failure.lock().take()
     }
 
     /// Create an SDP offer and begin trickling ICE candidates through events.

@@ -15,6 +15,7 @@ import {
   type NetworkDiagnosticsApi,
 } from "@deskfleet/client/network-diagnostics"
 import type { OutlineAudioApi, OutlineAudioStatus } from "@deskfleet/client/outline-audio"
+import type { SessionWindowTarget } from "@deskfleet/client/session-window"
 import { createBrowserFiles } from "@deskfleet/client/browser-files"
 import { CapacitorFilesEndpoint, type FilesBridgePlugin } from "./files.ts"
 import {
@@ -28,6 +29,10 @@ import {
   type LocalDaemonSettingsBridgePlugin,
 } from "./local-daemon.ts"
 import { createCapacitorPortsApi as portsApi, type PortsBridgePlugin } from "./ports.ts"
+import {
+  createCapacitorSelectionMenuApi as selectionMenuApi,
+  type SelectionMenuBridgePlugin,
+} from "./selection-menu.ts"
 import { createCapacitorSpeechApi as speechApi, type SpeechBridgePlugin } from "./speech.ts"
 import {
   createCapacitorIosScreenShareApi as iosScreenShareApi,
@@ -66,17 +71,25 @@ export interface TelemetryBridgePlugin {
   }): Promise<{ configured: boolean }>
 }
 
+export interface WindowBootstrapResult {
+  supportsMultipleWindows: boolean
+  initialSession?: SessionWindowTarget
+}
+
 export interface DeskFleetBridgeCapacitorPlugin
   extends SpeechBridgePlugin,
     FilesBridgePlugin,
     PortsBridgePlugin,
     TelemetryBridgePlugin,
+    SelectionMenuBridgePlugin,
     LocalDaemonBridgePlugin,
     LocalDaemonLifecycleBridgePlugin,
     LocalDaemonSettingsBridgePlugin,
     IosScreenShareBridgePlugin,
     WirelessAdbBridgePlugin {
   authenticate(options: { url: string; callbackScheme: string }): Promise<{ url: string }>
+  windowBootstrap(): Promise<WindowBootstrapResult>
+  openSessionWindow(options: SessionWindowTarget): Promise<void>
   getInstallSource?(): Promise<{ installerPackageName: string | null }>
   /** Android's metered status for the active network. */
   getNetworkCost(): Promise<{ metered: boolean }>
@@ -124,6 +137,10 @@ export interface DeskFleetBridgeCapacitorPlugin
   addListener(
     eventName: "portsEvent",
     listenerFunc: Parameters<PortsBridgePlugin["addListener"]>[1],
+  ): Promise<PluginListenerHandle>
+  addListener(
+    eventName: "selectionMenuAction",
+    listenerFunc: Parameters<SelectionMenuBridgePlugin["addListener"]>[1],
   ): Promise<PluginListenerHandle>
 }
 
@@ -181,6 +198,12 @@ export function createCapacitorPortsApi(central: CentralApi, plugin: PortsBridge
 export function createCapacitorSpeechApi(plugin: SpeechBridgePlugin = DeskFleetBridge) {
   return speechApi(plugin)
 }
+
+export function createCapacitorSelectionMenuApi(plugin: SelectionMenuBridgePlugin = DeskFleetBridge) {
+  return selectionMenuApi(plugin)
+}
+
+export type { SelectionMenuBridgePayload, SelectionMenuBridgePlugin } from "./selection-menu.ts"
 
 export function createCapacitorTelemetrySink(
   plugin: TelemetryBridgePlugin = DeskFleetBridge,

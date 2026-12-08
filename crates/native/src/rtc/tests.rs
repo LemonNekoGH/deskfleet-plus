@@ -1,5 +1,8 @@
 use super::*;
 
+mod turn_relay;
+mod weak_network;
+
 #[tokio::test]
 async fn video_receiver_negotiates_receives_and_requests_refresh_without_a_sending_track() {
     use rtc::shared::marshal::Unmarshal;
@@ -252,6 +255,27 @@ async fn connect(left: &Peer, right: &Peer) {
             }
         }
     }).await.expect("local peers should connect");
+}
+
+/// Measures channel creation through the open events at both ends, excluding
+/// socket setup and teardown. Run with `--ignored --nocapture` for PR comparisons.
+#[tokio::test]
+#[ignore = "wall-clock timing on the host"]
+async fn measure_local_handshake() {
+    for _ in 0..10 {
+        let left = Peer::new_loopback_for_test(PeerConfig::default(), false)
+            .await
+            .unwrap();
+        let right = Peer::new_loopback_for_test(PeerConfig::default(), false)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        connect(&left, &right).await;
+        eprintln!("loopback handshake {} ms", started.elapsed().as_millis());
+        let (a, b) = tokio::join!(left.close(), right.close());
+        a.unwrap();
+        b.unwrap();
+    }
 }
 
 async fn next_data(peer: &Peer) -> (String, Bytes, bool) {
@@ -809,14 +833,15 @@ async fn pyrowave_video_rtp_roundtrip_over_two_peers() {
     let mut receiver = viewer.take_video_receiver().unwrap();
     connect(&viewer, &sender).await;
 
-    let p1 = b"pyrowave-block-0".as_slice();
-    let p2 = b"pyrowave-block-1".as_slice();
+    // Span multiple reactor turns and exceed the application→driver channel
+    // capacity. Every block must reach the receiver before the RTP marker.
+    let blocks: Vec<_> = (0..300_u16).map(u16::to_be_bytes).collect();
     let mut frame = Vec::new();
     pack_frame_packets(
         1920,
         1080,
         ChromaSubsampling::Yuv420,
-        [p1, p2].into_iter(),
+        blocks.iter().map(<[u8; 2]>::as_slice),
         &mut frame,
     );
 
@@ -837,7 +862,7 @@ async fn pyrowave_video_rtp_roundtrip_over_two_peers() {
                     break;
                 }
             }
-            assert_eq!(received_payloads, vec![p1.to_vec(), p2.to_vec()]);
+            assert_eq!(received_payloads, blocks);
         };
         let (sent, ()) = tokio::join!(send, receive);
         sent.unwrap();
@@ -986,4 +1011,40 @@ async fn lan_probe_detects_direct_loopback_and_measures_bandwidth() {
 
     sender.close().await.unwrap();
     viewer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn lan_handshake_does_not_block_on_unresolvable_stun_and_turn_hostnames() {
+    let config = PeerConfig {
+        ice_servers: vec![
+            IceServer {
+                urls: vec!["stun:stun.invalid:3478".into()],
+                username: String::new(),
+                credential: String::new(),
+            },
+            IceServer {
+                urls: vec![
+                    "turn:turn.invalid:3478?transport=udp".into(),
+                    "turn:turn.invalid:3478?transport=tcp".into(),
+                ],
+                username: "user".into(),
+                credential: "pass".into(),
+            },
+        ],
+        ..Default::default()
+    };
+    let left = Peer::new_loopback_for_test(config.clone(), false)
+        .await
+        .unwrap();
+    let right = Peer::new_loopback_for_test(config, false).await.unwrap();
+    let started = std::time::Instant::now();
+    connect(&left, &right).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "loopback handshake with unresolvable STUN/TURN hostnames took {elapsed:?}"
+    );
+    let (a, b) = tokio::join!(left.close(), right.close());
+    a.unwrap();
+    b.unwrap();
 }

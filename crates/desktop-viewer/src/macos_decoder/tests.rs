@@ -47,7 +47,7 @@ fn callback_bad_data_requests_an_idr_instead_of_a_fatal_error() {
             buffers::INVALID_TIME,
         );
     }
-    let decoded = output.lock().unwrap().take().unwrap();
+    let decoded = output.lock().take().unwrap();
     assert_eq!(decoded.status, kVTVideoDecoderBadDataErr);
     let decoder = RtpVideoDecoder::new(96).unwrap();
     decoder.take_keyframe_request();
@@ -81,8 +81,11 @@ fn push_picture(decoder: &RtpVideoDecoder, bytes: &[u8], sequence: &mut u16, tim
 
 fn assert_red(frame: &Frame, size: (u32, u32)) {
     assert_eq!((frame.width, frame.height), size);
-    assert_eq!(frame.pixels.len(), size.0 as usize * size.1 as usize * 4);
-    for pixel in frame.pixels.as_chunks::<4>().0 {
+    assert_eq!(
+        frame.test_rgba().len(),
+        size.0 as usize * size.1 as usize * 4
+    );
+    for pixel in frame.test_rgba().as_chunks::<4>().0 {
         assert!(
             pixel[0] > 230 && pixel[1] < 20 && pixel[2] < 20,
             "red RGBA: {pixel:?}"
@@ -323,7 +326,7 @@ mod encoder {
             }
         }
         drop(cleanup);
-        let mut output = output.lock().unwrap();
+        let mut output = output.lock();
         assert_eq!(output.len(), 2);
         std::mem::take(&mut *output)
     }
@@ -393,7 +396,7 @@ mod encoder {
             annex.extend_from_slice(&bytes[4..4 + length]);
             bytes = &bytes[4 + length..];
         }
-        output.lock().unwrap().push(annex);
+        output.lock().push(annex);
     }
 }
 #[test]
@@ -417,7 +420,7 @@ fn runtime_decodes_hevc_and_av1_without_following_picture() {
             .unwrap()
             .expect("idle keyframe");
         assert_eq!((frame.width, frame.height), (64, 64));
-        for pixel in frame.pixels.as_chunks::<4>().0 {
+        for pixel in frame.test_rgba().as_chunks::<4>().0 {
             assert!(
                 pixel[0] > 230 && pixel[1] < 20 && pixel[2] < 20,
                 "{codec:?}: {pixel:?}"

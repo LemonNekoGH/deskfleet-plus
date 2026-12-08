@@ -1,8 +1,7 @@
 //! Shared SDP exchanges without retaining SQL locks while awaiting a daemon.
 
 use super::{
-    authorize_webrtc, binding, issued_ice_servers, normalize_candidate, registration,
-    revoke_failed_setup,
+    authorize_webrtc, binding, issued_ice_servers, normalize_candidate, revoke_failed_setup,
 };
 use crate::{
     AppState,
@@ -14,8 +13,11 @@ use deskfleet_protocol::control::{ControlMessage, PeerAuthorization};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(60);
+const EVENT_WINDOW_MS: i64 = 1_000;
+static EVENT_WORK: Semaphore = Semaphore::const_new(256);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,14 +33,13 @@ pub async fn offer(
     p: web::Path<String>,
     b: web::Json<Offer>,
 ) -> Result<web::Json<Value>> {
-    let authorization = authorize_webrtc(&req, &s, &p).await?;
+    let (authorization, registration_id) = authorize_webrtc(&req, &s, &p).await?;
     binding(&b.sdp)?;
-    deskfleet_control_store::signaling_limits::options(&b.options)?;
     let state = s.store.prepare_peer_offer(&p, &b.sdp, &b.options).await?;
     let answer = match state {
         PeerOfferState::Answered(answer) => Ok(answer),
         PeerOfferState::Start | PeerOfferState::Waiting => {
-            negotiate(&s, &p, &b, &authorization, state).await
+            negotiate(&s, &p, &b, &authorization, &registration_id, state).await
         }
     };
     // The grant can be revoked while the first request waits on another host.
@@ -71,11 +72,12 @@ async fn negotiate(
     peer_id: &str,
     offer: &Offer,
     authorization: &PeerAuthorization,
+    registration_id: &str,
     state: PeerOfferState,
 ) -> Result<String> {
     let result = tokio::time::timeout(NEGOTIATION_TIMEOUT, async {
         if state == PeerOfferState::Start {
-            exchange_offer(s, peer_id, offer, authorization).await
+            exchange_offer(s, peer_id, offer, authorization, registration_id).await
         } else {
             wait_answer(s, peer_id).await
         }
@@ -114,13 +116,13 @@ async fn exchange_offer(
     peer_id: &str,
     offer: &Offer,
     authorization: &PeerAuthorization,
+    registration_id: &str,
 ) -> Result<String> {
     let ice_servers = issued_ice_servers(s, authorization).await?;
-    let registration_id = registration(s, authorization).await?;
     let result = s
         .hub
         .request(
-            &registration_id,
+            registration_id,
             "peer.offer",
             json!({
                 "peerId": peer_id, "sdp": offer.sdp, "authorization": authorization,
@@ -137,18 +139,21 @@ async fn exchange_offer(
     let pending = s.store.finish_peer_offer(peer_id, answer).await?;
     for candidate in pending {
         let candidate = normalize_candidate(&offer.sdp, candidate)?;
-        s.store.peer_login(peer_id, &registration_id).await?;
-        send_candidate(s, peer_id, &registration_id, candidate).await?;
+        s.store.peer_login(peer_id, registration_id).await?;
+        send_candidate(s, peer_id, registration_id, candidate).await?;
     }
     Ok(answer.into())
 }
 
 async fn wait_answer(s: &AppState, peer_id: &str) -> Result<String> {
+    let mut delay = Duration::from_millis(10);
+    let max_delay = Duration::from_millis(100);
     loop {
         if let Some(answer) = s.store.peer_answer(peer_id).await? {
             return Ok(answer);
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(max_delay);
     }
 }
 
@@ -164,21 +169,12 @@ pub async fn candidate(
     p: web::Path<String>,
     b: web::Json<Candidate>,
 ) -> Result<web::Json<Value>> {
-    let authorization = authorize_webrtc(&req, &s, &p).await?;
-    deskfleet_control_store::signaling_limits::candidate(&b.candidate)?;
-    let text = b
-        .candidate
-        .get("candidate")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::bad("candidate text missing"))?;
-    if text.len() > 16384 {
-        return Err(ApiError::bad("ICE candidate too large"));
-    }
+    let (_authorization, registration_id) = authorize_webrtc(&req, &s, &p).await?;
     if let PeerCandidateState::Ready { offer } =
         s.store.queue_peer_candidate(&p, &b.candidate).await?
     {
         let candidate = normalize_candidate(&offer, b.candidate.clone())?;
-        send_candidate(&s, &p, &registration(&s, &authorization).await?, candidate).await?;
+        send_candidate(&s, &p, &registration_id, candidate).await?;
     }
     Ok(web::Json(json!({})))
 }
@@ -210,14 +206,29 @@ pub(crate) async fn daemon_event(
     mut event: Value,
 ) -> Result<()> {
     super::events::validate(&event)?;
-    if !s
-        .store
-        .auth_rate_limit(&format!("peer-events:{machine}"), 128, 1000)
-        .await?
-    {
-        return Err(ApiError::bad("peer event rate exceeded"));
-    }
-    s.store.peer_login(&peer_id, machine).await?;
+    let budget = format!("peer-events:{machine}");
+    let _permit = loop {
+        let permit = EVENT_WORK
+            .acquire()
+            .await
+            .expect("static semaphore stays open");
+        if s.store
+            .auth_rate_limit(&budget, 128, EVENT_WINDOW_MS)
+            .await?
+        {
+            break permit;
+        }
+        if !s.hub.is_current(machine, connection).await {
+            return Err(ApiError::unavailable());
+        }
+        // Waiting consumes one of this socket's bounded slots. Other
+        // registrations can use the process-wide permit immediately.
+        drop(permit);
+        let remaining_ms =
+            EVENT_WINDOW_MS - deskfleet_control_store::now_ms().rem_euclid(EVENT_WINDOW_MS);
+        tokio::time::sleep(Duration::from_millis(remaining_ms as u64)).await;
+    };
+    let mut login = s.store.peer_login(&peer_id, machine).await?;
     if !s.hub.is_current(machine, connection).await {
         return Err(ApiError::unavailable());
     }
@@ -226,11 +237,11 @@ pub(crate) async fn daemon_event(
             .await
             .map_err(|_| ApiError::bad("peer answer unavailable; create a new peer"))??;
         event["candidate"] = normalize_candidate(&answer, event["candidate"].take())?;
+        if !s.hub.is_current(machine, connection).await {
+            return Err(ApiError::unavailable());
+        }
+        login = s.store.peer_login(&peer_id, machine).await?;
     }
-    if !s.hub.is_current(machine, connection).await {
-        return Err(ApiError::unavailable());
-    }
-    let login = s.store.peer_login(&peer_id, machine).await?;
     let closed = event["kind"] == "stateChanged"
         && matches!(event["state"].as_str(), Some("closed" | "failed"));
     let delivered = s

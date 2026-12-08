@@ -49,7 +49,9 @@ activity. Both feed the same Rust viewer input queue and video coordinate mappin
 Swift and Kotlin supply lifecycle and system IME adapters. Kotlin connects
 Android's clipboard to the shared Rust policy. On iOS the mounted Rust video
 view owns the policy and accesses UIKit's pasteboard through `objc2-ui-kit`.
-Decoded pixels stay in Rust. Control gathers input (pointer, keyboards, shortcuts, clipboard, and
+The native window owns its presentation device. Its frame queue retains PyroWave
+YUV textures imported onto that device, or packed pixels when texture sharing
+is unavailable. Both stay inside the native viewer. Control gathers input (pointer, keyboards, shortcuts, clipboard, and
 mobile pinch zoom); Config gathers display, video codec, control permission, full screen, and
 the connection; Monitor shows receiver-side stream health.
 One desktop viewer process keeps
@@ -955,9 +957,18 @@ opening its local resource; integer local IDs do not identify resources across
 machines. Closing the account, changing Teams, or removing a Machine releases
 the affected scopes and connections. The UI displays synchronized history
 while a machine is offline and attaches through WebRTC for remote live Agent,
-Git, and terminal operations. The desktop client can also open an individual
-Session in a focused standalone window (singleton per Team, Machine, and
-Session) without the workspace sidebar. The local transport below replaces
+Git, and terminal operations. Desktop and browser clients (outside iOS
+standalone Home Screen WebClips) can open an individual Session in a focused
+standalone window without the workspace sidebar; Electron keeps one window per
+Team, Machine, and Session. On iOS devices where `UIApplication.supportsMultipleScenes`
+is true (such as iPadOS Split View, Slide Over, and Stage Manager) and on Android,
+the Capacitor client supports multiple peer windows, isolates native viewer,
+port-forwarding, and audio-capture ownership per window, synchronizes saved
+credentials across sibling WebViews, and opens requested Sessions in a new
+native window (`requestSceneSessionActivation` on iOS; an adjacent multi-task
+`SessionWindowActivity` on Android, while `MainActivity` retains `singleTask`
+auth-callback handling and relays sign-in callbacks across open windows). The
+local transport below replaces
 WebRTC for those messages when Electron operates its own machine.
 The working directory remains separate from terminal
 ownership. Failed Session provisioning remains visible without a fabricated
@@ -1657,8 +1668,11 @@ are identified separately. Queries use the ACP message transport and do not
 write history or change the index. The visible Changes panel subscribes to
 transient Git invalidations over that channel. The daemon shares filesystem
 observation and status reads by canonical checkout root, including the working
-files and the checkout's resolved Git metadata directories. Git-ignored,
-untracked directory trees are excluded from observation. Changes from terminals
+files and the checkout's resolved Git metadata directories. Platforms with native
+recursive watching observe the checkout root and any out-of-tree metadata
+directories directly, whereas Linux walks non-ignored directories so Git-ignored,
+untracked trees do not consume kernel watches; ignored untracked changes do not
+invalidate the cached snapshot. Changes from terminals
 and external editors invalidate the cached snapshot; the client uses VueUse's
 300 ms debounce with a 2 second maximum wait to refresh status and its open diff.
 Invalidations arriving during a read cause a subsequent read, even when the file
@@ -1948,7 +1962,7 @@ The Rust workspace contains:
 | `deskfleet-windows-desktop` | Optional Windows desktop service installation, console-user authorization, named pipes, and desktop binding |
 | `deskfleet-linux-desktop` | Shared Linux session backend selection for permissions, capture, and input |
 | `deskfleet-wayland` | Daemon-owned Portal authorization, PipeWire source IDs, and EIS input |
-| `deskfleet-x11` | X server access, shared RandR source geometry, GetImage capture, and XTEST/XKB input |
+| `deskfleet-x11` | X server access, shared RandR source geometry, MIT-SHM and GetImage capture, and XTEST/XKB input |
 | `deskfleet-gstreamer-media` | Optional GStreamer video pipelines, shared x264 encoding, and Linux PipeWire capture |
 | `deskfleet-encoder` | Native video backend selection, hardware-first H.264 fallback to x264, and Opus audio encoding |
 | `deskfleet-nvenc` | Windows NVENC session and D3D11 resource ownership |
@@ -2019,7 +2033,10 @@ machine is offline. Validate direct and TURN-relayed connections.
 
 Cross-machine MCP coordination follows that workflow. Bundling provider binaries and additional terminal backends remain separate follow-up
 work. Linux Wayland and X11 share GStreamer video encoding and optional
-PulseAudio-compatible output monitor capture.
+PulseAudio-compatible output monitor capture. On Wayland, capture and encoding
+can share a VA display. Capture owns the latest converted surface and each
+encoder submission references its GPU memory. The native capture worker
+coordinates a return to packed frames if surface negotiation or encoding fails.
 
 ## References
 

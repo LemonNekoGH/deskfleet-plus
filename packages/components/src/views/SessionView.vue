@@ -4,10 +4,10 @@ import { useNavigationMotion } from "../composables/useNavigationMotion.ts"
 import { usePlatformClient } from "../composables/usePlatformClient.ts"
 import UiButton from "../components/common/UiButton.vue"
 import UiDropdownMenu from "../components/common/UiDropdownMenu.vue"
-import { UiMenuItem } from "../components/common/ui-menu.ts"
+import { UiMenuItem, UiMenuSeparator } from "../components/common/ui-menu.ts"
 import ErrorNotice from "../components/common/ErrorNotice.vue"
 import LocalDaemonRecoveryDialog from "../components/account/LocalDaemonRecoveryDialog.vue"
-import { Archive, ArchiveRestore, ArrowLeft, Bot, Ellipsis, ExternalLink, GitFork, LoaderCircle, Pencil, Square, SquareTerminal } from "@lucide/vue"
+import { Archive, ArchiveRestore, ArrowLeft, Bot, Ellipsis, ExternalLink, GitFork, LoaderCircle, Pencil, Search, Square, SquareTerminal } from "@lucide/vue"
 import { storeToRefs } from "pinia"
 import { watchImmediate } from "@vueuse/core"
 import { computed, inject, onScopeDispose, ref, shallowRef, useTemplateRef } from "vue"
@@ -38,7 +38,7 @@ import { useFleetStore } from "../stores/fleet.ts"
 import { useLayoutStore } from "../stores/layout.ts"
 import { useAgentSessionsStore } from "../stores/agent-sessions.ts"
 import { useProvidersStore } from "../stores/providers.ts"
-import { openSessionInNewWindow } from "@deskfleet/client/session-window"
+import { canOpenSessionInNewWindow, openSessionInNewWindow } from "@deskfleet/client/session-window"
 import { useAgentSessionRecovery } from "../composables/useAgentSessionRecovery.ts"
 import { useAccountSession } from "../composables/useAccountSession.ts"
 import { useFileTarget } from "../composables/useFileTarget.ts"
@@ -69,7 +69,7 @@ const fleet = useFleetStore()
 const agents = useAgentSessionsStore()
 const providers = useProvidersStore()
 const { compact, sessionContext, standaloneSession } = storeToRefs(useLayoutStore())
-const canOpenInNewWindow = computed(() => client.platform !== "web" && !client.mobile && !standaloneSession.value)
+const canOpenInNewWindow = computed(() => !standaloneSession.value && canOpenSessionInNewWindow(client))
 const location = computed(() => props.sessionId ? fleet.findSession(props.sessionId) : fleet.newSessionTarget)
 watchImmediate(
   () => [!props.sessionId ? location.value?.machine.id : undefined, location.value?.machine.online] as const,
@@ -86,7 +86,7 @@ const isOwnerAgentWorker = computed(() => {
   return saSummaryStore.isWorkerSession(summaryMachineId.value, props.sessionId)
 })
 watchImmediate(
-  () => [standaloneSession.value, workspaceMode.value, summaryMachineId.value, !!client.superAgent?.summary] as const,
+  () => [standaloneSession.value, workspaceMode.value, summaryMachineId.value, !!client.superAgent] as const,
   ([standalone, enabled, machineId, hasSummary]) => {
     if (!standalone || !enabled || !machineId || !hasSummary) return
     if (saSummaryStore.machineState(machineId)?.status === "ready") return
@@ -164,6 +164,8 @@ const applicationTarget = computed(() => props.sessionId && client.platform !== 
   ? { api: client.applications, machineId: location.value.machine.id, worktreeId: location.value.worktree.id } : undefined)
 const openWithMenu = ref<InstanceType<typeof OpenWithMenu> | null>(null)
 const sessionMenu = useTemplateRef<InstanceType<typeof UiDropdownMenu>>("sessionMenu")
+const conversationPane = useTemplateRef<InstanceType<typeof SessionConversationPane>>("conversationPane")
+let skipSessionMenuCloseFocus = false
 const empty = computed(() => !!props.sessionId && !view.value?.loading && !agents.optimisticInputs[props.sessionId] && !snapshot.value?.inputs.length && !snapshot.value?.elicitations.length && !view.value?.events.some(event => event.kind === "acp" || event.kind === "input") && snapshot.value?.session.lifecycle !== "provisioning" && run.value?.state !== "starting")
 const busy = ref(false)
 const forkOpen = ref(false)
@@ -325,7 +327,7 @@ function openInNewWindow(): void {
     sessionId: props.sessionId,
     ...(account?.teamId.value ? { teamId: account.teamId.value } : {}),
     ...(machineId ? { machineId } : {}),
-  })
+  }, client)
 }
 const sessionActionsDisabled = computed(() => !location.value?.machine.online || busy.value || !!pendingFork.value)
 function confirmSessionAction(): void {
@@ -333,6 +335,15 @@ function confirmSessionAction(): void {
   const id = props.sessionId
   confirmingAction.value = null
   if (kind && id) void action(() => agents[kind](id))
+}
+function openSearch(): void {
+  skipSessionMenuCloseFocus = true
+  conversationPane.value?.openSearch()
+}
+function onSessionMenuCloseAutoFocus(event: Event): void {
+  if (!skipSessionMenuCloseFocus) return
+  skipSessionMenuCloseFocus = false
+  event.preventDefault()
 }
 function restoreSessionMenuFocus(event: Event): void { event.preventDefault(); sessionMenu.value?.focusTrigger() }
 </script>
@@ -355,14 +366,16 @@ function restoreSessionMenuFocus(event: Event): void { event.preventDefault(); s
           <OpenWithMenu v-if="applicationTarget" ref="openWithMenu" :key="applicationTarget.worktreeId" v-bind="applicationTarget" :disabled="!location?.machine.online" split hide-error />
           <UiButton v-if="newTerminalWindow && !compact" variant="ghost" size="icon" :label="t('terminal.new')" :disabled="!location?.worktree" :class="applicationTarget && 'ml-0.5'" data-new-terminal-window @click="newTerminalWindow"><SquareTerminal :size="16" :stroke-width="1.75" aria-hidden="true" /></UiButton>
           <div class="app-no-drag">
-            <UiDropdownMenu ref="sessionMenu" :label="t('agent.sessionActions')" trigger-variant="icon" align="end" menu-class="w-44" :disabled="sessionActionsDisabled" :prevent-outside-dismiss="!!confirmingAction">
+            <UiDropdownMenu ref="sessionMenu" :label="t('agent.sessionActions')" trigger-variant="icon" align="end" menu-class="w-44" :prevent-outside-dismiss="!!confirmingAction" :close-auto-focus="onSessionMenuCloseAutoFocus">
               <template #trigger><Ellipsis :size="16" :stroke-width="1.75" aria-hidden="true" /></template>
+              <UiMenuItem :icon="Search" data-session-action="search" @select="openSearch">{{ t("agent.contextMenu.search") }}</UiMenuItem>
               <UiMenuItem v-if="canOpenInNewWindow" :icon="ExternalLink" data-session-action="open-in-new-window" @select="openInNewWindow">{{ t("agent.openInNewWindow") }}</UiMenuItem>
-              <UiMenuItem :icon="Pencil" opens-dialog @select="renameOpen = true">{{ t("agent.rename") }}</UiMenuItem>
+              <UiMenuSeparator />
+              <UiMenuItem :icon="Pencil" :disabled="sessionActionsDisabled" opens-dialog @select="renameOpen = true">{{ t("agent.rename") }}</UiMenuItem>
               <UiMenuItem v-if="canFork" :icon="GitFork" :disabled="sessionActionsDisabled || forkDisabled" opens-dialog @select="forkOpen = true">{{ t("agent.fork") }}</UiMenuItem>
-              <UiMenuItem v-if="canStop" :icon="Square" @select="confirmingAction = 'stop'">{{ t("agent.stop") }}</UiMenuItem>
-              <UiMenuItem v-if="snapshot.session.archiveState === 'archived'" :icon="ArchiveRestore" @select="confirmingAction = 'restore'">{{ t("agent.restore") }}</UiMenuItem>
-              <UiMenuItem v-else :icon="Archive" @select="confirmingAction = 'archive'">{{ t(snapshot.session.archiveState === "archiving" ? "agent.retryArchive" : "agent.archive") }}</UiMenuItem>
+              <UiMenuItem v-if="canStop" :icon="Square" :disabled="sessionActionsDisabled" @select="confirmingAction = 'stop'">{{ t("agent.stop") }}</UiMenuItem>
+              <UiMenuItem v-if="snapshot.session.archiveState === 'archived'" :icon="ArchiveRestore" :disabled="sessionActionsDisabled" @select="confirmingAction = 'restore'">{{ t("agent.restore") }}</UiMenuItem>
+              <UiMenuItem v-else :icon="Archive" :disabled="sessionActionsDisabled" @select="confirmingAction = 'archive'">{{ t(snapshot.session.archiveState === "archiving" ? "agent.retryArchive" : "agent.archive") }}</UiMenuItem>
             </UiDropdownMenu>
             <SessionConfirmDialog :action="confirmingAction" :context="snapshot.session.context" @close="confirmingAction = null" @confirm="confirmSessionAction" @close-auto-focus="restoreSessionMenuFocus" />
           </div>
@@ -372,6 +385,7 @@ function restoreSessionMenuFocus(event: Event): void { event.preventDefault(); s
     </template>
   </SessionHeader>
   <SessionConversationPane
+    ref="conversationPane"
     v-navigation-motion="paneMotion"
     :session-id="sessionId"
     :reading-id="sessionId ?? `draft:${draftKey}`"

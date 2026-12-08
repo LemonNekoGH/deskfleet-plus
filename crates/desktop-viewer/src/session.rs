@@ -1,5 +1,6 @@
 //! Control/signaling and transport never wait for the window's presentation queue.
 
+use std::sync::Arc;
 #[cfg(any(
     target_os = "linux",
     target_os = "windows",
@@ -8,7 +9,6 @@
     target_os = "ios"
 ))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 #[cfg(any(
     target_os = "linux",
     target_os = "windows",
@@ -23,9 +23,9 @@ use deskfleet_native::rtc::{Peer, PeerConfig, PeerEvent, PeerState, VideoCodec, 
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
+use crate::frame::FrameStore;
 use crate::input_queue;
 use crate::protocol::{self, Candidate, Command};
-use crate::queue::FrameQueue;
 #[cfg(any(
     target_os = "linux",
     target_os = "windows",
@@ -46,7 +46,7 @@ use crate::{Error, Frame, WindowEvent, WindowNotifier};
 #[path = "decode_input.rs"]
 mod decode_input;
 
-pub(crate) type Frames = Arc<Mutex<FrameQueue<Frame>>>;
+pub(crate) type Frames = Arc<FrameStore>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PeerExit {
@@ -416,10 +416,16 @@ enum ActiveDecoder {
     target_os = "ios"
 ))]
 impl ActiveDecoder {
-    fn open(payload_type: u8, codec: VideoCodec, width: u32, height: u32) -> Result<Self, Error> {
+    fn open(
+        payload_type: u8,
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        frames: &Frames,
+    ) -> Result<Self, Error> {
         if codec == VideoCodec::PyroWave {
             return Ok(Self::PyroWave(
-                crate::pyrowave_decoder::PyroWaveRtpDecoder::new(payload_type)?,
+                crate::pyrowave_decoder::PyroWaveRtpDecoder::new(payload_type, Arc::clone(frames))?,
             ));
         }
         #[cfg(not(any(target_os = "windows", target_os = "android")))]
@@ -471,7 +477,7 @@ impl ActiveDecoder {
                     Ok(decoder.next_frame(timeout)?.map(|frame| Frame {
                         width: frame.width,
                         height: frame.height,
-                        pixels: frame.pixels,
+                        pixels: crate::FramePixels::Rgba(frame.pixels),
                         ready_at: Instant::now(),
                     }))
                 }
@@ -529,8 +535,13 @@ async fn receive(
         let Ok(first_batch) = incoming.recv_blocking() else {
             return Ok(());
         };
-        let mut decoder =
-            ActiveDecoder::open(first_batch.first.payload_type, codec, width, height)?;
+        let mut decoder = ActiveDecoder::open(
+            first_batch.first.payload_type,
+            codec,
+            width,
+            height,
+            &decoded_frames,
+        )?;
         let mut pending = first_batch.into_packets().peekable();
         let mut announced = false;
         while !stop.load(Ordering::Acquire) {
@@ -572,16 +583,9 @@ async fn receive(
                     Ordering::Relaxed,
                 );
                 let notify = {
-                    let mut queue = decoded_frames
-                        .lock()
-                        .map_err(|_| "decoded queue poisoned")?;
+                    let mut queue = decoded_frames.lock();
                     let was_empty = queue.is_empty();
-                    queue.push(Frame {
-                        width: frame.width,
-                        height: frame.height,
-                        pixels: frame.pixels,
-                        ready_at: Instant::now(),
-                    });
+                    queue.push(frame);
                     was_empty
                 };
                 if notify && proxy.send_event(WindowEvent::FrameReady).is_err() {
@@ -601,7 +605,7 @@ async fn receive(
     let mut meter = Meter::new(Instant::now());
     let mut keyframe_requests = 0;
     // The frame queue outlives each peer; skipped frames are per peer.
-    let skipped_base = frames.lock().map_or(0, |queue| queue.dropped);
+    let skipped_base = frames.lock().dropped;
     stream_stats::publish(Default::default());
     let mut completed = None;
     let result: Result<(), Error> = async {
@@ -620,6 +624,7 @@ async fn receive(
                     None => break,
                 },
                 _ = keyframe_poll.tick() => {
+                    if packets.flush_expired(Instant::now()).is_err() { break; }
                     if keyframe.swap(false, Ordering::AcqRel) {
                         keyframe_requests += 1;
                         receiver.request_keyframe().await?;
@@ -630,7 +635,7 @@ async fn receive(
                     let totals = DecodeTotals {
                         decoded: decoded.load(Ordering::Relaxed),
                         size: ((size >> 32) as u32, size as u32),
-                        skipped: frames.lock().map_or(0, |queue| queue.dropped.saturating_sub(skipped_base)),
+                        skipped: frames.lock().dropped.saturating_sub(skipped_base),
                         keyframe_requests,
                     };
                     stream_stats::publish(meter.sample(Instant::now(), totals));

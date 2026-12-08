@@ -10,7 +10,7 @@ import { storeToRefs } from "pinia"
 import { ToggleGroupItem, ToggleGroupRoot } from "reka-ui"
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef } from "vue"
 import { useI18n } from "vue-i18n"
-import { useRoute, useRouter } from "vue-router"
+import { useRoute } from "vue-router"
 import { useAccountSession } from "../../composables/useAccountSession.ts"
 import { useMachineRuntimes } from "../../composables/useMachineRuntimes.ts"
 import { useSidebarFilter, type SidebarSessionFilter } from "../../composables/useSidebarFilter.ts"
@@ -38,10 +38,10 @@ import SidebarSchedulesPanel from "./SidebarSchedulesPanel.vue"
 import SidebarSearchPanel from "./SidebarSearchPanel.vue"
 import { provideSidebarLocate, type SidebarLocateTarget } from "./sidebar-locate.ts"
 import SuperAgentSection from "./SuperAgentSection.vue"
+import WindowsDesktopServiceNotice from "./WindowsDesktopServiceNotice.vue"
 
 const { t } = useI18n()
 const route = useRoute()
-const router = useRouter()
 const platformClient = usePlatformClient()
 const fleet = useFleetStore()
 const pins = usePinnedSessionsStore()
@@ -282,7 +282,7 @@ function refresh(): void {
       class="flex min-h-0 flex-1 flex-col"
     >
       <div class="app-no-drag shrink-0 px-2 pb-1">
-        <SidebarLink :to="projectHome && router.hasRoute('manual-session') ? { name: 'manual-session' } : { name: 'new-session' }" :icon="SquarePen" :label="t('nav.newSession')" />
+        <SidebarLink :to="{ name: 'new-session' }" :icon="SquarePen" :label="t('nav.newSession')" />
       </div>
 
       <div class="app-no-drag shrink-0 border-b border-ui-border px-4 pt-1.5">
@@ -304,7 +304,7 @@ function refresh(): void {
         data-sidebar-scroll-area
         :viewport-attrs="{ 'data-sidebar-scroll-viewport': '' }"
       >
-        <PinnedSessions :collapsible="projectHome" />
+        <PinnedSessions />
         <SuperAgentSection />
         <div class="sidebar-machines-section">
           <div class="sidebar-sticky-header sidebar-sticky-machines mb-1" data-sidebar-sticky="machines">
@@ -375,6 +375,7 @@ function refresh(): void {
 
     <AccountNotices />
     <ProviderUpdateNotice />
+    <WindowsDesktopServiceNotice />
     <AppUpdateNotice />
     <SidebarFooter />
 

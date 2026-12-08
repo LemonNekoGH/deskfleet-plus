@@ -122,16 +122,6 @@ onMounted(() => { void appearance.initialize() })
     <div class="border-t border-ui-border py-5">
       <div class="flex items-center justify-between gap-6">
         <div class="min-w-0">
-          <div id="appearance-mobile-bottom-bar-label" class="text-sm font-medium">{{ t("appearance.mobileBottomBar") }}</div>
-          <p id="appearance-mobile-bottom-bar-description" class="mb-0 mt-1 text-xs leading-relaxed text-ui-text-muted">{{ t("appearance.mobileBottomBarHint") }}</p>
-        </div>
-        <UiSwitch :model-value="appearance.settings.mobileBottomBar" :disabled="busy" aria-labelledby="appearance-mobile-bottom-bar-label" aria-describedby="appearance-mobile-bottom-bar-description" @update:model-value="appearance.set({ mobileBottomBar: $event })" />
-      </div>
-    </div>
-
-    <div class="border-t border-ui-border py-5">
-      <div class="flex items-center justify-between gap-6">
-        <div class="min-w-0">
           <div id="appearance-reading-spotlight-label" class="text-sm font-medium">{{ t("appearance.readingSpotlight") }}</div>
           <p id="appearance-reading-spotlight-description" class="mb-0 mt-1 text-xs leading-relaxed text-ui-text-muted">{{ t("appearance.readingSpotlightHint") }}</p>
         </div>
@@ -195,6 +185,20 @@ onMounted(() => { void appearance.initialize() })
               </div>
             </div>
           </div>
+        </div>
+        <div v-if="outlineAudio.outputDevice" class="flex items-center justify-between gap-6">
+          <div class="min-w-0">
+            <div class="text-[13px] font-medium">{{ t("appearance.outlineAudioDevice") }}</div>
+            <p data-outline-audio-device class="mb-0 mt-1 truncate text-xs text-ui-text-muted" :title="outlineAudio.outputDevice">{{ outlineAudio.outputDevice }}</p>
+          </div>
+          <UiButton
+            size="sm"
+            class="shrink-0"
+            :disabled="busy || outlineAudio.starting"
+            @click="outlineAudio.reconnect()"
+          >
+            {{ t("appearance.outlineAudioReconnect") }}
+          </UiButton>
         </div>
         <div class="flex items-center justify-between gap-6">
           <div>

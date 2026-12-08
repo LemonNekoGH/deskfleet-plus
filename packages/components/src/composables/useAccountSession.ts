@@ -5,6 +5,7 @@ import type { AccountState, CentralApi, LocalEnrollment, LocalMachineStatus, Mac
 import { parseSessionWindowHash } from "@deskfleet/client/session-window"
 import { withCentralRequestTrigger } from "@deskfleet/client/reporting-central"
 import { workspaceRouteMachine } from "../services/workspace-agent-navigation.ts"
+import { isCompactSettingsViewport } from "../services/navigation-motion.ts"
 import { router } from "../router/index.ts"
 import { captureAnalyticsContext, identifyAnalytics, trackEvent } from "../services/analytics.ts"
 
@@ -75,14 +76,14 @@ export interface AccountSession {
   enrollHeadless(machine: HeadlessMachine): Promise<{ machine: Machine; token: string }>
   renameMachine(id: string, name: string): Promise<void>
   removeMachine(id: string): Promise<void>
-  openSettings(section: AccountSettingsSection): void
+  openSettings(section?: AccountSettingsSection): void
   dispose(): void
 }
 
 const message = (reason: unknown) => reason instanceof Error ? reason.message : String(reason)
 
 export function createAccountSession(central: CentralApi, initialNotice?: string, remoteWorkspaceAgent = false, workspaceMode = () => true): AccountSession {
-  const hashTarget = typeof window !== "undefined" ? parseSessionWindowHash(window.location.hash) : undefined
+  const hashTarget = parseSessionWindowHash(window.location.hash)
   const route = router.currentRoute.value
   const queryTarget = route.name === "session" && route.query.window === "session"
     ? { teamId: typeof route.query.teamId === "string" ? route.query.teamId : undefined, machineId: typeof route.query.machineId === "string" ? route.query.machineId : undefined }
@@ -297,7 +298,11 @@ export function createAccountSession(central: CentralApi, initialNotice?: string
     if (machineId.value === id) machineId.value = undefined
     await Promise.all([loadEnrollment(user), loadMachines(undefined, user)])
   }
-  function openSettings(section: AccountSettingsSection): void {
+  function openSettings(section?: AccountSettingsSection): void {
+    if (!section) {
+      void router.push({ name: isCompactSettingsViewport() ? "settings" : "settings-preferences" })
+      return
+    }
     const name = section === "team" ? "team-settings" : section === "plans" ? "team-settings-plans" : `settings-${section}`
     void router.push({ name })
   }

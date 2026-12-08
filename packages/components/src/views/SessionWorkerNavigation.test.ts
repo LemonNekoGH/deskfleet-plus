@@ -14,6 +14,7 @@ import { agentSnapshot } from "../test/agent.ts"
 import { catalogFixture, workspaceId } from "../test/catalog.ts"
 import ForkSessionDialog from "../components/session/ForkSessionDialog.vue"
 import SessionView from "./SessionView.vue"
+import { mockSuperAgentApi } from "../test/super-agent.ts"
 
 test.each([
   { capable: true, project: true, loading: true },
@@ -26,7 +27,7 @@ test.each([
   const client = {
     ...getClient(), target: { id: "pc", local: false }, platform: "darwin" as const,
     localChannels: { open: vi.fn(), close: vi.fn(), send: vi.fn(), onEvent: vi.fn() },
-    superAgent: capable ? { snapshot: vi.fn(), send: vi.fn(), settings: vi.fn(), correct: vi.fn() } : undefined,
+    superAgent: capable ? mockSuperAgentApi() : undefined,
   }
   const context = createApp({}).provide(platformClientKey, client).use(pinia)
   const agents = context.runWithContext(() => useAgentSessionsStore())
@@ -41,7 +42,7 @@ test.each([
   }
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: "/sessions/:sessionId", name: "session", component: SessionView },
-    { path: "/", name: "new-session", component: {} }, { path: "/workspaces/:workspaceId/agent", name: "workspace-agent", component: {} },
+    { path: "/", name: "new-session", component: {} }, { path: "/workspaces/:workspaceId?/agent", name: "workspace-agent", component: {} },
   ] })
   await router.push({ name: "session", params: { sessionId: "30" }, query: { superFrom: project ? workspaceId : "", superMachine: "pc" } })
   const wrapper = mount(SessionView, { props: { sessionId: "30" }, global: {
@@ -54,9 +55,9 @@ test.each([
     expect(wrapper.find("[data-worker-controls]").exists()).toBe(false)
     await wrapper.findAll("button").find(item => item.text() === i18n.global.t("superAgent.back"))!.trigger("click")
     await flushPromises()
-    expect(router.currentRoute.value.name).toBe(project ? "workspace-agent" : "new-session")
+    expect(router.currentRoute.value.name).toBe("workspace-agent")
     expect(router.currentRoute.value.query.machine).toBe("pc")
-    if (project) expect(router.currentRoute.value.params.workspaceId).toBe(workspaceId)
+    expect(router.currentRoute.value.params.workspaceId).toBe(project ? workspaceId : undefined)
   } finally { wrapper.unmount(); disposePinia(pinia) }
 })
 
@@ -71,7 +72,7 @@ test.each([
   { forkTurn: "70", machine: "pc", supported: false, expected: "agent.forkUnsupported" },
 ])("project fork from $machine turn $forkTurn with capability $supported gives $expected", async ({ forkTurn, machine, supported, expected }) => {
   const pinia = createPinia()
-  const client = { ...getClient(), target: { id: "pc", local: false }, superAgent: { snapshot: vi.fn(), send: vi.fn(), settings: vi.fn(), correct: vi.fn() } }
+  const client = { ...getClient(), target: { id: "pc", local: false }, superAgent: mockSuperAgentApi() }
   const context = createApp({}).provide(platformClientKey, client).use(pinia)
   const agents = context.runWithContext(() => useAgentSessionsStore())
   const fleet = context.runWithContext(() => useFleetStore())
@@ -93,7 +94,7 @@ test.each([
   fleet.localDesktopTarget.online = true
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: "/sessions/:sessionId", name: "session", component: SessionView },
-    { path: "/workspaces/:workspaceId/agent", name: "workspace-agent", component: {} },
+    { path: "/workspaces/:workspaceId?/agent", name: "workspace-agent", component: {} },
     { path: "/", name: "new-session", component: {} },
   ] })
   const superFrom = expected === "escapeDefault" ? "" : workspaceId
@@ -130,8 +131,9 @@ test.each([
       else await dialog.findAll("button").find(item => item.text() === i18n.global.t("catalog.cancel"))!.trigger("click")
       await vi.waitFor(() => expect(wrapper.findComponent(ForkSessionDialog).exists()).toBe(false))
       await flushPromises()
-      expect(router.currentRoute.value.name).toBe(expected === "cancelWorker" ? "session" : expected === "escapeDefault" ? "new-session" : "workspace-agent")
+      expect(router.currentRoute.value.name).toBe(expected === "cancelWorker" ? "session" : "workspace-agent")
       if (expected === "cancelProject") expect(router.currentRoute.value.params.workspaceId).toBe(workspaceId)
+      if (expected === "escapeDefault") expect(router.currentRoute.value.params.workspaceId).toBeUndefined()
       expect(fork).not.toHaveBeenCalled()
       return
     }
@@ -200,7 +202,7 @@ test.each([
   const client = {
     ...getClient(),
     target: { id: "pc", local: false },
-    superAgent: { snapshot: vi.fn(), send: vi.fn(), settings: vi.fn(), correct: vi.fn() },
+    superAgent: mockSuperAgentApi(),
   }
   const summaryStore = createWorkspaceAgentSummary()
   summaryStore.observeSnapshot("pc", {
@@ -229,7 +231,7 @@ test.each([
     routes: [
       { path: "/sessions/:sessionId", name: "session", component: SessionView },
       { path: "/", name: "new-session", component: {} },
-      { path: "/workspaces/:workspaceId/agent", name: "workspace-agent", component: {} },
+      { path: "/workspaces/:workspaceId?/agent", name: "workspace-agent", component: {} },
     ],
   })
   await router.push({ name: "session", params: { sessionId: "30" } })

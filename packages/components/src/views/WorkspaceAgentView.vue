@@ -5,13 +5,9 @@ import { useOnline, useTimeoutFn } from "@vueuse/core"
 import { computed, nextTick, onBeforeUnmount, ref, useId, useTemplateRef, watch, type FunctionalComponent } from "vue"
 import { useI18n } from "vue-i18n"
 import { RouterLink, useRouter } from "vue-router"
-import type { GithubRepositoryItem } from "@deskfleet/client/central"
 import type { DeskfleetDesktopApi } from "@deskfleet/client/desktop-api"
 import { isValidAccentSlot, resolveRoomTicketAccentSlots, type FollowUpRunRecord, type SuperFeedbackItem, type SuperMessage, type SuperTicket, type SuperWorkerRequest, type SuperWorkspaceId } from "@deskfleet/protocol/super-agent"
 import ConfirmDialog from "../components/common/ConfirmDialog.vue"
-import GithubIcon from "../components/common/GithubIcon.vue"
-import GithubPanel from "../components/details/GithubPanel.vue"
-import { withGithubReference } from "../services/github-composer-reference.ts"
 import ResourcePath from "../components/chrome/ResourcePath.vue"
 import SpringSurface from "../components/common/SpringSurface.ts"
 import AgentOutline from "../components/session/AgentOutline.vue"
@@ -44,7 +40,7 @@ import { useWorkspaceFollowUpRuns } from "../composables/useWorkspaceFollowUpRun
 import { useWorkspaceReadTracking } from "../composables/useWorkspaceReadTracking.ts"
 import { accentSlotOfTicket, attributedTicketsForFeedbackItem, correctionSourceOf, singleAccentSlotFor, visibleSessionsFor, type FollowUpMessageRunInfo } from "../services/workspace-agent-helpers.ts"
 import { sortArchivedWorkspaceItems } from "../services/workspace-archived-items.ts"
-import { buildWorkspaceTranscript, filterFeedbackForFocusedTicket, filterProgressForFocusedTicket, filterWorkspaceRowsByTicket, indexWorkspaceTranscriptLocateTargets, missingWorker, previousUserMessageId, resolveWorkspaceStoppedTurns, stoppableSteps, workerSummary, workspaceMessageRows, type ArchivedSegmentEntry, type InnerTranscriptEntry, type WorkspaceLocateTarget, type WorkspaceReplyProgress as ReplyProgress, type WorkspaceRow } from "../services/workspace-message-timeline.ts"
+import { buildWorkspaceTranscript, filterFeedbackForFocusedTicket, filterProgressForFocusedTicket, filterWorkspaceRowsByTicket, indexWorkspaceTranscriptLocateTargets, missingWorker, previousUserMessageId, resolveWorkspaceStoppedTurns, stoppableSteps, workspaceMessageRows, type ArchivedSegmentEntry, type InnerTranscriptEntry, type WorkspaceLocateTarget, type WorkspaceReplyProgress as ReplyProgress, type WorkspaceRow } from "../services/workspace-message-timeline.ts"
 import { workspaceAgentRoute, workspaceSessionRoute } from "../services/workspace-agent-navigation.ts"
 import { useAgentSessionsStore } from "../stores/agent-sessions.ts"
 import { useConversationReadingStore } from "../stores/conversation-reading.ts"
@@ -110,7 +106,7 @@ const { snapshot, draft, attachments, mentions, missingAttachments, discardMissi
 useConnectionResume(() => { if (!offlineMachine.value) void refresh() })
 const workers = computed(() => snapshot.value?.workerProviders ?? providers.providers)
 const providerName = (id: string) => workers.value.find(provider => provider.id === id)?.name ?? id
-const progressText = (summary: string) => workerSummary(summary, t("superAgent.actions.workerNotStarted"))
+const progressText = (summary: string) => summary
 const messages = computed(() => snapshot.value?.messages ?? [])
 const resolvedTicketList = computed<SuperTicket[]>(() => {
   const raw = snapshot.value?.tickets ?? []
@@ -151,7 +147,7 @@ const {
   refresh,
 })
 
-const hasHeaderActions = computed(() => Boolean((props.workspaceId && project.value?.workspace.githubRepositories?.length) || tickets.value.size || followUpRuns.value.length))
+const hasHeaderActions = computed(() => Boolean(tickets.value.size || followUpRuns.value.length))
 const scheduleRoute = (scheduleId: string) => ({ name: "schedules", params: { scheduleId } })
 const sessionRoute = (sessionId: string) => workspaceSessionRoute(fleet.targetId, props.workspaceId, sessionId, account?.teamId.value)
 
@@ -160,7 +156,7 @@ type ArchiveConfirmation =
   | { kind: "run"; run: FollowUpRunRecord; archive: boolean }
 const confirmingArchive = ref<ArchiveConfirmation>()
 const canChangeTicketArchive = (ticket: SuperTicket) =>
-  !!snapshot.value?.supportsTicketArchive && !!props.api.archiveTicket && (!ticket.sessionId || !!ticket.workerContext)
+  !ticket.sessionId || !!ticket.workerContext
 function chooseArchive(ticket: SuperTicket) {
   confirmingArchive.value = { kind: "ticket", ticket, archive: ticket.archiveState !== "archived", operationId: crypto.randomUUID() }
   ticketMenuOpen.value = false
@@ -235,11 +231,6 @@ const stickToBottom = computed({
   set: value => { if (pane.value) pane.value.followBottom = value },
 })
 
-const githubOpen = ref(false)
-function insertGithub(item: GithubRepositoryItem) {
-  attachments.value = withGithubReference(attachments.value, item)
-  githubOpen.value = false
-}
 const unsupportedAttachments = computed(() => !!attachments.value.length && !!snapshot.value && !snapshot.value.supportsAttachments)
 const attachmentPreviews = computed(() => !!snapshot.value?.supportsAttachmentPreviews && !offlineMachine.value)
 const readAttachment = computed(() => {
@@ -274,8 +265,8 @@ async function handleCreateTicket(messageId: string, title: string) {
   return ok
 }
 const busy = computed(() => sending.value || saving.value || !!offlineMachine.value)
-const supportsLinkMutation = computed(() => snapshot.value?.supportsTicketLinks === true && !!props.api.linkMessage)
-const supportsCreateTicket = computed(() => snapshot.value?.supportsTicketLinks === true && !!props.api.createTicket)
+const supportsLinkMutation = computed(() => !!snapshot.value)
+const supportsCreateTicket = computed(() => !!snapshot.value)
 const rows = computed(() => workspaceMessageRows(messages.value, tickets.value, localStops.value, feedbackMap.value, snapshot.value?.messageTicketLinks))
 const rowById = computed(() => new Map(rows.value.map(row => [row.message.id, row])))
 const activeProgressSources = computed(() => new Set(rows.value.flatMap(row => row.progress ? [row.progress.sourceId] : [])))
@@ -303,8 +294,7 @@ watch([() => !!snapshot.value, focusedTicketId, tickets], ([ready, currentId, ti
   if (ready && currentId && !ticketMap.has(currentId)) void exitTicketFocus(true)
 })
 
-const supportsStop = computed(() => !!props.api.stop && snapshot.value?.supportsStop === true)
-const stopChoices = computed(() => supportsStop.value ? rows.value.flatMap(({ progress }) => progress && stoppableSteps(progress).length ? [progress] : []) : [])
+const stopChoices = computed(() => rows.value.flatMap(({ progress }) => progress && stoppableSteps(progress).length ? [progress] : []))
 const choosingStop = ref(false)
 watch(() => stopChoices.value.length, count => { if (!count) choosingStop.value = false })
 const stopUnreachable = computed(() => !!offlineMachine.value || machinePresence.value?.online === false)
@@ -337,7 +327,7 @@ const expandedSupersededTurns = ref(new Set<string>())
 const expandedArchivedSegments = ref(new Set<string>())
 const suppressAutoFollow = ref(false)
 watch(allArchivedSegmentIds, validIds => {
-  for (const id of [...expandedArchivedSegments.value]) if (!validIds.has(id)) expandedArchivedSegments.value.delete(id)
+  for (const id of expandedArchivedSegments.value) if (!validIds.has(id)) expandedArchivedSegments.value.delete(id)
 })
 interface TranscriptSection { key: string; archived?: ArchivedSegmentEntry; entries: readonly InnerTranscriptEntry[] }
 const transcriptSections = computed<TranscriptSection[]>(() =>
@@ -494,7 +484,7 @@ const runArchiveActionLabel = (run: FollowUpRunRecord, archive: boolean) => `${t
 const runLocateLabel = (run: FollowUpRunRecord, linked: boolean) => t("superAgent.followUp.locateRunMessage", { name: linked ? runBaseTitle(run) : runActionTitle(run) })
 const canLocateRun = (run: FollowUpRunRecord) => !!(run.deliveredMessageId && byId.value.has(run.deliveredMessageId))
 const canLocateTicket = (ticketId: string) => lastMessageByTicket.value.has(ticketId)
-const ticketSessionTo = (ticket: SuperTicket) => ticket.sessionId && (!snapshot.value?.supportsTicketArchive || ticket.workerContext) ? sessionRoute(ticket.sessionId) : undefined
+const ticketSessionTo = (ticket: SuperTicket) => ticket.sessionId && ticket.workerContext ? sessionRoute(ticket.sessionId) : undefined
 const referenceTitleFor = (ticket: SuperTicket) => ticket.referenceTicketId ? tickets.value.get(ticket.referenceTicketId)?.title : undefined
 
 function matchFollowUpRun(message: SuperMessage): FollowUpRunRecord | undefined {
@@ -744,16 +734,6 @@ function hasVisibleFeedbackGroup(row: WorkspaceRow): boolean {
     <span class="inline-flex min-w-0 max-w-full items-center gap-2"><Folder v-if="workspaceId" :size="15" class="shrink-0" aria-hidden="true" /><MessagesSquare v-else :size="15" class="shrink-0" aria-hidden="true" /><span class="truncate">{{ name }}</span></span>
     <ResourcePath v-if="location" :segments="[location.machine.name]" />
     <template #actions>
-      <PopoverRoot v-if="workspaceId && project?.workspace.githubRepositories?.length" v-model:open="githubOpen">
-        <PopoverTrigger type="button" :aria-label="t('githubSettings.title')" :title="t('githubSettings.title')" :class="touchWorkspace && 'min-h-11 min-w-11'" class="app-no-drag ui-button-ghost min-h-7 py-0.5 px-2 data-[state=open]:bg-ui-hover">
-          <GithubIcon :size="16" />
-        </PopoverTrigger>
-        <PopoverPortal>
-          <PopoverContent :as="SpringSurface" align="end" :side-offset="6" :collision-padding="8" :aria-label="t('githubSettings.title')" class="ui-menu z-50 h-[min(60dvh,var(--reka-popover-content-available-height))] w-96 max-w-[calc(100vw-1rem)] overflow-hidden p-0">
-            <GithubPanel :workspace-id="workspaceId" :insert-disabled="!snapshot?.supportsAttachments || sending || saving" @insert="insertGithub" />
-          </PopoverContent>
-        </PopoverPortal>
-      </PopoverRoot>
       <PopoverRoot v-if="tickets.size || followUpRuns.length" v-model:open="ticketMenuOpen">
         <PopoverTrigger type="button" data-tickets-menu :class="touchWorkspace && 'min-h-11'" class="app-no-drag ui-button-ghost min-h-7 py-0.5 px-2 data-[state=open]:bg-ui-hover">
           <ClipboardList :size="15" aria-hidden="true" />{{ t("superAgent.tickets", { count: ticketBadgeCount }) }}
@@ -911,7 +891,7 @@ function hasVisibleFeedbackGroup(row: WorkspaceRow): boolean {
                         <WorkspaceStoppedActions :source-message-id="stoppedActionSourceForWorkerResult(row.message)!" :touch="touchWorkspace" :re-edit-disabled="sending" @re-edit="requestReEdit(stoppedActionSourceForWorkerResult(row.message)!)" @fold="foldStoppedTurn(stoppedActionSourceForWorkerResult(row.message)!)" />
                       </template>
                       <div v-if="visibleProgressFor(row.progress) && row.message.role !== 'user'" class="flex flex-wrap items-start gap-x-3 gap-y-1">
-                        <WorkspaceReplyProgress :progress="visibleProgressFor(row.progress)!" :supports-stop="supportsStop" :disabled="stopDisabled" :unreachable="stopUnreachable" :feedback="row.message.sourceMessageId ? visibleFeedbackFor(feedbackMap.get(row.message.sourceMessageId)) : undefined" :tickets="tickets" :fallback-tickets="row.linkedTickets" :touch="touchWorkspace" :on-load-process="loadProcess" @stop="stop" />
+                        <WorkspaceReplyProgress :progress="visibleProgressFor(row.progress)!" :disabled="stopDisabled" :unreachable="stopUnreachable" :feedback="row.message.sourceMessageId ? visibleFeedbackFor(feedbackMap.get(row.message.sourceMessageId)) : undefined" :tickets="tickets" :fallback-tickets="row.linkedTickets" :touch="touchWorkspace" :on-load-process="loadProcess" @stop="stop" />
                         <WorkspaceStoppedActions v-if="entry.kind !== 'foldedStoppedTurn' && stoppedActionSourceForProgress(row.message.id)" :source-message-id="stoppedActionSourceForProgress(row.message.id)!" :touch="touchWorkspace" :re-edit-disabled="sending" @re-edit="requestReEdit(stoppedActionSourceForProgress(row.message.id)!)" @fold="foldStoppedTurn(stoppedActionSourceForProgress(row.message.id)!)" />
                       </div>
                       <div v-if="row.message.workerEvent === 'result' && (row.message.truncated || row.message.unboundedOutcome) && row.message.sessionId" class="mt-1 text-xs">
@@ -965,7 +945,6 @@ function hasVisibleFeedbackGroup(row: WorkspaceRow): boolean {
                     :provider-name="providerName"
                     :progress-text="progressText"
                     :touch="touchWorkspace"
-                    :supports-stop="supportsStop"
                     :stop-disabled="stopDisabled"
                     :stop-unreachable="stopUnreachable"
                     :sending="sending"
@@ -1024,18 +1003,3 @@ function hasVisibleFeedbackGroup(row: WorkspaceRow): boolean {
     <UiButton variant="ghost" size="sm" @click="close">{{ t('catalog.cancel') }}</UiButton>
   </UiDialog>
 </template>
-
-<style scoped>
-.workspace-touch-actions :deep(button),
-.workspace-touch-actions :deep(a) { min-height: 44px; min-width: 44px; }
-.ui-conversation-history {
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 24rem;
-}
-.ui-conversation-history.ui-conversation-input {
-  contain-intrinsic-block-size: auto 5rem;
-}
-@media print {
-  .ui-conversation-history { content-visibility: visible; }
-}
-</style>

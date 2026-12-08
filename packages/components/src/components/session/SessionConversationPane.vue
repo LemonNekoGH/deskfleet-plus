@@ -1,17 +1,21 @@
 <script setup lang="ts">
 import { ArrowDown } from "@lucide/vue"
 import { useElementSize, useResizeObserver, useScroll, watchImmediate } from "@vueuse/core"
-import { computed, nextTick, onBeforeUnmount, onScopeDispose, provide, ref, useTemplateRef, watch } from "vue"
+import { computed, nextTick, onBeforeUnmount, onScopeDispose, provide, ref, shallowRef, useTemplateRef, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { useRoute } from "vue-router"
 import { usePlatformClient } from "../../composables/usePlatformClient.ts"
+import { useNativeSelectionMenu } from "../../composables/useNativeSelectionMenu.ts"
 import { useScrollFade } from "../../composables/useScrollFade.ts"
 import { useSessionSearch } from "../../composables/useSessionSearch.ts"
 import { conversationReadingKey, useConversationReadingStore } from "../../stores/conversation-reading.ts"
 import { useLayoutStore } from "../../stores/layout.ts"
 import { focusedPreviewFromRoute, pendingPreviewLocate, performPreviewLocateDom } from "../../stores/previews.ts"
+import { isWebPreviewSupported, parseLoopbackHttpUrl, sessionLoopbackLinkKey, type WebPreviewTarget } from "../../services/web-preview.ts"
 import { scrollSpring, type SpringScroll } from "../../services/spring-scroll.ts"
+import { findActiveComposer, quoteTextIntoComposer, readSelectionInsideContent } from "../../services/session-selection.ts"
 import FocusOverlay from "../common/FocusOverlay.vue"
+import SessionLoopbackLinkDialog from "../preview/SessionLoopbackLinkDialog.vue"
 import UiButton from "../common/UiButton.vue"
 import UiScrollArea from "../common/UiScrollArea.vue"
 import UiSearchBar from "../common/UiSearchBar.vue"
@@ -39,8 +43,20 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{ scroll: [] }>()
 const { t } = useI18n()
 const route = useRoute()
-const { platform } = usePlatformClient()
+const platformClient = usePlatformClient()
+const { platform } = platformClient
 const layout = useLayoutStore()
+const webPreviewSupported = isWebPreviewSupported(platformClient)
+let loopbackDialogSeq = 0
+const loopbackDialog = shallowRef<{ id: number; target: WebPreviewTarget }>()
+watch(() => props.sessionId, () => { loopbackDialog.value = undefined })
+provide(sessionLoopbackLinkKey, (rawUrl: string): boolean => {
+  if (!props.sessionId || !webPreviewSupported || !layout.sessionWindowsAvailable) return false
+  const target = parseLoopbackHttpUrl(rawUrl)
+  if (!target) return false
+  loopbackDialog.value = { id: ++loopbackDialogSeq, target }
+  return true
+})
 const toolbarLeftInset = computed(() => platform === "darwin" && !layout.sidebarOpen ? "pl-20" : "pl-2")
 const reading = useConversationReadingStore()
 provide(conversationReadingKey, () => reading.session(props.readingId))
@@ -202,6 +218,22 @@ const search = useSessionSearch({
   disabled: () => !!focusedPreview.value, onBeforeNavigate: () => { followBottom.value = false },
   expandDisclosure: key => { reading.session(props.readingId).disclosures[key] = true },
   focusSearchInput: () => { void searchBar.value?.focusInput() },
+  rowHeights: () => reading.session(props.readingId).rowHeights,
+})
+
+function quoteSelection(selectedText?: string): boolean {
+  const text = selectedText ?? readSelectionInsideContent(content.value)
+  if (!text) return false
+  return quoteTextIntoComposer(findActiveComposer(pane.value), text)
+}
+
+useNativeSelectionMenu({
+  pane,
+  content,
+  disabled: () => !props.ready || !!props.loading || !!focusedPreview.value,
+  composerActive: () => Boolean(props.showComposer && props.composerActive),
+  onSearch: initialQuery => search.openSearch(initialQuery),
+  onQuote: selectedText => { quoteSelection(selectedText) },
 })
 
 defineExpose({
@@ -211,6 +243,8 @@ defineExpose({
   scrollToBottom,
   cancelSpring,
   followLatest,
+  openSearch: search.openSearch,
+  quoteSelection,
 })
 </script>
 
@@ -226,6 +260,7 @@ defineExpose({
       <UiScrollArea
         ref="scrollArea"
         :fade="false"
+        :type="search.markers.value.length ? 'always' : 'auto'"
         class="min-h-0 min-w-0 flex-1"
         content-class="flex min-h-full flex-col"
         data-session-scroll-area
@@ -237,6 +272,24 @@ defineExpose({
           <slot :focused-entry="focusedEntry" />
         </div>
       </UiScrollArea>
+      <div
+        v-if="search.markers.value.length"
+        data-session-search-markers
+        aria-hidden="true"
+        class="pointer-events-none absolute inset-y-0 right-0 z-[18] w-2.5 border-l border-ui-border/80 bg-ui-sidebar/75 py-1.5"
+      >
+        <div class="relative h-full w-full">
+          <span
+            v-for="(marker, index) in search.markers.value"
+            :key="index"
+            data-session-search-marker
+            :data-active="marker.active ? 'true' : undefined"
+            class="absolute -translate-y-1/2 rounded-[0.5px]"
+            :class="marker.active ? 'inset-x-0 z-10 h-[3px] bg-[var(--ui-search-active-bg)] shadow-[0_0_0_1px_var(--ui-color-canvas)]' : 'inset-x-[1px] h-[3px] [background:color-mix(in_srgb,var(--ui-search-match-bg)_55%,var(--ui-color-warning))] [box-shadow:inset_0_0_0_0.5px_color-mix(in_srgb,var(--ui-color-warning)_75%,transparent)]'"
+            :style="{ top: `${marker.position}%` }"
+          />
+        </div>
+      </div>
       <ReadingSpotlight />
       <UiSearchBar
         ref="searchBar" data-session-search-bar class="absolute right-4 top-3 z-20" style="max-width: calc(100% - 2rem)"
@@ -267,5 +320,12 @@ defineExpose({
       <div class="app-drag flex h-9 shrink-0 items-center pr-[var(--window-controls-width,0px)]" :class="toolbarLeftInset"><WindowToolbar :sidebar="sidebar" /></div>
       <PreviewViewer :key="content.content ?? content.text" v-bind="content" mode="focus" class="min-h-0 flex-1 rounded-none border-0" />
     </FocusOverlay>
+    <SessionLoopbackLinkDialog
+      v-if="sessionId && loopbackDialog"
+      :key="loopbackDialog.id"
+      :session-id="sessionId"
+      :target="loopbackDialog.target"
+      @close="loopbackDialog = undefined"
+    />
   </div>
 </template>

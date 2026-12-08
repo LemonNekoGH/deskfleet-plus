@@ -1,6 +1,9 @@
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
+import { createGenerator } from "unocss"
+import unoConfig from "../../uno.config.ts"
 import type { SuperAgentApi } from "@deskfleet/client/desktop-api"
+import { mockSuperAgentApi } from "../test/super-agent.ts"
 import { getClient } from "@deskfleet/client/platform"
 import {
   hexToOklab,
@@ -43,11 +46,7 @@ const makeMessage = (id: string, extra: Partial<SuperMessage> = {}): SuperMessag
 const makeRoom = (extra: Partial<SuperSnapshot> = {}): SuperSnapshot => ({
   workspaceId: "ws-archive-fold",
   provider: "codex",
-  supportsTicketArchive: true,
-  supportsTicketLinks: true,
-  supportsStop: true,
   supportsReplyFeedback: true,
-  supportsStoppedReEdit: true,
   tickets: [],
   messages: [],
   ...extra,
@@ -88,7 +87,7 @@ async function mountView(
   i18n.global.locale.value = options.locale ?? "zh-cmn-Hans-CN"
   let state = initial
   const machines = ref([{ id: "local-daemon", teamId: "team-fold", name: "Studio Mac", online: true }])
-  const api: SuperAgentApi = {
+  const api: SuperAgentApi = mockSuperAgentApi({
     snapshot: vi.fn<SuperAgentApi["snapshot"]>(async () => state),
     stop: vi.fn<NonNullable<SuperAgentApi["stop"]>>(async () => state),
     archiveTicket: vi.fn<NonNullable<SuperAgentApi["archiveTicket"]>>(async ({ ticketId, archived }) => {
@@ -112,7 +111,7 @@ async function mountView(
     }),
     correct: vi.fn<SuperAgentApi["correct"]>(async () => state),
     settings: vi.fn<SuperAgentApi["settings"]>(async () => state),
-  }
+  })
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
@@ -559,29 +558,25 @@ test("supports en-US singular/plural, ja-JP, untitled fallback, touch min-h-11, 
   // and WCAG AA contrast (>= 4.5:1) across body, metadata, links, and all 48 light/dark ticket name mixes.
   const sfcPath = resolve(import.meta.dirname, "../components/session/WorkspaceArchivedSegment.vue")
   const sfc = readFileSync(sfcPath, "utf8")
+  const { css: unoCss } = await (await createGenerator(unoConfig)).generate(sfc, { preflights: false })
+  const combinedCss = `${sfc}\n${unoCss}`
   expect(sfc).toContain("color-mix(in oklab,")
   expect(sfc).not.toContain("in oklch")
-  expect(sfc).toContain(":focus-visible")
-  expect(sfc).toContain("@media (pointer: coarse)")
-  expect(sfc).toContain("@media (forced-colors: active)")
+  expect(combinedCss).toContain(":focus-visible")
+  expect(combinedCss).toContain("@media (pointer: coarse)")
+  expect(combinedCss).toContain("@media (forced-colors: active)")
   const segmentRule = /\.sa-archived-segment\s*\{([^}]*)\}/u.exec(sfc)?.[1] ?? ""
-  const barRule = /\.sa-archived-bar\s*\{([^}]*)\}/u.exec(sfc)?.[1] ?? ""
-  const expandedRule = /\.sa-archived-bar\.sa-archived-bar-expanded\s*\{([^}]*)\}/u.exec(sfc)?.[1] ?? ""
-  const hoverRule = /\.sa-archived-bar:hover\s*\{([^}]*)\}/u.exec(sfc)?.[1] ?? ""
-  const chevronRule = /\.sa-archived-chevron\s*\{([^}]*)\}/u.exec(sfc)?.[1] ?? ""
-  const actionRule = /\.sa-archived-action\s*\{([^}]*)\}/u.exec(sfc)?.[1] ?? ""
   const contentRule = /\.sa-archived-content\s*\{([^}]*)\}/u.exec(sfc)?.[1] ?? ""
   const linkRule = /\.sa-archived-content\s*:deep\(a\)\s*\{([^}]*)\}/u.exec(sfc)?.[1] ?? ""
-  expect(barRule).toContain("background-color: transparent;")
-  expect(barRule).toContain("border: 0;")
-  expect(expandedRule).toContain("background-color: transparent;")
-  expect(expandedRule).toContain("border: 0;")
-  expect(hoverRule).toContain("background-color: transparent;")
-  expect(hoverRule).not.toContain("border-color:")
-  expect(chevronRule).toContain("color: var(--ui-color-text-muted);")
-  expect(chevronRule).not.toContain("--sa-accent-text")
-  expect(actionRule).toContain("color: var(--ui-color-text-muted);")
-  expect(actionRule).not.toContain("--sa-accent-text")
+  const toggleEl = jaSeg.get("[data-archived-segment-toggle]")
+  const actionEl = jaSeg.get("[data-archived-segment-action]")
+  const chevronEl = toggleEl.get("svg")
+  expect(toggleEl.classes()).toEqual(expect.arrayContaining(["bg-transparent", "border-0", "hover:bg-transparent"]))
+  expect(chevronEl.classes()).toContain("text-ui-text-muted")
+  expect(chevronEl.classes().join(" ")).not.toContain("--sa-accent-text")
+  expect(actionEl.classes()).toContain("text-ui-text-muted")
+  expect(actionEl.classes().join(" ")).not.toContain("--sa-accent-text")
+  expect(jaSeg.classes().join(" ")).not.toMatch(/\b(?:op|opacity)-/u)
   expect(segmentRule).not.toContain("opacity:")
   expect(contentRule).not.toContain("opacity:")
   expect(sfc).not.toMatch(/\.sa-archived-content:hover/u)

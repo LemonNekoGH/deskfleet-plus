@@ -6,7 +6,10 @@ import App from "./App.vue"
 import { accountSessionKey, createAccountSession } from "./composables/useAccountSession.ts"
 import { i18n } from "./i18n/index.ts"
 import { router } from "./router/index.ts"
+import { useWorkspaceAgentMode } from "./services/workspace-agent-navigation.ts"
 import { useAgentSessionsStore } from "./stores/agent-sessions.ts"
+import { focusPreview } from "./stores/previews.ts"
+import { mockSuperAgentApi } from "./test/super-agent.ts"
 import { usePinnedSessionsStore } from "./stores/pinned-sessions.ts"
 import { catalogFixture, sessionWorktreeId, mainWorktreeId, sessionId, workspaceId } from "./test/catalog.ts"
 import { fakeCentral, machineFixture } from "./test/central.ts"
@@ -360,9 +363,12 @@ test("the workspace sidebar opens a terminal in its default directory and retain
   // when Linux CI shares the runner with rustc (default waitFor is too tight).
   await vi.waitFor(() => expect(router.currentRoute.value.name).toBe("machine-control"), { timeout: 3_000 })
   expect(dial).toHaveBeenCalledWith({ mode: "create", terminalId: expect.any(String), cols: 80, rows: 24, cwd })
-  expect(router.currentRoute.value.query).toEqual({ tab: "terminal", terminal: dial.mock.calls[0]![0].terminalId })
-  expect(wrapper.get('[role="tablist"][aria-label="Local control"] [aria-selected="true"]').text()).toBe("Terminal")
-  expect(wrapper.find(".deskfleet-windows").exists()).toBe(false)
+  const terminalId = dial.mock.calls[0]![0].terminalId
+  expect(router.currentRoute.value.query).toEqual({ tab: "terminal", terminal: terminalId })
+  expect(wrapper.find(".deskfleet-windows").exists()).toBe(true)
+  expect(wrapper.get("[data-machine-control-header]").text()).toContain("test-host")
+  expect(wrapper.find(`[data-window-tab-id="terminal:${terminalId}"]`).exists()).toBe(true)
+  expect(wrapper.find(`[data-terminal][data-id="${terminalId}"]`).exists()).toBe(true)
 })
 
 test("refresh failure preserves the workspace and disables its terminal action until retry", async () => {
@@ -782,7 +788,7 @@ test.each(["/details", `/workspaces/${workspaceId}`])("removed page %s falls bac
   expect(wrapper.find('aside[aria-label="Changes"]').exists()).toBe(false)
 })
 
-test("desktop Session menus open a focused standalone window while web and mobile omit the action", async () => {
+test("Session menus open new windows on desktop, web, and multi-window mobile while single-window mobile and iOS WebClips omit the action", async () => {
   const openSpy = vi.spyOn(window, "open").mockImplementation(() => null)
   const hydrate = (p = createPinia()) => {
     const agents = useAgentSessionsStore(p)
@@ -823,7 +829,114 @@ test("desktop Session menus open a focused standalone window while web and mobil
   standalone.unmount()
 
   configureClient({ ...host, platform: "web" })
-  await mountApp(`/sessions/${sessionId}`, hydrate(), true)
+  const web = await mountApp(`/sessions/${sessionId}`, hydrate(), true)
+  await new DOMWrapper(document.body).get('[aria-label="Session actions"]').trigger("click"); await flushPromises()
+  await new DOMWrapper(document.body).get('[data-session-action="open-in-new-window"]').trigger("click"); await flushPromises()
+  expect(openSpy).toHaveBeenCalledTimes(4)
+  expect(openSpy).toHaveBeenLastCalledWith(expectedUrl, "_blank", "popup,width=1120,height=780")
+  web.unmount()
+
+  Object.defineProperty(navigator, "standalone", { configurable: true, value: true })
+  try {
+    const webClip = await mountApp(`/sessions/${sessionId}`, hydrate(), true)
+    await new DOMWrapper(document.body).get('[aria-label="Session actions"]').trigger("click"); await flushPromises()
+    expect(new DOMWrapper(document.body).find('[data-session-action="open-in-new-window"]').exists()).toBe(false)
+    webClip.unmount()
+  } finally {
+    delete (navigator as Navigator & { standalone?: boolean }).standalone
+  }
+
+  configureClient({ ...host, platform: "web", mobile: true })
+  const phone = await mountApp(`/sessions/${sessionId}`, hydrate(), true)
   await new DOMWrapper(document.body).get('[aria-label="Session actions"]').trigger("click"); await flushPromises()
   expect(new DOMWrapper(document.body).find('[data-session-action="open-in-new-window"]').exists()).toBe(false)
+  phone.unmount()
+
+  const openSessionWindow = vi.fn()
+  configureClient({ ...host, platform: "web", mobile: true, openSessionWindow })
+  const ipad = await mountApp(`/sessions/${sessionId}`, hydrate(), true)
+  await new DOMWrapper(document.body).get('[aria-label="Session actions"]').trigger("click"); await flushPromises()
+  await new DOMWrapper(document.body).get('[data-session-action="open-in-new-window"]').trigger("click"); await flushPromises()
+  expect(openSessionWindow).toHaveBeenCalledExactlyOnceWith({ sessionId, machineId: "local-daemon" })
+  expect(openSpy).toHaveBeenCalledTimes(4)
+  ipad.unmount()
+})
+
+test("Owner Agent mode opens the unified SessionView composer for new sessions with machine/workspace selection and mounts Owner Agent conversations inside WindowManager", async () => {
+  const snapshot = catalogFixture()
+  const privateDir = `/tmp/super-agent-files/${"a".repeat(64)}`
+  snapshot.workspaces.push(
+    { id: "2", name: "notes", worktrees: [{ id: "3", workspaceId: "2", directories: [{ path: "/notes" }] }] },
+    { id: "99", name: "Super Agent Files", worktrees: [{ id: "99-wt", workspaceId: "99", directories: [{ path: privateDir }] }] },
+  )
+  vi.mocked(platformClient.catalog.list).mockResolvedValue(snapshot)
+  const fake = fakeCentral({
+    machines: [machineFixture("local-daemon", "team-1", "test-host"), machineFixture("remote-1", "team-1", "build-server", false)],
+    enrollment: { configured: true, connected: true, revoked: false, serverUrl: "https://fleet.example", teamId: "team-1", machineId: "local-daemon", identity: { originId: "origin-local", machineId: "1" }, machineName: "test-host" },
+  })
+  const account = createAccountSession(fake.central)
+  await vi.waitFor(() => expect(account.ready.value).toBe(true))
+  const selectMachine = vi.spyOn(account, "selectMachine")
+  const superAgent = mockSuperAgentApi()
+  configureClient({
+    ...host,
+    platform: "darwin",
+    localChannels: { open: vi.fn(), close: vi.fn(), send: vi.fn(), onEvent: vi.fn() },
+    superAgent,
+  })
+  useWorkspaceAgentMode().value = true
+  try {
+    const wrapper = await mountApp("/workspaces/agent?machine=local-daemon&team=team-1", createPinia(), false, { [accountSessionKey as symbol]: account })
+    await vi.waitFor(() => {
+      expect(wrapper.find(".deskfleet-windows").exists()).toBe(true)
+      expect(wrapper.get('[data-window-tab-id="chat"]').text()).toContain("Default workspace")
+    })
+    expect(wrapper.find("main header").exists()).toBe(false)
+
+    await wrapper.findAll('.workspace-row button[aria-label="New session"]')[1]!.trigger("click")
+    await vi.waitFor(() => expect(router.currentRoute.value.name).toBe("new-session"))
+    expect(wrapper.find(".deskfleet-windows").exists()).toBe(true)
+    expect(chips(wrapper)).toEqual(["test-hostThis machine", "notes", "New worktree", "notes", "Codex"])
+
+    await wrapper.get("[data-composer-workspace]").trigger("click")
+    await flushPromises()
+    const workspaceItems = wrapper.findAll('[aria-label="Workspace"] [role="menuitemradio"]')
+    expect(workspaceItems.map(item => item.text())).toEqual(["storefront", "notes", "No workspace"])
+    await workspaceItems[0]!.trigger("click")
+    await vi.waitFor(() => expect(wrapper.get("[data-composer-workspace]").text()).toBe("storefront"))
+
+    await vi.waitFor(async () => {
+      if (!wrapper.findAll('[aria-label="Machine"] [role="menuitemradio"]').length) {
+        await wrapper.get("[data-composer-machine]").trigger("click")
+        await flushPromises()
+      }
+      expect(wrapper.findAll('[aria-label="Machine"] [role="menuitemradio"]').map(item => item.text())).toEqual(["test-host", "build-server Offline"])
+    })
+    await wrapper.findAll('[aria-label="Machine"] [role="menuitemradio"]').find(item => item.text().includes("build-server"))!.trigger("click")
+    await flushPromises()
+    expect(selectMachine).toHaveBeenCalledExactlyOnceWith("remote-1")
+  } finally {
+    useWorkspaceAgentMode().value = false
+    account.dispose()
+  }
+})
+
+test("Super Agent routes render only SessionConversationPane's focus preview overlay without outer shell duplication", async () => {
+  const fake = fakeCentral({
+    machines: [machineFixture("local-daemon", "team-1", "test-host")],
+    enrollment: { configured: true, connected: true, revoked: false, serverUrl: "https://fleet.example", teamId: "team-1", machineId: "local-daemon", identity: { originId: "origin-local", machineId: "1" }, machineName: "test-host" },
+  })
+  fake.central.superAgentAvailability.mockResolvedValue({ enabled: true })
+  const account = createAccountSession(fake.central)
+  await vi.waitFor(() => expect(account.ready.value).toBe(true))
+  configureClient({ ...host, platform: "darwin" })
+  try {
+    const wrapper = await mountApp("/super-agent", createPinia(), false, { [accountSessionKey as symbol]: account })
+    await vi.waitFor(() => expect(wrapper.find('textarea, [data-super-agent], button').exists()).toBe(true))
+    await vi.waitFor(() => expect(router.currentRoute.value.name).toBe("super-agent"))
+    await focusPreview({ kind: "markdown", text: "# Architecture", title: "Architecture" })
+    await vi.waitFor(() => expect(wrapper.findAll("[data-preview-focus-view]")).toHaveLength(1))
+  } finally {
+    account.dispose()
+  }
 })

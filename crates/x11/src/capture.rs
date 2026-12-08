@@ -1,5 +1,6 @@
+use parking_lot::{Condvar, Mutex};
 use std::os::fd::AsFd;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -8,7 +9,7 @@ use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat, VisualClass};
 use x11rb::rust_connection::RustConnection;
 
-use crate::{Error, Result, Source, display, pixels, platform};
+use crate::{Error, Result, Source, display, pixels, platform, shm::SharedImage};
 
 #[derive(Debug)]
 pub struct VideoFrame {
@@ -42,11 +43,7 @@ pub struct Capture {
 impl Capture {
     /// Check stream state without consuming the pending frame.
     pub fn start(&self) -> Result<()> {
-        let state = self
-            .shared
-            .state
-            .lock()
-            .map_err(|error| platform(error.to_string()))?;
+        let state = self.shared.state.lock();
         if state.stopped {
             return Err(Error::Stopped);
         }
@@ -82,10 +79,7 @@ impl Capture {
                     &worker_shared,
                 );
                 if let Err(error) = result {
-                    let mut state = worker_shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut state = worker_shared.state.lock();
                     state.latest = None;
                     state.error = Some(error);
                     worker_shared.changed.notify_all();
@@ -100,18 +94,12 @@ impl Capture {
     }
 
     pub fn next_frame(&self, timeout: Duration) -> Result<Option<VideoFrame>> {
-        let state = self
-            .shared
-            .state
-            .lock()
-            .map_err(|error| platform(error.to_string()))?;
-        let (mut state, _) = self
-            .shared
-            .changed
-            .wait_timeout_while(state, timeout, |state| {
-                !state.stopped && state.error.is_none() && state.latest.is_none()
-            })
-            .map_err(|error| platform(error.to_string()))?;
+        let mut state = self.shared.state.lock();
+        self.shared.changed.wait_while_for(
+            &mut state,
+            |state| !state.stopped && state.error.is_none() && state.latest.is_none(),
+            timeout,
+        );
         if state.stopped {
             return Err(Error::Stopped);
         }
@@ -123,11 +111,7 @@ impl Capture {
 
     pub fn stop(&self) -> Result<()> {
         {
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .map_err(|error| platform(error.to_string()))?;
+            let mut state = self.shared.state.lock();
             state.stopped = true;
             state.latest = None;
             self.shared.changed.notify_all();
@@ -135,12 +119,7 @@ impl Capture {
         // Wake a producer waiting for an X reply before joining it. The clone
         // shares the transport, so shutdown also interrupts its original fd.
         let _ = self.socket.shutdown(std::net::Shutdown::Both);
-        if let Some(worker) = self
-            .worker
-            .lock()
-            .map_err(|error| platform(error.to_string()))?
-            .take()
-        {
+        if let Some(worker) = self.worker.lock().take() {
             worker
                 .join()
                 .map_err(|_| Error::Platform("X11 capture worker panicked".into()))?;
@@ -167,31 +146,19 @@ fn produce(
 ) -> Result<()> {
     let start = Instant::now();
     let period = Duration::from_secs_f64(1.0 / fps);
+    let mut shared_image = SharedImage::new(connection, source, format)
+        .inspect_err(
+            |error| tracing::debug!(%error, "X11 shared image unavailable, using GetImage"),
+        )
+        .ok();
+    let mut deadline = Instant::now();
     loop {
-        let frame_start = Instant::now();
-        if shared
-            .state
-            .lock()
-            .map_err(|error| platform(error.to_string()))?
-            .stopped
-        {
+        deadline = next_capture_deadline(deadline, Instant::now(), period);
+        if shared.state.lock().stopped {
             return Ok(());
         }
         display::check_changes(connection, source)?;
-        let image = connection
-            .get_image(
-                ImageFormat::Z_PIXMAP,
-                source.root,
-                source.x,
-                source.y,
-                source.width as u16,
-                source.height as u16,
-                u32::MAX,
-            )
-            .map_err(platform)?
-            .reply()
-            .map_err(platform)?;
-        let mut pixels = pixels::bgra(&image.data, source.width, source.height, format)?;
+        let mut pixels = read_pixels(connection, source, format, &mut shared_image)?;
         if show_cursor {
             // QueryPointer identifies the cursor's root on multi-X-screen setups;
             // XFixes coordinates alone would otherwise overlay the wrong root.
@@ -216,10 +183,7 @@ fn produce(
             }
         }
         display::check_changes(connection, source)?;
-        let mut state = shared
-            .state
-            .lock()
-            .map_err(|error| platform(error.to_string()))?;
+        let mut state = shared.state.lock();
         if state.stopped {
             return Ok(());
         }
@@ -230,18 +194,55 @@ fn produce(
             pixels,
         });
         shared.changed.notify_all();
-        let (state, _) = shared
+        shared
             .changed
-            .wait_timeout_while(
-                state,
-                period.saturating_sub(frame_start.elapsed()),
-                |state| !state.stopped,
-            )
-            .map_err(|error| platform(error.to_string()))?;
+            .wait_while_until(&mut state, |state| !state.stopped, deadline);
         if state.stopped {
             return Ok(());
         }
     }
+}
+
+/// Keep timer wakeup latency off the frame period. After a missed period,
+/// capture the current desktop once and start a fresh schedule.
+fn next_capture_deadline(scheduled: Instant, actual: Instant, period: Duration) -> Instant {
+    let next = scheduled + period;
+    if next <= actual {
+        actual + period
+    } else {
+        next
+    }
+}
+
+fn read_pixels(
+    connection: &RustConnection,
+    source: &Source,
+    format: pixels::Format,
+    shared_image: &mut Option<SharedImage<'_>>,
+) -> Result<Vec<u8>> {
+    if let Some(image) = shared_image {
+        match image.read(connection, source) {
+            Ok(bytes) => return pixels::bgra(bytes, source.width, source.height, format),
+            Err(error) => {
+                tracing::debug!(%error, "X11 shared capture failed, switching to GetImage");
+                *shared_image = None;
+            }
+        }
+    }
+    let image = connection
+        .get_image(
+            ImageFormat::Z_PIXMAP,
+            source.root,
+            source.x,
+            source.y,
+            source.width as u16,
+            source.height as u16,
+            u32::MAX,
+        )
+        .map_err(platform)?
+        .reply()
+        .map_err(platform)?;
+    pixels::bgra(&image.data, source.width, source.height, format)
 }
 
 /// Shared prerequisites for default capture and read-only capability probing.
@@ -292,4 +293,28 @@ pub(crate) fn prepare(
         return Err(Error::Unavailable("unsupported X11 pixel layout".into()));
     }
     Ok(format)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_deadlines_absorb_wakeup_jitter_and_reset_after_stalls() {
+        let start = Instant::now();
+        let period = Duration::from_secs_f64(1.0 / 60.0);
+        let jitter = Duration::from_micros(200);
+        let mut deadline = start;
+        for step in 1..=120 {
+            deadline = next_capture_deadline(deadline, deadline + jitter, period);
+            assert_eq!(deadline, start + period * step);
+        }
+        let resumed = deadline + period * 4 + jitter;
+        deadline = next_capture_deadline(deadline, resumed, period);
+        assert_eq!(deadline, resumed + period);
+        assert_eq!(
+            next_capture_deadline(deadline, deadline + jitter, period),
+            resumed + period * 2
+        );
+    }
 }

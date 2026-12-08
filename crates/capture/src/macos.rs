@@ -2,9 +2,10 @@
 
 #![allow(unsafe_code, non_snake_case)]
 
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
@@ -20,7 +21,10 @@ use objc2_core_graphics::{
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
 use objc2_core_video::{
     CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
-    CVPixelBufferGetIOSurface, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
+    CVPixelBufferGetIOSurface, CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount,
+    CVPixelBufferGetWidth, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+    kCVPixelFormatType_32BGRA as BGRA8,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange as NV12_FULL_RANGE,
 };
 use objc2_foundation::{NSArray, NSError, NSObjectProtocol};
 use objc2_io_kit::{
@@ -124,9 +128,7 @@ fn has_asleep_online_display() -> bool {
 
 fn declare_display_wake() -> bool {
     let name = CFString::from_static_str(DISPLAY_WAKE_ACTIVITY_NAME);
-    let mut assertion_id = WAKE_ACTIVITY_ASSERTION
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut assertion_id = WAKE_ACTIVITY_ASSERTION.lock();
     // SAFETY: `name` is a valid non-null `CFString` reference and `assertion_id`
     // is a valid, aligned writable pointer to an initialized `IOPMAssertionID`.
     let status = unsafe {
@@ -262,8 +264,7 @@ define_class!(
                     sample_buffer,
                     ivars.audio_sample_rate,
                     ivars.audio_channels,
-                ) && let Ok(guard) = ivars.audio_tx.lock()
-                    && let Some(tx) = guard.as_ref()
+                ) && let Some(tx) = ivars.audio_tx.lock().as_ref()
                 {
                     let _ = tx.try_send(audio);
                 }
@@ -277,9 +278,7 @@ define_class!(
         unsafe fn stream_didStopWithError(&self, _stream: &SCStream, _error: &NSError) {
             // Close capture delivery so consumers observe StreamEnded after an OS failure.
             self.ivars().video.close();
-            if let Ok(mut sender) = self.ivars().audio_tx.lock() {
-                *sender = None;
-            }
+            *self.ivars().audio_tx.lock() = None;
         }
     }
 );
@@ -314,17 +313,20 @@ fn frame_from_sample_buffer(sample_buffer: &CMSampleBuffer) -> Option<Frame> {
 
         let width = CVPixelBufferGetWidth(&pixel_buffer);
         let height = CVPixelBufferGetHeight(&pixel_buffer);
-        // Report the format the buffer actually carries rather than the request,
-        // and read planar strides from plane 0: the non-planar accessor returns 0.
-        let (pixel_format, stride) = match CVPixelBufferGetPixelFormatType(&pixel_buffer) {
-            0x3432_3066 | 0x3432_3076 => (
+        // The NV12 encoder and receiver both expect full-range BT.709.
+        let (pixel_format, stride) = match (
+            CVPixelBufferGetPixelFormatType(&pixel_buffer),
+            CVPixelBufferGetPlaneCount(&pixel_buffer),
+        ) {
+            (NV12_FULL_RANGE, 2) => (
                 PixelFormat::Nv12,
                 CVPixelBufferGetBytesPerRowOfPlane(&pixel_buffer, 0),
             ),
-            _ => (
+            (BGRA8, 0) => (
                 PixelFormat::Bgra8,
                 CVPixelBufferGetBytesPerRow(&pixel_buffer),
             ),
+            _ => return None,
         };
 
         let pts: CMTime = sample_buffer.presentation_time_stamp();
@@ -406,11 +408,13 @@ impl MacOSStream {
                 epoch: 0,
             });
             c.setShowsCursor(config.show_cursor);
-            c.setPixelFormat(match config.pixel_format {
-                PixelFormat::Bgra8 => 0x4247_5241, // kCVPixelFormatType_32BGRA
-                // kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-                PixelFormat::Nv12 => 0x3432_3066,
-            });
+            match config.pixel_format {
+                PixelFormat::Bgra8 => c.setPixelFormat(BGRA8),
+                PixelFormat::Nv12 => {
+                    c.setPixelFormat(NV12_FULL_RANGE);
+                    c.setColorMatrix(kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+                }
+            }
             c.setColorSpaceName(kCGColorSpaceSRGB);
 
             // Enable audio capture if requested.
@@ -623,9 +627,7 @@ impl MacOSStream {
 
         // Close delivery and wake blocked video/audio readers.
         self.video.close();
-        if let Ok(mut guard) = self.audio_tx_handle.lock() {
-            *guard = None;
-        }
+        *self.audio_tx_handle.lock() = None;
 
         result
     }
