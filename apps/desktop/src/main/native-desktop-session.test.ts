@@ -27,7 +27,7 @@ function fixture({ autoAnswerApplied = true, autoInputReady = true, autoVideoRea
     rpc: vi.fn(async () => ({ displays: [{ id: 7, width: 1920, height: 1080, codecs: ["h264", "h265", "av1"] }, { id: 8, width: 2560, height: 1440, codecs: ["h264", "h265", "av1"] }], audio: true })),
     createPeer: vi.fn(async () => ({ peerId: ++grants === 1 ? "peer" : `peer-${grants}`, authorization: { expiresAt: new Date(Date.now() + grantLifetimeMs).toISOString() }, iceServers: [{ urls: "turn:example.test", username: "user", credential: "secret" }] })),
     offerPeer: vi.fn(async () => ({ sdp: "answer" })),
-    candidatePeer: vi.fn(async () => {}), startPeer: vi.fn(async () => {}), closePeer: vi.fn(async () => {}),
+    candidatePeer: vi.fn<CentralApi["candidatePeer"]>(async () => {}), startPeer: vi.fn(async () => {}), closePeer: vi.fn(async () => {}),
   }
   const child = { send: vi.fn((command: ViewerCommand) => {
     if (command.type === "start") requestedControl = command.control
@@ -57,7 +57,7 @@ test("native signaling buffers early ICE and starts H264 capture only after answ
   f.central.offerPeer.mockReturnValueOnce(answer.promise)
   const session = f.open()
   await vi.waitFor(() => expect(f.child.send).toHaveBeenCalledWith({
-    type: "start", title: "Workstation", control: true, relayOnly: false,
+    type: "start", title: "Workstation", control: true, audio: true, audioMuted: false, relayOnly: false,
     codec: "h264", width: 1920, height: 1080,
     iceServers: [{ urls: ["turn:example.test"], username: "user", credential: "secret" }],
   }))
@@ -69,7 +69,7 @@ test("native signaling buffers early ICE and starts H264 capture only after answ
   expect(f.central.startPeer).not.toHaveBeenCalled()
   expect(f.central.candidatePeer).not.toHaveBeenCalled()
   expect(f.child.send).not.toHaveBeenCalledWith({ type: "candidate", candidate: remote })
-  expect(f.central.offerPeer).toHaveBeenCalledWith("peer", "offer", { codec: "h264", audio: false })
+  expect(f.central.offerPeer).toHaveBeenCalledWith("peer", "offer", { codec: "h264", audio: true })
   answer.resolve({ sdp: "answer" })
   await session.ready
   expect(f.child.send.mock.calls.filter(([command]) => ["answer", "candidate"].includes(command.type))).toEqual([[{ type: "answer", sdp: "answer" }], [{ type: "candidate", candidate: remote }]])
@@ -368,7 +368,7 @@ test.each(["av1", "h265", "h264"] as const)("negotiates %s from actual native de
   f.receive({ type: "offer", sdp: `${codec} offer` })
   f.receive({ type: "connected" })
   await session.ready
-  expect(f.central.offerPeer).toHaveBeenCalledWith("peer", `${codec} offer`, { codec, audio: false })
+  expect(f.central.offerPeer).toHaveBeenCalledWith("peer", `${codec} offer`, { codec, audio: true })
 })
 
 test("decoder fallback waits for old peer cleanup and fences old events", async () => {
@@ -659,7 +659,23 @@ test.each([["linux", true], ["darwin", true], ["win32", true], ["win32", false]]
     displays: [{ id: 7, name: "Dell U2723QE (DP-1)", displayNumber: 2, width: 1920, height: 1080 }], displayId: 7,
     secureAttention: platform === "win32" && secureAttention, locale: "zh-CN", theme: "light",
   }) })
-  expect(f.central.offerPeer).toHaveBeenCalledWith("peer", "offer-1", { codec: "h264", audio: false })
+  expect(f.central.offerPeer).toHaveBeenCalledWith("peer", "offer-1", { codec: "h264", audio: true })
+})
+
+test("a view-only window can mute playback and retain its preference across a display change", async () => {
+  const f = fixture({ control: false })
+  const session = f.open()
+  await connect(f)
+  await session.ready
+  f.receive({ type: "setAudioMuted", muted: true })
+  expect(f.child.send).toHaveBeenLastCalledWith({
+    type: "ui", state: expect.objectContaining({ audioAvailable: true, audioMuted: true, control: false }),
+  })
+  expect(f.central.createPeer).toHaveBeenCalledOnce()
+  f.receive({ type: "selectDisplay", displayId: 8 })
+  await vi.waitFor(() => expect(f.child.send).toHaveBeenCalledWith(expect.objectContaining({
+    type: "start", width: 2560, audio: true, audioMuted: true,
+  })))
 })
 
 test("initial authorization failure is shown in the opened window and retry can recover", async () => {
@@ -884,5 +900,43 @@ test.each(["viewer", "senderEvent", "startRpc"] as const)("native viewer rearms 
   f.receive({ type: "codecUpgrade", codec: "pyrowave", bandwidthBps: 500_000_000 })
   await vi.waitFor(() => expect(startCommands()).toHaveLength(4))
   expect(startCommands().at(-1)?.codec).toBe("pyrowave")
+  expect(f.failed).not.toHaveBeenCalled()
+})
+
+test("native desktop startup overlaps discovery RPCs and prioritizes host candidates concurrently", async () => {
+  const f = fixture()
+  const machines = deferred<Awaited<ReturnType<typeof f.central.machines>>>()
+  const capabilities = deferred<Awaited<ReturnType<typeof f.central.rpc>>>()
+  f.central.machines.mockReturnValueOnce(machines.promise)
+  f.central.rpc.mockReturnValueOnce(capabilities.promise)
+
+  const uploads: ReturnType<typeof deferred<void>>[] = []
+  const uploaded: string[] = []
+  f.central.candidatePeer.mockImplementation((_peerId, candidate) => {
+    uploaded.push(candidate.candidate)
+    const gate = deferred<void>()
+    uploads.push(gate)
+    return gate.promise
+  })
+
+  const session = f.open()
+  await vi.waitFor(() => expect(f.central.machines).toHaveBeenCalledOnce())
+  expect(f.central.rpc).toHaveBeenCalledOnce()
+
+  machines.resolve([{ id: "machine", name: "Workstation", capabilities: { platform: "linux" } }])
+  capabilities.resolve({ displays: [{ id: 7, width: 1920, height: 1080, codecs: ["h264"] }], audio: true })
+
+  await vi.waitFor(() => expect(f.child.send).toHaveBeenCalledWith(expect.objectContaining({ type: "start" })))
+  const relay = "candidate:1 1 udp 16777295 203.0.113.1 40000 typ relay raddr 0.0.0.0 rport 0"
+  const host = "candidate:2 1 udp 2122260223 192.168.1.20 50000 typ host"
+  f.receive({ type: "candidate", candidate: { candidate: relay, sdpMid: "0" } })
+  f.receive({ type: "candidate", candidate: { candidate: host, sdpMid: "0" } })
+  f.receive({ type: "offer", sdp: "offer-1" })
+  f.receive({ type: "connected" })
+
+  await vi.waitFor(() => expect(uploaded).toHaveLength(2))
+  expect(uploaded).toEqual([host, relay])
+  for (const gate of uploads) gate.resolve()
+  await session.ready
   expect(f.failed).not.toHaveBeenCalled()
 })

@@ -30,6 +30,8 @@ import com.getcapacitor.annotation.Permission
 import com.getcapacitor.annotation.PermissionCallback
 import java.lang.ref.WeakReference
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
 import com.longbridge.nsh.NshView
 import org.json.JSONObject
@@ -42,6 +44,8 @@ import org.json.JSONObject
     ],
 )
 class DeskFleetBridge : Plugin() {
+    private val bridgeId = UUID.randomUUID()
+    private val ownedPortPeers = ConcurrentHashMap.newKeySet<String>()
     private var speechInput: SpeechInput? = null
     private var nativeFiles: NativeFilesBridge? = null
     private var firebaseTelemetry: FirebaseTelemetryBridge? = null
@@ -49,11 +53,18 @@ class DeskFleetBridge : Plugin() {
     private var stopDaemonLogListener: (() -> Unit)? = null
     private var stopDaemonStateListener: (() -> Unit)? = null
     private val portsExecutor = Executors.newCachedThreadPool()
-    private val portsLock = Any()
-    @Volatile private var portsInitialized = false
 
     override fun load() {
         super.load()
+        liveBridges.add(this)
+        Handler(Looper.getMainLooper()).post {
+            relayAuthCallback(activity?.intent)
+            (bridge?.webView as? DeskFleetWebView)?.onSelectionMenuAction = { action, selectedText ->
+                val data = JSObject().put("action", action)
+                if (!selectedText.isNullOrBlank()) data.put("selectedText", selectedText)
+                notifyListeners("selectionMenuAction", data)
+            }
+        }
         stopWirelessAdbListener?.invoke()
         stopWirelessAdbListener = WirelessAdbController.get(context.applicationContext).addStateListener { state ->
             notifyListeners("wirelessAdbState", JSObject(state.toJson().toString()))
@@ -68,6 +79,68 @@ class DeskFleetBridge : Plugin() {
             notifyListeners("localDaemonState", JSObject(stateJson))
         }
         host.autoStartIfEnabled()
+    }
+
+    @PluginMethod
+    fun windowBootstrap(call: PluginCall) {
+        Handler(Looper.getMainLooper()).post {
+            val response = JSObject().put("supportsMultipleWindows", true)
+            val intent = activity?.intent
+            val sessionId = intent?.getStringExtra(EXTRA_SESSION_ID)?.trim()?.takeIf { it.isNotEmpty() }
+            if (intent != null && sessionId != null) {
+                val target = JSObject().put("sessionId", sessionId)
+                intent.getStringExtra(EXTRA_TEAM_ID)?.trim()?.takeIf { it.isNotEmpty() }?.let { target.put("teamId", it) }
+                intent.getStringExtra(EXTRA_MACHINE_ID)?.trim()?.takeIf { it.isNotEmpty() }?.let { target.put("machineId", it) }
+                intent.removeExtra(EXTRA_SESSION_ID)
+                intent.removeExtra(EXTRA_TEAM_ID)
+                intent.removeExtra(EXTRA_MACHINE_ID)
+                response.put("initialSession", target)
+            }
+            call.resolve(response)
+        }
+    }
+
+    @PluginMethod
+    fun openSessionWindow(call: PluginCall) {
+        val sessionId = call.getString("sessionId")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return call.reject("Missing session ID")
+        val currentActivity = activity ?: return call.reject("Activity unavailable")
+        runCatching {
+            val intent = Intent().apply {
+                setClassName(currentActivity.packageName, SESSION_WINDOW_CLASS)
+                addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT or Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+                putExtra(EXTRA_SESSION_ID, sessionId)
+                call.getString("teamId")?.trim()?.takeIf { it.isNotEmpty() }?.let { putExtra(EXTRA_TEAM_ID, it) }
+                call.getString("machineId")?.trim()?.takeIf { it.isNotEmpty() }?.let { putExtra(EXTRA_MACHINE_ID, it) }
+            }
+            currentActivity.startActivity(intent)
+        }.fold({ call.resolve() }, { call.reject(it.message ?: "Failed to open session window") })
+    }
+
+    override fun handleOnNewIntent(intent: Intent?) {
+        super.handleOnNewIntent(intent)
+        Handler(Looper.getMainLooper()).post { relayAuthCallback(intent) }
+    }
+
+    private fun relayAuthCallback(intent: Intent?) {
+        if (intent == null || intent.getBooleanExtra(EXTRA_AUTH_RELAYED, false)) return
+        if (intent.action != Intent.ACTION_VIEW || !intent.data?.scheme.equals("ai.yetanother.deskfleet", ignoreCase = true)) return
+        val relayed = Intent(intent).putExtra(EXTRA_AUTH_RELAYED, true)
+        for (other in liveBridges) if (other !== this) other.bridge?.onNewIntent(relayed)
+    }
+
+    @PluginMethod
+    fun setSelectionMenu(call: PluginCall) {
+        val config = SelectionMenuConfig(
+            canSearch = call.getBoolean("canSearch") ?: false,
+            canQuote = call.getBoolean("canQuote") ?: false,
+            searchLabel = call.getString("searchLabel") ?: "",
+            quoteLabel = call.getString("quoteLabel") ?: "",
+        )
+        Handler(Looper.getMainLooper()).post {
+            (bridge?.webView as? DeskFleetWebView)?.selectionMenuConfig = config
+            call.resolve()
+        }
     }
 
     private fun files(): NativeFilesBridge = nativeFiles ?: NativeFilesBridge(context).also { nativeFiles = it }
@@ -385,9 +458,16 @@ class DeskFleetBridge : Plugin() {
             ?: return call.reject("Missing port forwarding request")
         portsExecutor.execute {
             runCatching {
+                runCatching { JSONObject(request) }.getOrNull()?.let { obj ->
+                    val peerId = obj.optString("peerId").takeIf { it.isNotEmpty() } ?: return@let
+                    when (obj.optString("op")) {
+                        "create" -> ownedPortPeers.add(peerId)
+                        "close" -> ownedPortPeers.remove(peerId)
+                    }
+                }
                 synchronized(portsLock) {
                     if (!portsInitialized) {
-                        nativePortsInit(this)
+                        nativePortsInit(PortsEventRelay)
                         portsInitialized = true
                     }
                 }
@@ -416,8 +496,7 @@ class DeskFleetBridge : Plugin() {
 
     @PluginMethod
     fun openExternal(call: PluginCall) {
-        val url = call.getString("url")?.takeIf { it.isNotEmpty() }
-            ?: return call.reject("Missing URL")
+        val url = externalWebUrl(call.getString("url")) ?: return call.reject("Invalid external URL")
         val currentActivity = activity ?: return call.reject("Activity unavailable")
         runCatching {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
@@ -431,7 +510,12 @@ class DeskFleetBridge : Plugin() {
     fun open(call: PluginCall) {
         val currentActivity = activity ?: return call.reject("Activity unavailable")
         runCatching {
+            activeViewerPlugin?.get()?.takeIf { it !== this }?.notifyListeners(
+                "viewerEvent",
+                JSObject().put("payload", "{\"type\":\"closed\"}"),
+            )
             activeViewerPlugin = WeakReference(this)
+            activeViewerId = bridgeId
             viewerUiState = null
             activeActivity?.get()?.resetClipboardSession()
             nativeStart(this)
@@ -443,6 +527,7 @@ class DeskFleetBridge : Plugin() {
     fun send(call: PluginCall) {
         val command = call.getString("command")?.takeIf { it.isNotEmpty() }
             ?: return call.reject("Missing command payload")
+        if (activeViewerId != bridgeId) return call.reject("Viewer session is no longer active in this window")
         runCatching {
             val value = JSONObject(command)
             if (value.optString("type") in listOf("start", "stop", "close")) {
@@ -460,6 +545,8 @@ class DeskFleetBridge : Plugin() {
 
     @PluginMethod
     fun close(call: PluginCall) {
+        if (activeViewerId != bridgeId) return call.resolve()
+        activeViewerId = null
         runCatching { stopSession() }
             .fold({ call.resolve() }, { call.reject(it.message ?: "Failed to close native desktop") })
     }
@@ -551,19 +638,47 @@ class DeskFleetBridge : Plugin() {
     }
 
     override fun handleOnDestroy() {
+        liveBridges.remove(this)
         stopWirelessAdbListener?.invoke()
         stopWirelessAdbListener = null
         stopDaemonLogListener?.invoke()
         stopDaemonLogListener = null
         stopDaemonStateListener?.invoke()
         stopDaemonStateListener = null
-        Handler(Looper.getMainLooper()).post { speechInput?.dispose() }
+        Handler(Looper.getMainLooper()).post {
+            speechInput?.dispose()
+            (bridge?.webView as? DeskFleetWebView)?.apply {
+                selectionMenuConfig = SelectionMenuConfig.DISABLED
+                onSelectionMenuAction = null
+            }
+        }
         nativeFiles?.dispose()
-        stopSession()
-        runCatching { nativePortsCloseAll() }
+        if (activeViewerId == bridgeId) {
+            activeViewerId = null
+            stopSession()
+        }
+        if (liveBridges.isEmpty()) {
+            synchronized(portsLock) {
+                if (portsInitialized) {
+                    portsInitialized = false
+                    runCatching { nativePortsCloseAll() }
+                }
+            }
+            OutlineAudioCaptureService.stop(context)
+        } else {
+            for (peerId in ownedPortPeers) {
+                runCatching { nativePortsCall(JSONObject().put("op", "close").put("peerId", peerId).toString()) }
+            }
+        }
         portsExecutor.shutdown()
-        OutlineAudioCaptureService.stop(context)
         super.handleOnDestroy()
+    }
+
+    private object PortsEventRelay {
+        @Suppress("unused")
+        fun onPortsEvent(payload: String) {
+            for (b in liveBridges) b.onPortsEvent(payload)
+        }
     }
 
     companion object {
@@ -571,6 +686,16 @@ class DeskFleetBridge : Plugin() {
             // The viewer and NSH share one native library and one set of runtime globals.
             System.loadLibrary("nsh")
         }
+
+        private const val SESSION_WINDOW_CLASS = "ai.yetanother.deskfleet.SessionWindowActivity"
+        private const val EXTRA_SESSION_ID = "ai.yetanother.deskfleet.extra.SESSION_ID"
+        private const val EXTRA_TEAM_ID = "ai.yetanother.deskfleet.extra.TEAM_ID"
+        private const val EXTRA_MACHINE_ID = "ai.yetanother.deskfleet.extra.MACHINE_ID"
+        private const val EXTRA_AUTH_RELAYED = "ai.yetanother.deskfleet.extra.AUTH_RELAYED"
+        private val liveBridges = CopyOnWriteArraySet<DeskFleetBridge>()
+        private val portsLock = Any()
+        @Volatile private var portsInitialized = false
+        @Volatile private var activeViewerId: UUID? = null
 
         // Activity results and service start commands both run on the main thread.
         private var pendingOutlineStartCall: PluginCall? = null
@@ -588,11 +713,13 @@ class DeskFleetBridge : Plugin() {
         }
 
         internal fun onOutlineAudioSpectrum(sampleRate: Int, binsBase64: String) {
-            activeOutlinePlugin?.get()?.emitOutlineSpectrum(sampleRate, binsBase64)
+            if (liveBridges.isNotEmpty()) for (b in liveBridges) b.emitOutlineSpectrum(sampleRate, binsBase64)
+            else activeOutlinePlugin?.get()?.emitOutlineSpectrum(sampleRate, binsBase64)
         }
 
         internal fun onOutlineAudioStopped() {
-            activeOutlinePlugin?.get()?.emitOutlineStopped()
+            if (liveBridges.isNotEmpty()) for (b in liveBridges) b.emitOutlineStopped()
+            else activeOutlinePlugin?.get()?.emitOutlineStopped()
         }
 
         internal fun stopSession() {

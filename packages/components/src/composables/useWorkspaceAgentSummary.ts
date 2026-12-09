@@ -45,7 +45,6 @@ interface UnreadScopeIdentity {
 }
 
 function readPersistedStore(): Record<string, PersistedWorkspaceUnread> {
-  if (typeof window === "undefined") return {}
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY)
     if (!raw) return {}
@@ -59,7 +58,6 @@ function readPersistedStore(): Record<string, PersistedWorkspaceUnread> {
 }
 
 function writePersistedStore(records: Record<string, PersistedWorkspaceUnread>): void {
-  if (typeof window === "undefined") return
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(records))
   } catch {
@@ -88,7 +86,6 @@ function isValidArchiveState(value: unknown): value is SuperSessionArchiveState 
 }
 
 function readPersistedArchiveStore(): Record<string, Record<string, SuperSessionArchiveState>> {
-  if (typeof window === "undefined") return {}
   try {
     const raw = window.localStorage.getItem(ARCHIVE_STATES_STORAGE_KEY)
     if (!raw) return {}
@@ -102,7 +99,6 @@ function readPersistedArchiveStore(): Record<string, Record<string, SuperSession
 }
 
 function writePersistedArchiveStore(records: Record<string, Record<string, SuperSessionArchiveState>>): void {
-  if (typeof window === "undefined") return
   try {
     window.localStorage.setItem(ARCHIVE_STATES_STORAGE_KEY, JSON.stringify(records))
   } catch {
@@ -116,7 +112,6 @@ function mergePersistedArchiveStates(
 ): Record<string, SuperSessionArchiveState> {
   const merged: Record<string, SuperSessionArchiveState> = {}
   for (const [sessionId, next] of Object.entries(incoming)) {
-    if (!isValidArchiveState(next)) continue
     const prior = previous?.[sessionId]
     if (prior && isValidArchiveState(prior) && BigInt(prior.lastEventSeq) > BigInt(next.lastEventSeq)) {
       merged[sessionId] = prior
@@ -156,7 +151,7 @@ function toViewState(
   const lastRead = mergeSaMarkerRef(persisted?.lastRead, ws.lastRead)
   const readErrorKeys = mergeErrorKeys(persisted?.readErrorKeys, ws.readErrorKeys)
   const delegatedCompletedSeqs = mergeDelegatedSeqs(persisted?.delegatedCompletedSeqs, ws.delegatedCompletedSeqs)
-  const unread = isSaSummaryUnread(latestVisible, lastRead, ws.activeErrorKeys, readErrorKeys)
+  const unread = isSaSummaryUnread(latestVisible, lastRead)
   return {
     view: {
       workspaceId: ws.workspaceId,
@@ -167,6 +162,7 @@ function toViewState(
       saActive: ws.saActive,
       activeDelegatedSessionIds: [...ws.activeDelegatedSessionIds],
       delegatedCompletedSeqs,
+      ...(ws.workerSessionIds?.length ? { workerSessionIds: [...ws.workerSessionIds] } : {}),
     },
     nextPersisted: {
       ...(latestVisible ? { latestVisible } : {}),
@@ -189,6 +185,7 @@ export interface ObserveMachineOptions {
 export interface WorkspaceAgentSummaryStore {
   machineState(machineId: string): MachineSaSummaryRecord | undefined
   isDelegatedWorkerSuperseded(machineId: string, sessionId: string, lastCompletedSeq?: string): boolean
+  isWorkerSession(machineId: string, sessionId: string): boolean
   observeSnapshot(machineId: string, snapshot: SuperSnapshot): void
   markVisibleSeen(
     machineId: string,
@@ -238,7 +235,7 @@ export function createWorkspaceAgentSummary(options: {
       try {
         const parsed = JSON.parse(key) as [string, string, string, string, SuperWorkspaceId]
         const workspaceId = parsed[4]
-        const unread = isSaSummaryUnread(entry.latestVisible, entry.lastRead, entry.activeErrorKeys, entry.readErrorKeys)
+        const unread = isSaSummaryUnread(entry.latestVisible, entry.lastRead)
         hydrated[workspaceSummaryKey(workspaceId)] = {
           workspaceId,
           ...(entry.latestVisible ? { latestVisible: entry.latestVisible } : {}),
@@ -377,13 +374,13 @@ export function createWorkspaceAgentSummary(options: {
       ? {
           ...wsPrev,
           ...(nextLastRead ? { lastRead: nextLastRead } : {}),
-          unread: isSaSummaryUnread(latestVisible, nextLastRead, prev.activeErrorKeys, nextReadErrors),
+          unread: isSaSummaryUnread(latestVisible, nextLastRead),
         }
       : {
           workspaceId,
           ...(latestVisible ? { latestVisible } : {}),
           ...(nextLastRead ? { lastRead: nextLastRead } : {}),
-          unread: isSaSummaryUnread(latestVisible, nextLastRead, prev.activeErrorKeys, nextReadErrors),
+          unread: isSaSummaryUnread(latestVisible, nextLastRead),
           working: false,
           saActive: false,
           activeDelegatedSessionIds: [],
@@ -398,7 +395,7 @@ export function createWorkspaceAgentSummary(options: {
       },
     })
 
-    if ((markerAdvanced || errorsAdvanced) && api?.markRead && nextLastRead) {
+    if ((markerAdvanced || errorsAdvanced) && api && nextLastRead) {
       const scopeSnapshot = identityKey(identity)
       try {
         const updated = await api.markRead({
@@ -441,7 +438,7 @@ export function createWorkspaceAgentSummary(options: {
     const isCurrent = () => !disposed && workspaceMode.value && identityKey() === scopeKey && requestTokens.get(machineId) === token
 
     if (!opts.unopened) {
-      if (!opts.api?.summary) {
+      if (!opts.api) {
         if (isCurrent() && existing.status === "unknown") {
           machines.set(machineId, { ...existing, status: "ready", loadedAt: Date.now() })
         }
@@ -484,7 +481,7 @@ export function createWorkspaceAgentSummary(options: {
       && session.localMachineId.value === machine.id
       && enrollment?.teamId === machine.teamId
     const canQuerySa = !!host && (
-      isLocal ? !!host.localChannels : (machine.capabilities?.superAgent === true && (host.platform !== "web" || host.remoteWorkspaceAgent === true))
+      isLocal ? !!host.localChannels : (machine.capabilities.superAgent === true && (host.platform !== "web" || host.remoteWorkspaceAgent === true))
     )
 
     const saPromise = canQuerySa
@@ -492,12 +489,10 @@ export function createWorkspaceAgentSummary(options: {
           const remote = remoteMachineClient(host!, session.central, machine, { local: isLocal, rosterReady: true })
           const frontDesk = createWorkspaceAgentClient(remote.api.agent, () => true)
           try {
-            if (frontDesk.api.summary) {
-              saSummary = await frontDesk.api.summary({})
-              saOk = true
-            }
+            saSummary = await frontDesk.api.summary({})
+            saOk = true
           } catch {
-            // Host may not yet support summary RPC or transient failure.
+            // Transient connection failure; keep persisted unread state.
           } finally {
             frontDesk.close()
             remote.dispose()
@@ -625,6 +620,22 @@ export function createWorkspaceAgentSummary(options: {
     return false
   }
 
+  function isWorkerSession(machineId: string, sessionId: string): boolean {
+    if (!workspaceMode.value || !machineId || !sessionId) return false
+    const record = machineState(machineId)
+    if (!record) return false
+    for (const ws of Object.values(record.workspaces)) {
+      if (
+        ws.workerSessionIds?.includes(sessionId)
+        || ws.activeDelegatedSessionIds.includes(sessionId)
+        || Object.prototype.hasOwnProperty.call(ws.delegatedCompletedSeqs, sessionId)
+      ) {
+        return true
+      }
+    }
+    return false
+  }
+
   function resetScope(): void {
     requestTokens.clear()
     machines.clear()
@@ -643,6 +654,7 @@ export function createWorkspaceAgentSummary(options: {
   return {
     machineState,
     isDelegatedWorkerSuperseded,
+    isWorkerSession,
     observeSnapshot,
     markVisibleSeen,
     refreshMachine,

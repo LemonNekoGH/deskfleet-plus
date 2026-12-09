@@ -177,8 +177,12 @@ impl PushService {
             }
         }
         let users: Vec<_> = by_user.keys().copied().collect();
-        let Ok(targets) = store.team_push_targets(team_id, &users).await else {
-            return;
+        let targets = match store.team_push_targets(team_id, &users).await {
+            Ok(targets) => targets,
+            Err(error) => {
+                tracing::warn!(%error, team_id, "failed to load push targets");
+                return;
+            }
         };
         for target in targets {
             for event in &by_user[target.user_id.as_str()] {
@@ -194,9 +198,16 @@ impl PushService {
                     .await
                 {
                     if error.should_remove_device() {
-                        let _ = store
+                        if let Err(remove_error) = store
                             .remove_push_device_token(target.channel, &target.token)
-                            .await;
+                            .await
+                        {
+                            tracing::warn!(
+                                %remove_error,
+                                channel = target.channel.as_str(),
+                                "failed to remove stale push device token"
+                            );
+                        }
                         break;
                     }
                     tracing::warn!(%error, channel = target.channel.as_str(), "push delivery failed");
@@ -245,11 +256,12 @@ fn build_notification(
         (TaskNotificationKind::TaskNeedsInput, _) => ("Task needs input", "taskNeedsInput"),
     };
     let body = match (event.title.is_empty(), event.detail.as_deref()) {
+        (false, Some(detail)) if event.credential.is_some() => format!("{detail}\n{}", event.title),
         (false, Some(detail)) => format!("{}\n{detail}", event.title),
         (true, Some(detail)) => detail.to_owned(),
         _ => event.title.clone(),
     };
-    Notification::new(title, body)
+    let notification = Notification::new(title, body)
         .sound("default")
         .priority(Priority::High)
         .tag(format!(
@@ -259,7 +271,15 @@ fn build_notification(
         .data("kind", kind_key)
         .data("teamId", team_id)
         .data("machineId", machine_id)
-        .data("sessionId", &event.session_id)
+        .data("sessionId", &event.session_id);
+    if let Some(credential) = &event.credential {
+        notification
+            .data("program", &credential.program)
+            .data("operation", &credential.operation)
+            .data("promptSummary", &credential.prompt_summary)
+    } else {
+        notification
+    }
 }
 
 pub fn configure(config: &mut ServiceConfig) {
@@ -291,6 +311,39 @@ async fn delete_subscription(req: HttpRequest, s: web::Data<AppState>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_push_carries_the_displayed_operation_and_route() {
+        for operation in ["git push", "git fetch"] {
+            let event = SessionTaskNotification {
+                kind: TaskNotificationKind::TaskNeedsInput,
+                session_id: "session".into(),
+                title: "Deploy".into(),
+                user_ids: vec!["user".into()],
+                detail: Some(format!("ssh · {operation} · Enter passphrase")),
+                credential: Some(deskfleet_control_store::CredentialNotification {
+                    program: "ssh".into(),
+                    operation: operation.into(),
+                    prompt_summary: "Enter passphrase".into(),
+                }),
+            };
+            let push = build_notification("team", "machine", &event, "en-US");
+            assert_eq!(
+                push.body,
+                format!("ssh · {operation} · Enter passphrase\nDeploy")
+            );
+            for (key, value) in [
+                ("teamId", "team"),
+                ("machineId", "machine"),
+                ("sessionId", "session"),
+                ("program", "ssh"),
+                ("operation", operation),
+                ("promptSummary", "Enter passphrase"),
+            ] {
+                assert_eq!(push.data[key], value);
+            }
+        }
+    }
 
     #[test]
     fn apns_configs_are_optional_and_reject_partial_settings() {

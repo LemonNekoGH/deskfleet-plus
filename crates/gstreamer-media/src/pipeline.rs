@@ -10,6 +10,13 @@ use std::time::Duration;
 use crate::ffi::{self, Api};
 use crate::{Error, Result};
 
+#[cfg(target_os = "linux")]
+mod va;
+#[cfg(target_os = "linux")]
+pub use va::GpuFrame;
+#[cfg(target_os = "linux")]
+pub(crate) use va::VaInput;
+
 pub(crate) struct Object {
     pub ptr: NonNull<ffi::Object>,
     pub api: &'static Api,
@@ -31,6 +38,10 @@ pub(crate) struct Pipeline {
 
 impl Pipeline {
     pub fn new(description: &str) -> Result<Self> {
+        Self::with_setup(description, |_| {})
+    }
+
+    fn with_setup(description: &str, setup: impl FnOnce(&Object)) -> Result<Self> {
         let api = ffi::api()?;
         let text = CString::new(description)
             .map_err(|_| Error::Pipeline("invalid pipeline description".into()))?;
@@ -43,6 +54,7 @@ impl Pipeline {
             return Err(Error::Pipeline(api.take_error(error)));
         }
         let element = element.ok_or_else(|| Error::Pipeline("empty pipeline".into()))?;
+        setup(&element);
         let sink = Self::find(&element, c"frames")?;
         // SAFETY: element is a live pipeline; get_bus returns an owned reference.
         let bus = unsafe { (api.element_get_bus)(element.ptr.as_ptr()) };
@@ -179,14 +191,31 @@ impl Sample {
         // SAFETY: sample owns the buffer throughout size/extract.
         let size = unsafe { (self.api.buffer_get_size)(buffer.as_ptr()) };
         let mut bytes = vec![0; size];
-        // SAFETY: bytes has exactly size writable bytes; extract handles mapping.
+        self.extract(buffer, 0, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn extract(&self, buffer: NonNull<ffi::Buffer>, start: usize, out: &mut [u8]) -> Result<()> {
+        // SAFETY: The sample retains the buffer and out covers the writable range.
+        // GStreamer maps the source and returns the actual number of bytes copied.
         let copied = unsafe {
-            (self.api.buffer_extract)(buffer.as_ptr(), 0, bytes.as_mut_ptr().cast(), size)
+            (self.api.buffer_extract)(buffer.as_ptr(), start, out.as_mut_ptr().cast(), out.len())
         };
-        if copied != size {
+        if copied != out.len() {
             return Err(Error::Pipeline("cannot read sample memory".into()));
         }
-        Ok(bytes)
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn packed_pixels(&self, width: u32, height: u32) -> Result<Vec<u8>> {
+        let (offset, stride) = self.layout(width, height)?;
+        let buffer = self.buffer()?;
+        // SAFETY: The sample retains the buffer for every extraction.
+        let size = unsafe { (self.api.buffer_get_size)(buffer.as_ptr()) };
+        crate::pixels::read_packed_bgra(size, width, height, offset, stride, |start, out| {
+            self.extract(buffer, start, out)
+        })
     }
 
     pub fn timing(&self) -> Result<(u64, u64, bool)> {

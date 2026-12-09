@@ -184,7 +184,7 @@ fork-specific behavior:
 - **Mobile UI hooks & docs**:
   - `packages/client/src/{central,desktop-api,wireless-adb,ios-screen-share}.ts`
   - `packages/components/` (`AddMachineDialog.vue`, `LocalDaemonRecoveryDialog.vue`, `PreferencesSettings.vue`,
-    `WorktreeSettings.vue`, `SettingsView.vue`, `NewSessionView.vue`, `AndroidWirelessAdbSettings.vue`,
+    `WorktreeSettings.vue`, `SettingsView.vue`, `SessionView.vue`, `AndroidWirelessAdbSettings.vue`,
     `IosScreenShareSettings.vue`, `useLocalDaemonSettings.ts`, and `locales/*.json` keys)
   - `AGENTS.md` (keep the `DeskFleet Plus (Mobile Fork Scope)` section; accept upstream rules below),
     `THIRD_PARTY_NOTICES.md`, `docs/.vitepress/config.ts` (keep `DeskFleet Plus` sidebar links),

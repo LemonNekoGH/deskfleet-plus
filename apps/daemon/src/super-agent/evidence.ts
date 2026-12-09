@@ -3,10 +3,12 @@ import { open, opendir, realpath, stat } from "node:fs/promises"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { TextDecoder } from "node:util"
 import { isSubagentNotification } from "@deskfleet/protocol/agent-session-scope"
-import type { AgentEvent } from "@deskfleet/protocol/agent"
+import type { AgentEvent, AgentInput } from "@deskfleet/protocol/agent"
 
 export type SuperEvidenceRequest =
-  | { kind: "read" | "list" | "search"; workspaceId: string; rootIndex: number; path?: string; query?: string; line?: number }
+  | { kind: "read" | "list" | "search"; workspaceId: string; sessionId?: string; rootIndex: number; path?: string; query?: string; line?: number }
+  | { kind: "gitBranches"; workspaceId: string }
+  | { kind: "gitStatus"; sessionId: string; mode?: "uncommitted" | "base" }
   | { kind: "history"; sessionId: string; afterSeq?: string }
   | { kind: "report"; messageId: string; offset?: number }
   | { kind: "ticket"; ticketId: string }
@@ -16,6 +18,9 @@ export type SuperEvidenceRequest =
 export interface SuperEvidenceSources {
   /** Resolve from the authenticated registration's current catalog on every call. */
   listRoots: (workspaceId: string) => Promise<string[]>
+  listSessionRoots?: (sessionId: string) => Promise<string[]>
+  readGitBranches?: (workspaceId: string) => Promise<string>
+  readGitStatus?: (sessionId: string, mode?: "uncommitted" | "base") => Promise<string>
   readHistory?: (sessionId: string, afterSeq?: string) => Promise<string>
   readReport?: (messageId: string, offset: number) => Promise<string>
   readTicket?: (ticketId: string) => Promise<string>
@@ -128,7 +133,17 @@ export function createSuperEvidence(sources: SuperEvidenceSources): (request: Su
       if (!sources.readScheduleRuns) throw new Error("Schedule run history is unavailable")
       return (await sources.readScheduleRuns(request.scheduleId, request.limit, request.runId)).slice(0, maxExcerpt)
     }
-    const roots = await sources.listRoots(request.workspaceId)
+    if (request.kind === "gitBranches") {
+      if (!sources.readGitBranches) throw new Error("Git branch information is unavailable")
+      return (await sources.readGitBranches(request.workspaceId)).slice(0, maxExcerpt)
+    }
+    if (request.kind === "gitStatus") {
+      if (!sources.readGitStatus) throw new Error("Git status information is unavailable")
+      return (await sources.readGitStatus(request.sessionId, request.mode)).slice(0, maxExcerpt)
+    }
+    const roots = request.sessionId
+      ? await (sources.listSessionRoots ? sources.listSessionRoots(request.sessionId) : Promise.reject(new Error("Session worktree roots unavailable")))
+      : await sources.listRoots(request.workspaceId)
     if (!Number.isSafeInteger(request.rootIndex) || request.rootIndex < 0 || !roots[request.rootIndex]) throw new Error("Unknown workspace directory")
     const root = await realpath(roots[request.rootIndex]!)
     const name = request.path ?? "."
@@ -156,9 +171,10 @@ export function superHistoryExcerpt(events: readonly AgentEvent[]): string {
   const rows: { seq: string; endSeq: string; role: string; text: string; turnId?: string }[] = []
   const seenInputs = new Set<string>()
   for (const event of events) {
-    if (event.kind === "input" && "content" in event.payload && Array.isArray(event.payload.content)) {
-      const text = event.payload.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n")
-      const id = event.inputId ?? event.payload.id ?? event.seq
+    if (event.kind === "input") {
+      const input = event.payload as AgentInput
+      const text = input.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n")
+      const id = event.inputId ?? input.id ?? event.seq
       if (text && !seenInputs.has(id)) rows.push({ seq: event.seq, endSeq: event.seq, role: "user", text })
       seenInputs.add(id)
     }

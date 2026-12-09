@@ -1,5 +1,6 @@
 //! Control/signaling and transport never wait for the window's presentation queue.
 
+use std::sync::Arc;
 #[cfg(any(
     target_os = "linux",
     target_os = "windows",
@@ -8,7 +9,6 @@
     target_os = "ios"
 ))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 #[cfg(any(
     target_os = "linux",
     target_os = "windows",
@@ -23,9 +23,9 @@ use deskfleet_native::rtc::{Peer, PeerConfig, PeerEvent, PeerState, VideoCodec, 
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
+use crate::frame::FrameStore;
 use crate::input_queue;
 use crate::protocol::{self, Candidate, Command};
-use crate::queue::FrameQueue;
 #[cfg(any(
     target_os = "linux",
     target_os = "windows",
@@ -46,7 +46,7 @@ use crate::{Error, Frame, WindowEvent, WindowNotifier};
 #[path = "decode_input.rs"]
 mod decode_input;
 
-pub(crate) type Frames = Arc<Mutex<FrameQueue<Frame>>>;
+pub(crate) type Frames = Arc<FrameStore>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PeerExit {
@@ -86,6 +86,8 @@ pub(crate) async fn run_peer(
             ice_servers,
             relay_only,
             mut control,
+            audio,
+            audio_muted,
             codec,
             width,
             height,
@@ -104,7 +106,7 @@ pub(crate) async fn run_peer(
         let peer = Arc::new(
             Peer::new_video_receiver(PeerConfig {
                 video: Some(codec),
-                audio: false,
+                audio,
                 relay_only,
                 ice_servers: ice_servers.into_iter().map(Into::into).collect(),
             })
@@ -126,6 +128,17 @@ pub(crate) async fn run_peer(
             let receiver = peer.take_video_receiver()?;
             let decode_proxy = proxy.clone();
             let (decode_stop, mut decode_shutdown) = watch::channel(false);
+            let mute = Arc::new(std::sync::atomic::AtomicBool::new(audio_muted));
+            let playback = if audio {
+                let receiver = peer.take_audio_receiver()?;
+                let mute = Arc::clone(&mute);
+                let shutdown = decode_stop.subscribe();
+                Some(tokio::spawn(async move {
+                    if let Err(error) = crate::audio::receive(receiver, mute, shutdown).await {
+                        tracing::warn!(%error, "native viewer audio stopped");
+                    }
+                }))
+            } else { None };
             let (video_ready_tx, video_ready_rx) = watch::channel(false);
             let (connected_tx, connected_rx) = watch::channel(false);
             let decode = tokio::spawn(async move {
@@ -193,14 +206,17 @@ pub(crate) async fn run_peer(
                                     crate::input_wire::send(&peer, &InputEvent::ReleaseAll).await?;
                                 }
                                 control = false;
-                                let message = configuration.request(enabled)?;
+                                let message = configuration.request(enabled, audio)?;
                                 if input_open {
                                     peer.send_text("deskfleet-input", &message).await?;
                                 } else {
                                     deferred_configuration = Some(message);
                                 }
                             },
-                            Some(Command::Ui { state }) => crate::session_manager::ui(&proxy, state),
+                            Some(Command::Ui { state }) => {
+                                mute.store(state.audio_muted, std::sync::atomic::Ordering::Relaxed);
+                                crate::session_manager::ui(&proxy, state);
+                            },
                             Some(Command::Clipboard { text }) => {
                                 if control && input_open && input_ready && !input_paused && !text.is_empty() && text.len() <= deskfleet_input::MAX_CLIPBOARD_BYTES {
                                     crate::input_wire::send(&peer, &InputEvent::Clipboard { text }).await?;
@@ -241,7 +257,7 @@ pub(crate) async fn run_peer(
                             } else { break; }
                         },
                         _ = tokio::time::sleep_until(configuration.deadline()), if configuration.pending() => {
-                            configuration.timeout()?;
+                            configuration.fail("Desktop settings update timed out")?;
                             deferred_configuration = None;
                             control = false;
                         },
@@ -272,11 +288,16 @@ pub(crate) async fn run_peer(
                                     peer.send_text("deskfleet-input", &message).await?;
                                 }
                             },
-                            Some(PeerEvent::DataChannelClosed { label }) if control && label == "deskfleet-input" => {
+                            Some(PeerEvent::DataChannelClosed { label }) if label == "deskfleet-input" => {
                                 input_open = false;
-                                return Err("desktop input channel closed".into());
+                                input_ready = false;
+                                if control {
+                                    return Err("desktop input channel closed".into());
+                                }
+                                deferred_configuration = None;
+                                configuration.fail("Desktop input channel closed")?;
                             },
-                            Some(PeerEvent::Data { label, data, is_string }) if label == "deskfleet-input" => {
+                            Some(PeerEvent::Data { label, data, is_string }) if input_open && label == "deskfleet-input" => {
                                 use crate::input_reply::Reply;
                                 match crate::input_reply::parse(&data, is_string)? {
                                     Reply::Ready => {
@@ -349,6 +370,7 @@ pub(crate) async fn run_peer(
             }
             let closed = peer.close().await;
             let decoded = decode.await;
+            if let Some(playback) = playback { playback.await?; }
             loop_result?;
             closed?;
             decoded??;
@@ -394,10 +416,16 @@ enum ActiveDecoder {
     target_os = "ios"
 ))]
 impl ActiveDecoder {
-    fn open(payload_type: u8, codec: VideoCodec, width: u32, height: u32) -> Result<Self, Error> {
+    fn open(
+        payload_type: u8,
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        frames: &Frames,
+    ) -> Result<Self, Error> {
         if codec == VideoCodec::PyroWave {
             return Ok(Self::PyroWave(
-                crate::pyrowave_decoder::PyroWaveRtpDecoder::new(payload_type)?,
+                crate::pyrowave_decoder::PyroWaveRtpDecoder::new(payload_type, Arc::clone(frames))?,
             ));
         }
         #[cfg(not(any(target_os = "windows", target_os = "android")))]
@@ -449,7 +477,7 @@ impl ActiveDecoder {
                     Ok(decoder.next_frame(timeout)?.map(|frame| Frame {
                         width: frame.width,
                         height: frame.height,
-                        pixels: frame.pixels,
+                        pixels: crate::FramePixels::Rgba(frame.pixels),
                         ready_at: Instant::now(),
                     }))
                 }
@@ -507,8 +535,13 @@ async fn receive(
         let Ok(first_batch) = incoming.recv_blocking() else {
             return Ok(());
         };
-        let mut decoder =
-            ActiveDecoder::open(first_batch.first.payload_type, codec, width, height)?;
+        let mut decoder = ActiveDecoder::open(
+            first_batch.first.payload_type,
+            codec,
+            width,
+            height,
+            &decoded_frames,
+        )?;
         let mut pending = first_batch.into_packets().peekable();
         let mut announced = false;
         while !stop.load(Ordering::Acquire) {
@@ -550,16 +583,9 @@ async fn receive(
                     Ordering::Relaxed,
                 );
                 let notify = {
-                    let mut queue = decoded_frames
-                        .lock()
-                        .map_err(|_| "decoded queue poisoned")?;
+                    let mut queue = decoded_frames.lock();
                     let was_empty = queue.is_empty();
-                    queue.push(Frame {
-                        width: frame.width,
-                        height: frame.height,
-                        pixels: frame.pixels,
-                        ready_at: Instant::now(),
-                    });
+                    queue.push(frame);
                     was_empty
                 };
                 if notify && proxy.send_event(WindowEvent::FrameReady).is_err() {
@@ -579,7 +605,7 @@ async fn receive(
     let mut meter = Meter::new(Instant::now());
     let mut keyframe_requests = 0;
     // The frame queue outlives each peer; skipped frames are per peer.
-    let skipped_base = frames.lock().map_or(0, |queue| queue.dropped);
+    let skipped_base = frames.lock().dropped;
     stream_stats::publish(Default::default());
     let mut completed = None;
     let result: Result<(), Error> = async {
@@ -598,6 +624,7 @@ async fn receive(
                     None => break,
                 },
                 _ = keyframe_poll.tick() => {
+                    if packets.flush_expired(Instant::now()).is_err() { break; }
                     if keyframe.swap(false, Ordering::AcqRel) {
                         keyframe_requests += 1;
                         receiver.request_keyframe().await?;
@@ -608,7 +635,7 @@ async fn receive(
                     let totals = DecodeTotals {
                         decoded: decoded.load(Ordering::Relaxed),
                         size: ((size >> 32) as u32, size as u32),
-                        skipped: frames.lock().map_or(0, |queue| queue.dropped.saturating_sub(skipped_base)),
+                        skipped: frames.lock().dropped.saturating_sub(skipped_base),
                         keyframe_requests,
                     };
                     stream_stats::publish(meter.sample(Instant::now(), totals));

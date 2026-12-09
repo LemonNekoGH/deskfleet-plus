@@ -8,6 +8,7 @@ import { router } from "../router/index.ts"
 import { usePlatformClient } from "../composables/usePlatformClient.ts"
 import { createHiddenWorkspaces } from "../composables/useHiddenWorkspaces.ts"
 import { createSidebarFilter } from "../composables/useSidebarFilter.ts"
+import { createSidebarFolders } from "../composables/useSidebarFolders.ts"
 import { createSidebarOrder } from "../composables/useSidebarOrder.ts"
 import { createSidebarPanel, panelForRouteName } from "../composables/useSidebarPanel.ts"
 import type { PreviewDescriptor, PreviewSource } from "../services/preview.ts"
@@ -17,21 +18,32 @@ export interface ResourceWindowItem {
   title?: string
   source?: PreviewSource
 }
+export interface WebPreviewWindowItem {
+  url: string
+  sessionId?: string
+}
 export type SessionWindowRequest =
-  | { id: number; kind: "preview"; item: PreviewDescriptor }
-  | { id: number; kind: "resource"; item: ResourceWindowItem }
+  | { id: number; kind: "preview"; item: PreviewDescriptor; reuseExisting?: boolean }
+  | { id: number; kind: "resource"; item: ResourceWindowItem; reuseExisting?: boolean }
+  | { id: number; kind: "webPreview"; item: WebPreviewWindowItem }
+export type ContentSessionWindowRequest = Extract<SessionWindowRequest, { kind: "preview" | "resource" }>
 type NewSessionWindowRequest =
-  | { kind: "preview"; item: PreviewDescriptor }
-  | { kind: "resource"; item: ResourceWindowItem }
+  | { kind: "preview"; item: PreviewDescriptor; reuseExisting?: boolean }
+  | { kind: "resource"; item: ResourceWindowItem; reuseExisting?: boolean }
+  | { kind: "webPreview"; item: WebPreviewWindowItem }
 
 let nextWindowRequestId = 1
 
 export const useLayoutStore = defineStore("layout", () => {
   const sidebarOrder = markRaw(createSidebarOrder())
   const hiddenWorkspaces = markRaw(createHiddenWorkspaces())
+  const sidebarFolders = markRaw(createSidebarFolders())
+  const platformClient = usePlatformClient()
   const standaloneSession = ref(
-    (typeof window !== "undefined" && parseSessionWindowHash(window.location.hash) !== undefined)
-      || router.currentRoute.value.query.window === "session",
+    !platformClient.mobile && (
+      parseSessionWindowHash(window.location.hash) !== undefined
+      || router.currentRoute.value.query.window === "session"
+    ),
   )
   // Per-device preferences; they fall back to the defaults when storage is unavailable.
   const desktopSidebarOpen = useLocalStorage("deskfleet.sidebar-open", true)
@@ -40,7 +52,9 @@ export const useLayoutStore = defineStore("layout", () => {
   const compactPanel = ref<"sidebar" | "details" | null>(null)
   const detailsOpenRequest = ref(0)
   const sessionWindowRequest = shallowRef<SessionWindowRequest>()
-  const sessionWindowsAvailable = computed(() => router.currentRoute.value.name === "session")
+  const sessionWindowsAvailable = computed(() =>
+    router.currentRoute.value.name === "session" || router.currentRoute.value.name === "workspace-agent",
+  )
   const sidebarOpen = computed({
     get: () => standaloneSession.value ? false : compact.value ? compactPanel.value === "sidebar" : desktopSidebarOpen.value,
     set: value => {
@@ -58,9 +72,6 @@ export const useLayoutStore = defineStore("layout", () => {
   const conversationPath = usePlatformClient().target ? ref("/") : useLocalStorage("deskfleet.conversation-path", "/")
   /** The execution context a new Session uses; the last choice is remembered. */
   const sessionContext = useLocalStorage<AgentSessionContext>("deskfleet.session-context", "directory")
-  /** The Session terminal panel below the conversation. */
-  const terminalPanelOpen = useLocalStorage("deskfleet.terminal-panel-open", false)
-  const terminalPanelHeight = useLocalStorage("deskfleet.terminal-panel-height", 280)
   /** Non-persistent filter shared in local-only mode when MachineRuntimes is absent. */
   const sidebarFilter = markRaw(createSidebarFilter())
   /** Active sidebar panel in local-only mode when MachineRuntimes is absent. */
@@ -79,10 +90,14 @@ export const useLayoutStore = defineStore("layout", () => {
   }
   function requestSessionWindow(request: NewSessionWindowRequest): boolean {
     if (!sessionWindowsAvailable.value) return false
-    const routeSessionId = router.currentRoute.value.params.sessionId
-    const sourceSessionId = request.item.source?.sessionId
-      ?? (request.kind === "resource" ? request.item.request.sessionId : undefined)
-    if (sourceSessionId && sourceSessionId !== routeSessionId) return false
+    const current = router.currentRoute.value
+    const routeSessionId = current.name === "session" ? current.params.sessionId : undefined
+    const sourceSessionId = request.kind === "webPreview"
+      ? request.item.sessionId
+      : request.item.source?.sessionId
+        ?? (request.kind === "resource" ? request.item.request.sessionId : undefined)
+    if (routeSessionId && sourceSessionId && sourceSessionId !== routeSessionId) return false
+    if (current.name === "workspace-agent" && request.kind === "webPreview") return false
     sessionWindowRequest.value = { id: nextWindowRequestId++, ...request } as SessionWindowRequest
     return true
   }
@@ -99,11 +114,10 @@ export const useLayoutStore = defineStore("layout", () => {
     sessionWindowRequest,
     conversationPath,
     sessionContext,
-    terminalPanelOpen,
-    terminalPanelHeight,
     sidebarFilter,
     sidebarOrder,
     hiddenWorkspaces,
+    sidebarFolders,
     sidebarPanel,
     toggleSidebar,
     toggleDetails,

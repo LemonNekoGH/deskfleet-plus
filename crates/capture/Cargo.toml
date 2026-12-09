@@ -53,11 +53,30 @@ objc2-screen-capture-kit = { workspace = true, features = [
 [dependencies]
 tracing = { workspace = true }
 
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+parking_lot.workspace = true
+
+[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dev-dependencies]
+parking_lot.workspace = true
+
 [target.'cfg(target_os = "windows")'.dependencies]
 deskfleet-windows-desktop.workspace = true
-windows = { workspace = true }
+windows = { workspace = true, features = [
+    "Devices_Display_Core",
+    "Foundation_Numerics",
+    "Graphics",
+    "Win32_Media_Audio",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WinRT_Display",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libloading.workspace = true
 deskfleet-linux-desktop.workspace = true
 deskfleet-x11.workspace = true
 deskfleet-gstreamer-media.workspace = true

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { useWorkspaceAgentMode } from "./services/workspace-agent-navigation.ts"
+import { usesWorkspaceNavigation, useWorkspaceAgentMode } from "./services/workspace-agent-navigation.ts"
 import { usePlatformClient } from "./composables/usePlatformClient.ts"
 import { provideNavigationMotion } from "./composables/useNavigationMotion.ts"
 import { useAccountSession } from "./composables/useAccountSession.ts"
@@ -7,14 +7,12 @@ import { useSessionLabel } from "./composables/useSessionLabel.ts"
 
 import { storeToRefs } from "pinia"
 import { useEventListener, useTitle, whenever } from "@vueuse/core"
-import { onBeforeUnmount, onMounted } from "vue"
+import { computed, onBeforeUnmount, onMounted, watch } from "vue"
 import { useI18n } from "vue-i18n"
-import { useRoute } from "vue-router"
-import AppMainWindow from "./components/chrome/AppMainWindow.vue"
+import { RouterView, useRoute, useRouter } from "vue-router"
 import BottomSheet from "./components/common/BottomSheet.vue"
-import MobileWindowManager from "./components/chrome/MobileWindowManager.vue"
-import WindowManager from "./components/chrome/WindowManager.vue"
 import AppSidebar from "./components/sidebar/AppSidebar.vue"
+import SessionWorkspaceView from "./views/SessionWorkspaceView.vue"
 import { useLayoutStore } from "./stores/layout.ts"
 import { listenPreviewWindowMessages, locatePreviewInMainView, usePreviewActions } from "./stores/previews.ts"
 import { useFleetStore } from "./stores/fleet.ts"
@@ -29,19 +27,38 @@ const layout = useLayoutStore()
 const { compact, sidebarOpen, standaloneSession } = storeToRefs(layout)
 const { t } = useI18n()
 const route = useRoute()
+const router = useRouter()
 provideNavigationMotion()
 const fleet = useFleetStore()
 const terminals = useTerminalsStore()
 const agents = useAgentSessionsStore()
 const providers = useProvidersStore()
 const account = useAccountSession()
+const workspaceAgentSurface = computed(() =>
+  route.name === "workspace-agent" && usesWorkspaceNavigation(platformClient, !!account),
+)
+const activeWorkspaceId = computed(() =>
+  workspaceAgentSurface.value && typeof route.params.workspaceId === "string" && route.params.workspaceId
+    ? route.params.workspaceId
+    : undefined,
+)
+const sessionSurface = computed(() =>
+  route.name === "session" || route.name === "new-session" || workspaceAgentSurface.value,
+)
+const activeSessionId = computed(() => route.name === "session" ? String(route.params.sessionId) : undefined)
+watch(() => route.name === "workspace-agent" && !usesWorkspaceNavigation(platformClient, !!account), invalid => {
+  if (invalid) void router.replace({ name: "new-session" })
+})
 const sessionLabel = useSessionLabel()
 const defaultTitle = () => account?.site.value?.siteName ?? "DeskFleet"
 useTitle(() => {
   if (workspaceMode.value && platformClient.superAgent && (!route.query.team || route.query.team === account?.teamId.value)
     && (!route.query.machine || route.query.machine === fleet.targetId)) {
-    if (route.name === "new-session") return t("superAgent.defaultWorkspace")
-    if (route.name === "workspace-agent") return fleet.findWorkspace(String(route.params.workspaceId))?.workspace.name ?? defaultTitle()
+    if (route.name === "workspace-agent") {
+      return activeWorkspaceId.value
+        ? (fleet.findWorkspace(activeWorkspaceId.value)?.workspace.name ?? defaultTitle())
+        : t("superAgent.defaultWorkspace")
+    }
   }
   if (route.name !== "session") return defaultTitle()
   const sessionId = String(route.params.sessionId)
@@ -78,9 +95,13 @@ onBeforeUnmount(() => {
 <template>
   <div class="flex h-full overflow-clip">
     <AppSidebar v-if="sidebarOpen && !compact && !route.meta.fullWindow" />
-    <WindowManager v-if="!compact && route.name === 'session'" :key="String(route.params.sessionId)" :session-id="String(route.params.sessionId)" />
-    <MobileWindowManager v-else-if="compact && route.name === 'session'" :key="`mobile:${route.params.sessionId}`" :session-id="String(route.params.sessionId)" />
-    <AppMainWindow v-else />
+    <SessionWorkspaceView
+      v-if="sessionSurface"
+      :session-id="activeSessionId"
+      :workspace-agent="workspaceAgentSurface"
+      :workspace-id="activeWorkspaceId"
+    />
+    <main v-else class="relative flex h-full min-h-0 min-w-0 flex-1 flex-col bg-ui-canvas"><RouterView /></main>
     <BottomSheet v-if="compact && !route.meta.fullWindow && !standaloneSession" :open="sidebarOpen" :title="t(workspaceMode && platformClient.remoteWorkspaceAgent ? 'superAgent.machineNav.machines' : 'catalog.workspaces')" background="sidebar" @close="layout.closeCompactPanel()">
       <AppSidebar />
     </BottomSheet>

@@ -21,6 +21,8 @@ import type { NativeDesktopApi } from "./native-desktop.ts"
 import type { NetworkDiagnosticsApi } from "./network-diagnostics.ts"
 import type { OutlineAudioApi } from "./outline-audio.ts"
 import type { ApplicationApi } from "./application.ts"
+import type { SelectionMenuApi } from "./selection-menu.ts"
+import type { SessionWindowTarget } from "./session-window.ts"
 import type { SpeechApi } from "./speech.ts"
 import type { IosScreenShareApi } from "./ios-screen-share.ts"
 import type { LocalDaemonControlApi } from "./local-agent.ts"
@@ -44,25 +46,14 @@ export interface SuperFeedbackHandle {
   initial: SuperFeedbackSubscribeResult
   unsubscribe(): Promise<void>
 }
-export type SuperAgentApi = Omit<SuperAgentActions, "stop" | "archiveTicket" | "archiveFollowUpRun" | "linkMessage" | "createTicket" | "followUpAuth" | "followUpSources" | "followUpUpdateSource" | "followUpRuns" | "feedbackSubscribe" | "feedbackUnsubscribe" | "feedbackProcess" | "summary" | "markRead"> & {
-  archiveTicket?: SuperAgentActions["archiveTicket"]
-  archiveFollowUpRun?: SuperAgentActions["archiveFollowUpRun"]
-  linkMessage?: SuperAgentActions["linkMessage"]
-  createTicket?: SuperAgentActions["createTicket"]
-  stop?: SuperAgentActions["stop"]
-  history?: (params: SuperHistoryRequest) => Promise<SuperHistory>
-  followUpAuth?: SuperAgentActions["followUpAuth"]
-  followUpSources?: SuperAgentActions["followUpSources"]
-  followUpUpdateSource?: SuperAgentActions["followUpUpdateSource"]
-  followUpRuns?: SuperAgentActions["followUpRuns"]
-  subscribeFeedback?: (
+export type SuperAgentApi = Omit<SuperAgentActions, "feedbackSubscribe" | "feedbackUnsubscribe"> & {
+  history: (params: SuperHistoryRequest) => Promise<SuperHistory>
+  subscribeFeedback: (
     params: SuperFeedbackSubscribeParams,
     onEvent: (push: SuperFeedbackPush) => void,
     onDisconnect?: () => void,
   ) => Promise<SuperFeedbackHandle>
-  feedbackProcess?: (params: SuperFeedbackProcessParams) => Promise<SuperFeedbackProcessResult>
-  summary?: SuperAgentActions["summary"]
-  markRead?: SuperAgentActions["markRead"]
+  feedbackProcess: (params: SuperFeedbackProcessParams) => Promise<SuperFeedbackProcessResult>
 }
 
 /** The host platform adapter configured for the shared application. */
@@ -96,9 +87,11 @@ export interface DeskfleetDesktopApi {
   networkDiagnostics?: NetworkDiagnosticsApi
   outlineAudio?: OutlineAudioApi
   application?: ApplicationApi
+  selectionMenu?: SelectionMenuApi
   speech?: SpeechApi
   haptic?: (kind: "activate" | "tick") => void
   openExternal?: (url: string) => Promise<void>
+  openSessionWindow?: (target: SessionWindowTarget) => Promise<void> | void
   onOpenNotificationSession?: (listener: (target: { teamId: string; machineId: string; sessionId: string }) => void) => () => void
   initialError?: string
   target?: { id: string; teamId?: string; local: boolean; lastSeen?: string }

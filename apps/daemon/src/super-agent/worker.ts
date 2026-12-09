@@ -51,7 +51,11 @@ export async function deliverSuperIntent(ctx: DispatchContext): Promise<void> {
     const actor = await ctx.authorize(operation.actor)
     const workspace = await ctx.workspace()
     if (ctx.suspended?.() || ctx.current()?.stop || ctx.current()?.phase === "withdrawn") return
-    await ctx.checkpoint({ phase: "working", workspaceId: workspace.id, context: operation.context || workspace.context })
+    const effectiveContext = operation.context || workspace.context
+    if (operation.baseBranch && effectiveContext !== "worktree") {
+      throw new Error("baseBranch requires a Git worktree workspace")
+    }
+    await ctx.checkpoint({ phase: "working", workspaceId: workspace.id, context: effectiveContext })
     let sessionId = operation.sessionId
     if (!sessionId) {
       if (operation.operation !== "submit") throw new Error("No worker session to interrupt")
@@ -86,12 +90,14 @@ export async function deliverSuperIntent(ctx: DispatchContext): Promise<void> {
             selection = { ...selection, mode: config.modes.currentValue }
           }
         }
+        const effectiveContext = operation.context || workspace.context
         snapshot = await workers.handle("_deskfleet/session/create", {
           operationId: operation.createId, workspaceId: workspace.id, provider: operation.provider,
           ...selection,
           ...(readOnly && { readOnly: true }),
           ...(explicitYolo !== undefined ? { yolo: explicitYolo } : {}),
-          title: operation.prompt.split("\n")[0]!.slice(0, 100), context: operation.context || workspace.context,
+          ...(effectiveContext === "worktree" && operation.baseBranch ? { baseBranch: operation.baseBranch } : {}),
+          title: operation.prompt.split("\n")[0]!.slice(0, 100), context: effectiveContext,
         }, actor) as AgentSnapshot
       }
       if (snapshot.session.workspaceId !== workspace.id) throw new Error("Worker is outside the ticket workspace")
@@ -510,7 +516,7 @@ export function projectSuperEvents(
     const info = correlation(event)
     if (info.parent && info.turnId && ticket.sessionId && (event.kind === "acp" || event.kind === "permission" || event.kind === "elicitation")) {
       ticket.updatedAt = event.createdAt
-      const turnState = ensureTurnOutput(ticket.turnOutput, ticket.output, info.turnId, event.seq, event.createdAt)
+      const turnState = ensureTurnOutput(ticket.turnOutput, info.turnId, event.seq, event.createdAt)
       ticket.turnOutput = turnState
       const hasRequestAck = !!info.sourceMessageId && (room.feedbackItems ?? []).some(item =>
         item.kind === "ack" && item.sourceMessageId === info.sourceMessageId && item.revision === info.revision)
@@ -592,10 +598,8 @@ export function projectSuperEvents(
         ticket.status = turn.state === "completed" ? undefined : turn.state === "cancelled" ? "stopped" : "blocked"
         if (ticket.status === "stopped" && room.pendingQuestion?.ticketId === ticket.id) room.pendingQuestion = undefined
         const turnState = ticket.turnOutput?.turnId === turn.id ? ticket.turnOutput : undefined
-        const legacyText = ticket.output?.turnId === turn.id ? ticket.output.text : ""
         const finalized = finalizeWorkerTurnOutput({
           state: turnState,
-          legacyText,
           turn,
           ticketId: ticket.id,
           sessionId: ticket.sessionId ?? "",
@@ -627,7 +631,6 @@ export function projectSuperEvents(
         if (finalized.unboundedOutcome) result.unboundedOutcome = true
         if (turn.state === "cancelled") result.stopState = "stopped"
         ticket.lastDeliveredSeq = event.seq
-        ticket.output = undefined
         ticket.turnOutput = undefined
       }
     }

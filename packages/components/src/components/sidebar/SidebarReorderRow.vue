@@ -11,7 +11,8 @@ const props = withDefaults(defineProps<{
   group: string
   id: string
   items: readonly { id: string }[]
-}>(), { as: "div" })
+  disabled?: boolean
+}>(), { as: "div", disabled: false })
 defineSlots<{ default: (props: { source: SourceAttrs }) => unknown }>()
 
 const { drag, move } = useSidebarOrder()
@@ -95,7 +96,7 @@ function keydown(event: KeyboardEvent): void {
   }
 }
 
-const source = computed<SourceAttrs>(() => props.items.length < 2 ? { draggable: false } : {
+const source = computed<SourceAttrs>(() => props.disabled || props.items.length < 2 ? { draggable: false } : {
   draggable: true,
   "data-sidebar-reorder-source": "",
   "aria-keyshortcuts": "Alt+ArrowUp Alt+ArrowDown",
@@ -108,30 +109,14 @@ const source = computed<SourceAttrs>(() => props.items.length < 2 ? { draggable:
 <template>
   <component
     :is="as"
-    class="sidebar-reorder-row relative"
-    :data-sidebar-reorder-group="group"
-    :data-sidebar-reorder-id="id"
-    :data-sidebar-reorder-edge="edge"
-    @dragover="dragOver"
-    @dragleave="dragLeave"
-    @drop="drop"
+    class="relative data-[sidebar-reorder-edge]:after:pointer-events-none data-[sidebar-reorder-edge]:after:absolute data-[sidebar-reorder-edge]:after:inset-x-0 data-[sidebar-reorder-edge]:after:z-1 data-[sidebar-reorder-edge]:after:h-0.5 data-[sidebar-reorder-edge]:after:rounded-[1px] data-[sidebar-reorder-edge]:after:bg-ui-accent data-[sidebar-reorder-edge]:after:content-[''] data-[sidebar-reorder-edge=after]:after:-bottom-px data-[sidebar-reorder-edge=before]:after:-top-px"
+    :data-sidebar-reorder-group="disabled ? undefined : group"
+    :data-sidebar-reorder-id="disabled ? undefined : id"
+    :data-sidebar-reorder-edge="disabled ? undefined : edge"
+    @dragover="!disabled && dragOver($event)"
+    @dragleave="!disabled && dragLeave($event)"
+    @drop="!disabled && drop($event)"
   >
     <slot :source="source" />
   </component>
 </template>
-
-<style scoped>
-.sidebar-reorder-row[data-sidebar-reorder-edge]::after {
-  content: "";
-  position: absolute;
-  z-index: 1;
-  inset-inline: 0;
-  height: 2px;
-  border-radius: 1px;
-  background: var(--ui-color-accent);
-  pointer-events: none;
-}
-
-.sidebar-reorder-row[data-sidebar-reorder-edge="before"]::after { top: -1px; }
-.sidebar-reorder-row[data-sidebar-reorder-edge="after"]::after { bottom: -1px; }
-</style>

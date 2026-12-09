@@ -450,7 +450,7 @@ test("WP2: ACP coordinator separates commentary from JSON decision and never lea
             })
             await client.onUpdate({
               sessionId: "s-acp",
-              update: { sessionUpdate: "agent_message_chunk", messageId: "a1", content: { type: "text", text: "I will check this." }, _meta: { deskfleet: { publicPurpose: "ack" } } } as never,
+              update: { sessionUpdate: "agent_message_chunk", messageId: "a1", content: { type: "text", text: "I will check this." }, _meta: { deskfleet: { purpose: "ack" } } } as never,
             })
             await client.onUpdate({
               sessionId: "s-acp",
@@ -852,7 +852,7 @@ test("P1-5: independent manual Worker turn never leaks progress or reports into 
   }, { turnId: manualTurn.id })
   f.emit(s1, "acp", {
     sessionId: f.sessions.get(s1)!.session.providerSessionId!,
-    update: { sessionUpdate: "agent_message_chunk", messageId: "manual-ms", content: { type: "text", text: "Manual milestone" }, _meta: { deskfleet: { publicPurpose: "milestone" } } } as never,
+    update: { sessionUpdate: "agent_message_chunk", messageId: "manual-ms", content: { type: "text", text: "Manual milestone" }, _meta: { deskfleet: { purpose: "milestone" } } } as never,
   }, { turnId: manualTurn.id })
   f.emitPreview({
     sessionId: s1, streamId: "stream-manual", baseSeq: "100", offset: 0,
@@ -2043,8 +2043,10 @@ test("P1-27: mid-turn steered follow-up ('核对账单') on the same Worker excl
       }, { turnId: turn.id }),
     ],
   })
-  const snapAfterStockTool = await h.journal.read(sessionId)
-  await until(() => BigInt(h.store.get("alice")!.rooms.find(r => r.workspaceId === h.ws)!.tickets[0]!.lastEventSeq ?? "0") >= BigInt(snapAfterStockTool.session.lastEventSeq), "stock tool replayed")
+  await until(async () => {
+    const process = await service.handle("_deskfleet/super-agent/feedbackProcess", { workspaceId: h.ws, sourceMessageId: "req-stock-27" }, actor)
+    return process.items.some(item => item.activityKind === "tool" && item.text === "先前的库存盘点")
+  }, "stock tool visible on the original request")
 
   // 2. While turn-1 is STILL running, user appends Request 2 ("核对账单") -> delivered via steer into THE SAME turn!
   await service.handle("_deskfleet/super-agent/send", { workspaceId: h.ws, messageId: "req-bill-27", text: "核对账单" }, actor)

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { vSpring, vSpringHover } from "../../directives/spring.ts"
+import { useDropZone } from "../../composables/useDropZone.ts"
 import { usePlatformClient } from "../../composables/usePlatformClient.ts"
 import { useScrollFade } from "../../composables/useScrollFade.ts"
 import UiButton from "../common/UiButton.vue"
@@ -9,8 +10,8 @@ import ConfirmDialog from "../common/ConfirmDialog.vue"
 import FilePickerDialog from "../common/FilePickerDialog.vue"
 import FolderPickerDialog from "../common/FolderPickerDialog.vue"
 import UiCheckbox from "../common/UiCheckbox.vue"
-import { ArrowUp, ChevronDown, CircleAlert, CircleDot, CornerDownRight, File, FileText, Folder, FolderOpen, GitBranch, GitPullRequest, HardDrive, Laptop, MessageCircle, MessageSquare, Mic, Monitor, Plus, RotateCw, Sparkles, Square, Unplug, Upload, X, Zap } from "@lucide/vue"
-import { useConfirmDialog, useEventListener, useTextareaAutosize } from "@vueuse/core"
+import { ArrowUp, ChevronDown, ChevronUp, CircleAlert, CircleDot, CornerDownRight, File, FileText, Folder, FolderOpen, GitBranch, GitPullRequest, HardDrive, Laptop, MessageCircle, MessageSquare, Mic, Monitor, Plus, RotateCw, Sparkles, Square, Unplug, Upload, X, Zap } from "@lucide/vue"
+import { useConfirmDialog, useTextareaAutosize } from "@vueuse/core"
 import { computed, onBeforeUnmount, reactive, ref, useId, useTemplateRef, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { RouterLink } from "vue-router"
@@ -19,6 +20,7 @@ import type { GitPreparationSnapshot } from "@deskfleet/protocol/git"
 import type { FileEntry } from "@deskfleet/client/files"
 import { useAccountSession } from "../../composables/useAccountSession.ts"
 import { useFileTarget } from "../../composables/useFileTarget.ts"
+import { hoveredCommentId, isCommentActive, locateCommentOrigin } from "../../composables/useInlineComments.ts"
 import { useSessionGit } from "../../composables/useSessionGit.ts"
 import {
   attachmentsFromFiles,
@@ -53,6 +55,7 @@ import { recordSentMessageOrigin } from "../../services/message-sent-transition.
 import { useDictationPreference } from "../../composables/useDictationPreference.ts"
 import { useRunningSendBehavior } from "../../composables/useRunningSendBehavior.ts"
 import { useComposerDictation } from "./useComposerDictation.ts"
+import { isPrivateAgentWorkspace, useWorkspaceAgentMode } from "../../services/workspace-agent-navigation.ts"
 
 const client = usePlatformClient()
 const configurationLoading = ref(false)
@@ -156,11 +159,13 @@ function selectMachine(machineId: unknown): void {
   account?.selectMachine(machineId)
   emit("selectMachine", machineId)
 }
+const workspaceMode = useWorkspaceAgentMode()
 const availableWorkspaces = computed(() => {
   const workspace = props.location?.workspace
-  const workspaces = props.location?.machine.workspaces.length
+  const raw = props.location?.machine.workspaces.length
     ? props.location.machine.workspaces
     : fleet.machines.find(machine => machine.id === props.location?.machine.id)?.workspaces ?? []
+  const workspaces = workspaceMode.value ? raw.filter(item => !isPrivateAgentWorkspace(item)) : raw
   if (!workspace) return workspaces
   return workspaces.some(item => item.id === workspace.id) ? workspaces : [workspace, ...workspaces]
 })
@@ -282,30 +287,19 @@ watch([
     baseBranch.value = undefined
   }
 }, { immediate: true })
-const dragDepth = ref(0)
-const isOverDropZone = computed(() => dragDepth.value > 0)
-useEventListener(dropZoneRef, ["dragenter", "dragover", "dragleave", "drop"], event => {
-  // Leave Dockview's move-only tab drags to the window manager.
-  const transfer = event.dataTransfer
-  if (!transfer) return
-  const github = !props.hosted && transfer.types.includes(githubItemDragType)
-  if (!github && !transfer.types.includes("Files")) return
-
-  event.preventDefault()
-  transfer.dropEffect = "copy"
-  if (event.type === "dragenter") dragDepth.value += 1
-  else if (event.type === "dragleave") dragDepth.value = Math.max(0, dragDepth.value - 1)
-  else if (event.type === "drop") {
-    dragDepth.value = 0
-    if (props.disabled || props.submitting) return
-    if (github) {
+const isGithubDrag = (transfer: DataTransfer) => !props.hosted && transfer.types.includes(githubItemDragType)
+const { isOverDropZone } = useDropZone(dropZoneRef, {
+  disabled: () => !!(props.disabled || props.submitting),
+  accept: transfer => isGithubDrag(transfer) || transfer.types.includes("Files"),
+  onDrop: transfer => {
+    if (isGithubDrag(transfer)) {
       const identity = fleet.catalogIdentity
       const workspaceId = props.location?.workspace?.id
       if (!identity || !workspaceId) return
       const item = readGithubItemDrag(transfer, { ...identity, workspaceId })
       if (item) attachments.value = withGithubReference(attachments.value, item)
     } else if (transfer.files.length) void addFiles(transfer.files)
-  }
+  },
 })
 
 const attachmentPreviewUrls = reactive(new Map<string, string>())
@@ -360,6 +354,7 @@ function itemPreview(item: ComposerAttachment): PreviewDescriptor | undefined {
 }
 
 function itemThumbnailSrc(item: ComposerAttachment): string | undefined {
+  if (item.kind === "pasted_text" && item.previewImage) return `data:${item.previewImage.mimeType};base64,${item.previewImage.data}`
   const preview = itemPreview(item)
   if (preview?.kind === "image") return preview.content
   return undefined
@@ -411,7 +406,16 @@ function retryUpload(item: ComposerAttachment): void {
   retryAttachmentUpload({ item, target: fileTarget.value, sessionId: sessionId.value, filesApi: filesApi.value })
 }
 
+const expandedIds = reactive(new Set<string>())
+const toggleExpanded = (id: string) => { if (!expandedIds.delete(id)) expandedIds.add(id) }
+const isCommentChip = (item: ComposerAttachment) => item.kind === "pasted_text" && Boolean(item.comment)
+const regionBadgeIndex = (item: ComposerAttachment) =>
+  item.kind === "pasted_text" && item.comment?.kind === "region"
+    ? attachments.value.filter(a => a.kind === "pasted_text" && a.comment?.kind === "region" && a.comment.targetKey === item.comment!.targetKey).findIndex(a => a.id === item.id) + 1
+    : 0
 function removeAttachment(id: string): void {
+  if (hoveredCommentId.value === id) hoveredCommentId.value = null
+  expandedIds.delete(id)
   cancelAttachmentUpload(id)
   removeAttachmentPreviewUrl(id)
   attachments.value = attachments.value.filter(item => item.id !== id)
@@ -428,6 +432,7 @@ function attachmentLabel(item: ComposerAttachment): string {
   return item.kind === "pasted_text" ? (item.label ?? t("composer.pastedText")) : item.name
 }
 function previewAttachment(item: ComposerAttachment): void {
+  if (locateCommentOrigin(sessionId.value ?? props.hosted?.sessionId, item, layout)) return
   const preview = itemPreview(item)
   if (preview) void focusPreview(preview)
 }
@@ -476,8 +481,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="session-composer mx-auto flex w-full max-w-3xl shrink-0 flex-col gap-2 px-6 pb-[calc(1.25rem+var(--safe-area-bottom,0px))]">
-    <div v-if="location" class="composer-context flex min-h-9 min-w-0 items-center gap-2.5 squircle-xl border border-ui-border bg-ui-surface px-3 py-0.5 text-[13px] text-ui-text-muted" role="group" :aria-label="t('composer.context')">
+  <div class="@container/session-composer mx-auto flex w-full max-w-3xl shrink-0 flex-col gap-2 px-6 pb-[calc(1.25rem+var(--safe-area-bottom,0px))]">
+    <div v-if="location" class="flex min-h-9 min-w-0 items-center gap-2.5 squircle-xl border border-ui-border bg-ui-surface px-3 py-0.5 text-[13px] text-ui-text-muted @max-[36rem]/session-composer:h-auto @max-[36rem]/session-composer:min-h-9 @max-[36rem]/session-composer:flex-wrap @max-[36rem]/session-composer:gap-y-1 @max-[36rem]/session-composer:py-1 @max-[36rem]/session-composer:[&>[aria-hidden=true]]:hidden @max-[36rem]/session-composer:[&>:is([data-composer-context],[data-composer-branch])]:max-w-full @max-[36rem]/session-composer:[&>:is([data-composer-context],[data-composer-branch])]:shrink-0" role="group" :aria-label="t('composer.context')">
       <UiDropdownMenu v-if="showTarget" :label="t('composer.machineChoice', { machine: location.machine.name })" :menu-label="t('composer.machine')"
         :title="location.machine.local ? t('machine.local') : undefined" :disabled="preparing || submitting" side="top" menu-class="max-h-64 w-64" scrollable
         trigger-class="-mx-1 inline-flex min-h-7 min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-0.5 text-ui-text ui-motion hover:bg-ui-hover"
@@ -582,11 +587,15 @@ onBeforeUnmount(() => {
         <li
           v-for="item in attachments"
           :key="item.id"
+          :data-attachment-id="item.id"
+          :data-comment-active="isCommentChip(item) && isCommentActive(item.id) ? 'true' : undefined"
           :data-preview="itemPreview(item) ? item.id : undefined"
           :data-preview-content="itemPreview(item)?.content"
-          class="ui-pop-in inline-flex max-w-full items-center gap-2 rounded-lg border bg-ui-canvas px-2.5 py-1.5 text-xs"
-          :class="attachmentUpload(item)?.status === 'error' ? 'border-ui-danger/50' : 'border-ui-border'"
+          class="ui-pop-in squircle-md inline-flex flex-wrap items-center gap-2 overflow-hidden border bg-ui-canvas px-2.5 py-1.5 text-xs ui-motion has-[button:focus-visible]:border-ui-focus"
+          :class="[item.kind === 'pasted_text' && expandedIds.has(item.id) ? 'w-full' : 'max-w-full', attachmentUpload(item)?.status === 'error' ? 'border-ui-danger/50' : isCommentChip(item) && isCommentActive(item.id) ? 'border-ui-accent bg-ui-accent/10' : 'border-ui-border']"
           :data-attachment-kind="item.kind"
+          @pointerenter="isCommentChip(item) && (hoveredCommentId = item.id)"
+          @pointerleave="hoveredCommentId === item.id && (hoveredCommentId = null)"
         >
           <span
             v-if="attachmentUpload(item)?.status === 'uploading'"
@@ -625,20 +634,27 @@ onBeforeUnmount(() => {
             v-else-if="itemThumbnailSrc(item)"
             :src="itemThumbnailSrc(item)"
             :alt="attachmentLabel(item)"
-            class="h-6 w-6 shrink-0 cursor-zoom-in rounded object-cover"
+            class="squircle-sm h-6 w-6 shrink-0 cursor-pointer object-cover"
             @click="previewAttachment(item)"
           />
           <component :is="item.item.kind === 'issue' ? CircleDot : GitPullRequest" v-else-if="item.kind === 'github'" :size="14" class="shrink-0 text-ui-text-muted" aria-hidden="true" />
           <FileText v-else-if="item.kind === 'pasted_text' || (item.kind === 'stored_workspace' && item.attachmentType === 'resource')" :size="14" class="shrink-0 text-ui-text-muted" aria-hidden="true" />
           <File v-else :size="14" class="shrink-0 text-ui-text-muted" :class="itemPreview(item) && 'cursor-zoom-in'" aria-hidden="true" @click="previewAttachment(item)" />
-          <span
-            class="min-w-0 truncate font-medium text-ui-text"
-            :class="itemPreview(item) && 'cursor-zoom-in hover:underline'"
+          <component
+            :is="isCommentChip(item) ? 'button' : 'span'"
+            :type="isCommentChip(item) ? 'button' : undefined"
+            :data-comment-locate="isCommentChip(item) ? '' : undefined"
+            class="min-w-0 flex-1 truncate border-0 bg-transparent p-0 text-left font-medium text-ui-text outline-none"
+            :class="isCommentChip(item) ? 'cursor-pointer hover:underline' : itemPreview(item) && 'cursor-zoom-in hover:underline'"
             :title="item.kind === 'machine_file' ? item.path : attachmentUpload(item)?.error || attachmentLabel(item)"
             @click="previewAttachment(item)"
-          >{{ attachmentLabel(item) }}</span>
-          <span v-if="item.kind === 'pasted_text'" class="shrink-0 rounded bg-ui-badge px-1.5 py-0.5 text-[11px] text-ui-text-muted">{{ t("composer.pastedTextLines", item.lines) }}</span>
+          >{{ attachmentLabel(item) }}</component>
+          <span v-if="item.kind === 'pasted_text' && item.comment?.kind === 'region'" data-comment-region-badge class="shrink-0 rounded bg-ui-accent/15 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-ui-accent">#{{ regionBadgeIndex(item) }}</span>
+          <span v-else-if="item.kind === 'pasted_text'" class="shrink-0 rounded bg-ui-badge px-1.5 py-0.5 text-[11px] text-ui-text-muted">{{ t("composer.pastedTextLines", item.lines) }}</span>
           <span v-else-if="item.kind !== 'github' && item.kind !== 'stored_workspace' && item.size !== undefined" class="shrink-0 text-[11px] tabular-nums text-ui-text-muted">{{ fileSize(item.size) }}</span>
+          <button v-if="item.kind === 'pasted_text'" type="button" data-attachment-expand class="inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded text-ui-text-muted outline-none ui-motion hover:bg-ui-hover hover:text-ui-text" :aria-expanded="expandedIds.has(item.id)" :aria-label="t(expandedIds.has(item.id) ? 'agent.collapseText' : 'agent.expandText')" :title="t(expandedIds.has(item.id) ? 'agent.collapseText' : 'agent.expandText')" @click="toggleExpanded(item.id)">
+            <component :is="expandedIds.has(item.id) ? ChevronUp : ChevronDown" :size="12" aria-hidden="true" />
+          </button>
           <button
             v-if="attachmentUpload(item)?.status === 'error'"
             type="button"
@@ -651,9 +667,10 @@ onBeforeUnmount(() => {
           >
             <RotateCw :size="12" aria-hidden="true" />
           </button>
-          <button type="button" class="inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded text-ui-text-muted ui-motion hover:bg-ui-hover hover:text-ui-text" :aria-label="t('composer.removeAttachment', { name: attachmentLabel(item) })" :disabled="disabled || submitting" @click="removeAttachment(item.id)">
+          <button type="button" class="inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded text-ui-text-muted outline-none ui-motion hover:bg-ui-hover hover:text-ui-text" :aria-label="t('composer.removeAttachment', { name: attachmentLabel(item) })" :disabled="disabled || submitting" @click="removeAttachment(item.id)">
             <X :size="12" aria-hidden="true" />
           </button>
+          <pre v-if="item.kind === 'pasted_text' && expandedIds.has(item.id)" data-attachment-payload-text class="-mx-2.5 -mb-1.5 mt-0.5 max-h-40 w-[calc(100%+1.25rem)] overflow-auto border-t border-ui-border bg-ui-surface/70 p-2.5 font-mono text-xs leading-5 text-ui-text-muted select-text whitespace-pre-wrap">{{ item.text }}</pre>
         </li>
       </ul>
       <ul v-if="mentions.length" class="m-0 flex list-none flex-wrap gap-2 px-3 pt-3 pb-0" :aria-label="t('composer.completions.references')" data-composer-mentions>
@@ -734,18 +751,10 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.session-composer { container: session-composer / inline-size; }
-
 /* Send springs forward when it becomes available; its arrow nudges up on hover. */
 .composer-send:enabled { animation: composer-send-ready var(--ui-duration-slow) var(--ui-ease-spring); }
 @keyframes composer-send-ready {
   from { scale: 0.8; }
-}
-
-@container (max-width: 36rem) {
-  .composer-context { height: auto; min-height: 2.25rem; flex-wrap: wrap; row-gap: 0.25rem; padding-block: 0.25rem; }
-  .composer-context > [aria-hidden="true"] { display: none; }
-  .composer-context > :is([data-composer-context], [data-composer-branch]) { max-width: 100%; flex-shrink: 0; }
 }
 
 @property --deskfleet-composer-beam-angle {

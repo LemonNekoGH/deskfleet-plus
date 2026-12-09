@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 use webrtc::data_channel::DataChannel;
 use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::peer_connection::{
@@ -15,9 +15,11 @@ use super::{IceCandidate, PeerEvent, PeerState, channels, lan, ports};
 pub(super) struct Handler {
     pub(super) channels: channels::Channels,
     pub(super) events: broadcast::Sender<PeerEvent>,
+    pub(super) data_permits: Arc<Semaphore>,
     pub(super) keyframe: Arc<AtomicBool>,
     pub(super) has_video: bool,
-    pub(super) incoming_video: Option<super::receive::IncomingVideo>,
+    pub(super) incoming_video: Option<super::receive::IncomingTrack>,
+    pub(super) incoming_audio: Option<super::receive::IncomingTrack>,
     pub(super) ports: ports::Forwarding,
     pub(super) pc_slot: lan::PeerConnectionSlot,
     pub(super) closed: tokio::sync::watch::Receiver<bool>,
@@ -26,9 +28,12 @@ pub(super) struct Handler {
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for Handler {
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
-        if let Some(incoming) = &self.incoming_video
-            && track.kind().await == RtpCodecKind::Video
-        {
+        let incoming = match track.kind().await {
+            RtpCodecKind::Video => self.incoming_video.as_ref(),
+            RtpCodecKind::Audio => self.incoming_audio.as_ref(),
+            _ => None,
+        };
+        if let Some(incoming) = incoming {
             incoming.accept(track);
         }
     }
@@ -84,7 +89,15 @@ impl PeerConnectionEventHandler for Handler {
                 );
                 Ok(())
             }
-            Ok(_) => channels::register(Arc::clone(&channel), &self.channels, &self.events).await,
+            Ok(_) => {
+                channels::register(
+                    Arc::clone(&channel),
+                    &self.channels,
+                    &self.events,
+                    Arc::clone(&self.data_permits),
+                )
+                .await
+            }
             Err(error) => Err(error.into()),
         };
         if let Err(error) = result {

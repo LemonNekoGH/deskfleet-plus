@@ -34,8 +34,18 @@ use deskfleet_protocol::{HealthResponse, control::ControlMessage};
 use error::Result;
 
 pub(crate) fn initialize_tls_provider() {
-    // Keep outbound clients on ring; an already installed process provider takes precedence.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // An embedding application can install its own provider before starting the server.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+#[test]
+fn outbound_tls_prefers_hybrid_key_exchange() {
+    initialize_tls_provider();
+    let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+    assert_eq!(
+        provider.kx_groups[0].name(),
+        rustls::NamedGroup::X25519MLKEM768
+    );
 }
 
 pub struct AppState {
@@ -72,9 +82,7 @@ impl AppState {
         let auth = auth::AuthService::new(config.auth.clone())?;
         let billing =
             billing::BillingService::new(config.billing.clone(), config.auth.web_url.clone())?;
-        let push_config = push::PushConfig::from_env()
-            .map_err(|error| error::ApiError::bad(error.to_string()))?;
-        let push = push::PushService::new(push_config).await?;
+        let push = push::PushService::new(config.push.clone()).await?;
         let super_agent_rollout = cloud_agent::Rollout::new(
             config.billing.statsig_server_key.as_deref(),
             config.billing.statsig_environment.as_deref(),

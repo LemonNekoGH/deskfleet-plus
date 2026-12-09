@@ -33,10 +33,11 @@ minimumReleaseAgeExclude:
   - '@intlify/unplugin-vue-i18n@11.2.8'
   - '@lucide/vue@1.62.0'
   - '@proj-airi/cap-vite@0.15.1'
+  - '@moeru/eventa@1.0.4'
 
 overrides:
   # The docs render the same Vue components as the desktop and Web clients.
-  'vitepress>vue': '3.6.0-rc.16'
+  'vitepress>vue': '3.6.0-rc.17'
 
 # Exact pins require a Renovate npm disable rule (manual rebase). `@*` keys
 # survive Renovate version bumps; pnpm still fails the install if the patch no

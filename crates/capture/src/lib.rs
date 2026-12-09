@@ -26,8 +26,22 @@ pub use scale::FrameScaler;
 pub use surface::NativeSurface;
 pub use types::{CaptureConfig, Display};
 
+#[cfg(target_os = "linux")]
+pub use linux::system_audio_supported as linux_audio_supported;
+
 #[cfg(target_os = "windows")]
 pub use windows::create_d3d11_device as create_d3d11_device_for_display;
+#[cfg(target_os = "windows")]
+pub use windows::windows_audio_supported;
+
+/// One admitted video sample from the selected Windows output.
+#[cfg(target_os = "windows")]
+pub struct DisplayTick {
+    /// A new desktop image, or `None` to reuse it for a refresh or requested keyframe.
+    pub frame: Option<Frame>,
+    /// Monotonic stream time of the observed refresh or admitted fallback sample.
+    pub timestamp_ns: u64,
+}
 
 /// Check screen recording access without prompting or starting capture.
 ///
@@ -69,6 +83,20 @@ pub struct CaptureStream {
 }
 
 impl CaptureStream {
+    /// Whether this Wayland stream currently returns NV12 VA surfaces.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn is_va_capture(&self) -> bool {
+        self.inner.is_va_capture()
+    }
+
+    /// Reopen this stream's authorized Wayland source as BGRA after a VA failure.
+    /// Returns whether capture switched from VA surfaces to BGRA pixels.
+    #[cfg(target_os = "linux")]
+    pub fn fallback_to_bgra(&mut self) -> Result<bool, CaptureError> {
+        self.inner.fallback_to_bgra()
+    }
+
     /// Start capturing frames.
     pub fn start(&self) -> Result<(), CaptureError> {
         self.inner.start()
@@ -102,6 +130,18 @@ impl CaptureStream {
     /// within the frame-period timeout.
     pub fn poll_frame(&self) -> Result<Option<Frame>, CaptureError> {
         self.inner.poll_frame()
+    }
+
+    /// Poll for a vertical blank on the duplicated output, or a changed image
+    /// if no refresh signal is available. `request_cached_frame` also admits a
+    /// rate-limited keyframe on an idle output without a signal. Each wait is bounded.
+    /// Use only in synchronous capture mode, before calling `start()`.
+    #[cfg(target_os = "windows")]
+    pub fn poll_display_tick(
+        &self,
+        request_cached_frame: bool,
+    ) -> Result<Option<DisplayTick>, CaptureError> {
+        self.inner.poll_display_tick(request_cached_frame)
     }
 
     /// Changes when Windows loses access to its desktop or rebinds after a
@@ -163,6 +203,18 @@ pub fn create_capture_stream(
 ) -> Result<CaptureStream, CaptureError> {
     config.validate(display)?;
     let inner = backend::PlatformStream::new(display, config)?;
+    Ok(CaptureStream { inner })
+}
+
+/// Prefer GPU NV12 surfaces on Wayland for an encoder that accepts VA input.
+/// X11 and Wayland sources without a working VA pipeline deliver BGRA.
+#[cfg(target_os = "linux")]
+pub fn create_capture_stream_for_va(
+    display: &Display,
+    config: &CaptureConfig,
+) -> Result<CaptureStream, CaptureError> {
+    config.validate(display)?;
+    let inner = backend::PlatformStream::open(display, config, true)?;
     Ok(CaptureStream { inner })
 }
 
@@ -352,6 +404,11 @@ mod tests {
     #[test]
     #[ignore = "requires a logged-in graphical session and screen recording permission"]
     fn nv12_capture_delivers_biplanar_yuv_surfaces() {
+        use objc2_core_foundation::CFString;
+        use objc2_core_video::{
+            kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrixKey,
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        };
         use std::time::{Duration, Instant};
 
         let Some(display) = require_display() else {
@@ -397,6 +454,24 @@ mod tests {
             frame.width
         );
         let surface = frame.surface().as_io_surface_ref();
+        assert_eq!(
+            surface.pixel_format(),
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        );
+        // SAFETY: CoreVideo owns the constant keys and the last argument is an optional out pointer.
+        #[allow(unsafe_code)]
+        unsafe {
+            if let Some(matrix) = frame
+                .surface()
+                .as_pixel_buffer_ref()
+                .attachment(kCVImageBufferYCbCrMatrixKey, std::ptr::null_mut())
+            {
+                assert_eq!(
+                    matrix.downcast_ref::<CFString>(),
+                    Some(kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+                );
+            }
+        }
         assert_eq!(
             surface.plane_count(),
             2,

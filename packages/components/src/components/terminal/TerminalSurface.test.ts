@@ -47,6 +47,7 @@ class FakeImageAddon {
 
 class FakeTerminal {
   element: HTMLElement | undefined
+  textarea: HTMLTextAreaElement | undefined
   options: Record<string, unknown>
   cols = 100
   rows = 30
@@ -62,10 +63,15 @@ class FakeTerminal {
   onData = vi.fn((listener: typeof this.input) => { this.input = listener; return this.subscription })
   onResize = vi.fn((listener: typeof this.resized) => { this.resized = listener; return this.subscription })
   onTitleChange = vi.fn((listener: typeof this.titled) => { this.titled = listener; return this.subscription })
-  open = vi.fn((element: HTMLElement) => { this.element = element })
+  open = vi.fn((element: HTMLElement) => {
+    this.element = element
+    const textarea = document.createElement("textarea")
+    element.appendChild(textarea)
+    this.textarea = textarea
+  })
   refresh = vi.fn()
   write = vi.fn()
-  focus = vi.fn()
+  focus = vi.fn(() => { this.textarea?.focus() })
   reset = vi.fn()
   dispose = vi.fn()
   loadAddon = vi.fn()
@@ -545,7 +551,7 @@ test("opens the plain-text selection overlay on touch long-press, cancels on dra
 test("skips refocusing the terminal when closing the selection overlay on coarse-pointer touch devices", async () => {
   vi.useFakeTimers()
   const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
-    matches: query === "(pointer: coarse)",
+    matches: query === "(any-pointer: coarse)",
     media: query,
     onchange: null,
     addEventListener: vi.fn(),
@@ -556,17 +562,23 @@ test("skips refocusing the terminal when closing the selection overlay on coarse
   }) as unknown as MediaQueryList)
   try {
     const wrapper = mount(TerminalSurface, {
-      props: { tools: true, interactive: true },
+      attachTo: document.body,
+      props: { tools: true, writable: true, interactive: false },
       global: {
         plugins: [i18n],
         stubs: { TerminalToolbar: defineComponent({
-          props: { textSelectOpen: Boolean },
+          props: { textSelectOpen: Boolean, writable: Boolean, interactive: Boolean },
           emits: ["toggleTextSelect"],
           setup(_props, { expose }) { expose({ openSearch: vi.fn(), reset: vi.fn(), searchOpen: ref(false) }); return () => null },
         }) },
       },
     })
     const terminal = terminals.at(-1)!
+    expect(terminal.options.disableStdin).toBe(false)
+    expect(terminal.options.cursorBlink).toBe(false)
+    await wrapper.setProps({ interactive: true })
+    expect(terminal.options.cursorBlink).toBe(true)
+    expect(terminal.focus).not.toHaveBeenCalled()
     const host = wrapper.get("[data-terminal-container]").element.parentElement!
 
     host.dispatchEvent(new PointerEvent("pointerdown", { pointerType: "touch", pointerId: 1, clientX: 20, clientY: 20 }))
@@ -580,9 +592,73 @@ test("skips refocusing the terminal when closing the selection overlay on coarse
     expect(wrapper.find("[data-terminal-text-overlay]").exists()).toBe(false)
     expect(terminal.focus).not.toHaveBeenCalled()
 
+    // A stationary touch tap when the hidden textarea is already activeElement (soft keyboard closed)
+    // blurs and refocuses the textarea synchronously inside the click gesture to wake the IME.
+    terminal.textarea!.focus()
+    expect(document.activeElement).toBe(terminal.textarea)
+    const blurSpy = vi.spyOn(terminal.textarea!, "blur")
+    terminal.focus.mockClear()
+    host.dispatchEvent(new PointerEvent("pointerdown", { pointerType: "touch", pointerId: 2, clientX: 24, clientY: 24 }))
+    host.dispatchEvent(new PointerEvent("pointerup", { pointerType: "touch", pointerId: 2, clientX: 24, clientY: 24 }))
+    await host.dispatchEvent(new MouseEvent("click", { bubbles: true }))
+    expect(blurSpy).toHaveBeenCalledOnce()
+    expect(terminal.focus).toHaveBeenCalledOnce()
+    expect(document.activeElement).toBe(terminal.textarea)
+
     wrapper.unmount()
   } finally {
     matchMedia.mockRestore()
     vi.useRealTimers()
+  }
+})
+
+test("lets native paste handle Ctrl+V on Windows and Ctrl+Shift+V on Windows/Linux without blocking ^V on macOS/Linux", () => {
+  const platformSpy = vi.spyOn(navigator, "platform", "get")
+  const userAgentSpy = vi.spyOn(navigator, "userAgent", "get")
+  const touchPointsSpy = vi.spyOn(navigator, "maxTouchPoints", "get").mockReturnValue(0)
+  const modifierStateSpy = vi.spyOn(KeyboardEvent.prototype, "getModifierState").mockReturnValue(false)
+  const mountFor = (platform: string, userAgent: string) => {
+    platformSpy.mockReturnValue(platform)
+    userAgentSpy.mockReturnValue(userAgent)
+    const wrapper = mount(TerminalSurface)
+    const terminal = terminals.at(-1)!
+    const handle = terminal.attachCustomKeyEventHandler.mock.calls[0]![0] as (event: KeyboardEvent) => boolean
+    return { wrapper, handle }
+  }
+
+  try {
+    const win = mountFor("Win32", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+    for (const init of [
+      { type: "keydown", key: "v", ctrlKey: true },
+      { type: "keydown", key: "V", ctrlKey: true },
+      { type: "keypress", key: "v", ctrlKey: true },
+      { type: "keyup", key: "v", ctrlKey: true },
+      { type: "keydown", key: "V", ctrlKey: true, shiftKey: true },
+    ] as const) {
+      const event = new KeyboardEvent(init.type, { ...init, cancelable: true })
+      expect(win.handle(event)).toBe(false)
+      expect(event.defaultPrevented).toBe(false)
+    }
+    expect(win.handle(new KeyboardEvent("keydown", { key: "v", ctrlKey: true, altKey: true }))).toBe(true)
+    expect(win.handle(new KeyboardEvent("keydown", { key: "v", ctrlKey: true, metaKey: true }))).toBe(true)
+    win.wrapper.unmount()
+
+    const linux = mountFor("Linux x86_64", "Mozilla/5.0 (X11; Linux x86_64)")
+    const linuxShiftPaste = new KeyboardEvent("keydown", { key: "V", ctrlKey: true, shiftKey: true, cancelable: true })
+    expect(linux.handle(linuxShiftPaste)).toBe(false)
+    expect(linuxShiftPaste.defaultPrevented).toBe(false)
+    expect(linux.handle(new KeyboardEvent("keydown", { key: "v", ctrlKey: true }))).toBe(true)
+    linux.wrapper.unmount()
+
+    const mac = mountFor("MacIntel", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)")
+    expect(mac.handle(new KeyboardEvent("keydown", { key: "v", ctrlKey: true }))).toBe(true)
+    expect(mac.handle(new KeyboardEvent("keydown", { key: "V", ctrlKey: true, shiftKey: true }))).toBe(true)
+    expect(mac.handle(new KeyboardEvent("keydown", { key: "v", metaKey: true }))).toBe(true)
+    mac.wrapper.unmount()
+  } finally {
+    platformSpy.mockRestore()
+    userAgentSpy.mockRestore()
+    touchPointsSpy.mockRestore()
+    modifierStateSpy.mockRestore()
   }
 })

@@ -1,5 +1,8 @@
 use super::*;
 
+mod turn_relay;
+mod weak_network;
+
 #[tokio::test]
 async fn video_receiver_negotiates_receives_and_requests_refresh_without_a_sending_track() {
     use rtc::shared::marshal::Unmarshal;
@@ -110,20 +113,60 @@ async fn video_receiver_shutdown_cancels_waiting_for_the_first_track() {
 }
 
 #[tokio::test]
-async fn video_receiver_requires_video_and_rejects_unsupported_audio() {
+async fn video_receiver_requires_video() {
     assert!(matches!(
         Peer::new_video_receiver(PeerConfig::default()).await,
         Err(PeerError::VideoReceive(_))
     ));
-    assert!(matches!(
-        Peer::new_video_receiver(PeerConfig {
-            video: Some(VideoCodec::H264),
-            audio: true,
-            ..Default::default()
-        })
-        .await,
-        Err(PeerError::VideoReceive(_))
-    ));
+}
+
+#[tokio::test]
+async fn negotiated_audio_reaches_receive_only_native_viewer() {
+    let config = PeerConfig {
+        video: Some(VideoCodec::H264),
+        audio: true,
+        ..Default::default()
+    };
+    let viewer = Peer::new_video_receiver(config.clone()).await.unwrap();
+    let sender = Peer::new(config).await.unwrap();
+    assert!(!viewer.has_audio()); // No sending audio track on the native viewer.
+    let mut audio = viewer.take_audio_receiver().unwrap();
+    assert!(viewer.take_audio_receiver().is_err());
+    connect(&viewer, &sender).await;
+    let silence = Bytes::from_static(&[0xf8, 0xff, 0xfe]);
+    let duration = Duration::from_millis(20);
+    sender
+        .write_audio_at(silence.clone(), duration, Some(0))
+        .await
+        .unwrap();
+    let packet = tokio::time::timeout(Duration::from_secs(5), audio.next_packet())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(packet.payload, silence);
+    let first_timestamp = packet.header.timestamp;
+    sender.set_audio_enabled(false).unwrap();
+    sender
+        .write_audio_at(silence.clone(), duration, Some(2_000_000_000))
+        .await
+        .unwrap();
+    sender.set_audio_enabled(true).unwrap();
+    for (timestamp_ns, ticks) in [(2_020_000_000, 96_960), (2_040_000_000, 97_920)] {
+        sender
+            .write_audio_at(silence.clone(), duration, Some(timestamp_ns))
+            .await
+            .unwrap();
+        let packet = tokio::time::timeout(Duration::from_secs(5), audio.next_packet())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet.header.timestamp.wrapping_sub(first_timestamp), ticks);
+    }
+    viewer.close().await.unwrap();
+    assert!(audio.next_packet().await.unwrap().is_none());
+    sender.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -212,6 +255,27 @@ async fn connect(left: &Peer, right: &Peer) {
             }
         }
     }).await.expect("local peers should connect");
+}
+
+/// Measures channel creation through the open events at both ends, excluding
+/// socket setup and teardown. Run with `--ignored --nocapture` for PR comparisons.
+#[tokio::test]
+#[ignore = "wall-clock timing on the host"]
+async fn measure_local_handshake() {
+    for _ in 0..10 {
+        let left = Peer::new_loopback_for_test(PeerConfig::default(), false)
+            .await
+            .unwrap();
+        let right = Peer::new_loopback_for_test(PeerConfig::default(), false)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        connect(&left, &right).await;
+        eprintln!("loopback handshake {} ms", started.elapsed().as_millis());
+        let (a, b) = tokio::join!(left.close(), right.close());
+        a.unwrap();
+        b.unwrap();
+    }
 }
 
 async fn next_data(peer: &Peer) -> (String, Bytes, bool) {
@@ -609,6 +673,47 @@ async fn bounded_event_queue_reports_lag_and_close_finishes_pending_receive() {
 }
 
 #[tokio::test]
+async fn data_channel_burst_exceeding_permit_budget_applies_backpressure_without_lag() {
+    let left = Peer::new_loopback_for_test(PeerConfig::default(), false)
+        .await
+        .unwrap();
+    let right = Peer::new_loopback_for_test(PeerConfig::default(), false)
+        .await
+        .unwrap();
+    connect(&left, &right).await;
+
+    let total = channels::DATA_EVENT_CAPACITY + 256;
+    let sender = async {
+        for index in 0..total {
+            let mut payload = vec![0u8; 256];
+            payload[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            left.send_data_when_writable("operations", Bytes::from(payload))
+                .await
+                .unwrap();
+        }
+    };
+    let receiver = async {
+        // Pause briefly so the reader saturates DATA_EVENT_CAPACITY before draining.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for expected in 0..total {
+            let (_, data, is_string) = next_data(&right).await;
+            assert!(!is_string);
+            let mut header = [0u8; 8];
+            header.copy_from_slice(&data[..8]);
+            assert_eq!(u64::from_be_bytes(header) as usize, expected);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(sender, receiver);
+    })
+    .await
+    .expect("data channel burst should drain without lagging the event queue");
+    let (a, b) = tokio::join!(left.close(), right.close());
+    a.unwrap();
+    b.unwrap();
+}
+
+#[tokio::test]
 async fn h264_negotiation_rejects_high_profile_but_accepts_browser_level_31() {
     let config = PeerConfig {
         video: Some(VideoCodec::H264),
@@ -728,14 +833,15 @@ async fn pyrowave_video_rtp_roundtrip_over_two_peers() {
     let mut receiver = viewer.take_video_receiver().unwrap();
     connect(&viewer, &sender).await;
 
-    let p1 = b"pyrowave-block-0".as_slice();
-    let p2 = b"pyrowave-block-1".as_slice();
+    // Span multiple reactor turns and exceed the application→driver channel
+    // capacity. Every block must reach the receiver before the RTP marker.
+    let blocks: Vec<_> = (0..300_u16).map(u16::to_be_bytes).collect();
     let mut frame = Vec::new();
     pack_frame_packets(
         1920,
         1080,
         ChromaSubsampling::Yuv420,
-        [p1, p2].into_iter(),
+        blocks.iter().map(<[u8; 2]>::as_slice),
         &mut frame,
     );
 
@@ -756,7 +862,7 @@ async fn pyrowave_video_rtp_roundtrip_over_two_peers() {
                     break;
                 }
             }
-            assert_eq!(received_payloads, vec![p1.to_vec(), p2.to_vec()]);
+            assert_eq!(received_payloads, blocks);
         };
         let (sent, ()) = tokio::join!(send, receive);
         sent.unwrap();
@@ -905,4 +1011,40 @@ async fn lan_probe_detects_direct_loopback_and_measures_bandwidth() {
 
     sender.close().await.unwrap();
     viewer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn lan_handshake_does_not_block_on_unresolvable_stun_and_turn_hostnames() {
+    let config = PeerConfig {
+        ice_servers: vec![
+            IceServer {
+                urls: vec!["stun:stun.invalid:3478".into()],
+                username: String::new(),
+                credential: String::new(),
+            },
+            IceServer {
+                urls: vec![
+                    "turn:turn.invalid:3478?transport=udp".into(),
+                    "turn:turn.invalid:3478?transport=tcp".into(),
+                ],
+                username: "user".into(),
+                credential: "pass".into(),
+            },
+        ],
+        ..Default::default()
+    };
+    let left = Peer::new_loopback_for_test(config.clone(), false)
+        .await
+        .unwrap();
+    let right = Peer::new_loopback_for_test(config, false).await.unwrap();
+    let started = std::time::Instant::now();
+    connect(&left, &right).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "loopback handshake with unresolvable STUN/TURN hostnames took {elapsed:?}"
+    );
+    let (a, b) = tokio::join!(left.close(), right.close());
+    a.unwrap();
+    b.unwrap();
 }

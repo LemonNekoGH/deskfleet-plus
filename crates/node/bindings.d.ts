@@ -46,6 +46,13 @@ export declare class NativeCatalog {
   close(): Promise<void>
 }
 
+export declare class NativeCredentialPipe {
+  connect(): Promise<void>
+  read(): Promise<Buffer>
+  write(bytes: Buffer): Promise<void>
+  close(): void
+}
+
 export declare class NativePeer {
   createOffer(): Promise<string>
   answerOffer(sdp: string): Promise<string>
@@ -160,6 +167,8 @@ export declare function checkScreenCaptureAccess(): Promise<boolean | null>
 /** Cancel pending Linux authorization and close shared resources on daemon shutdown. */
 export declare function closeLinuxDesktopAccess(): Promise<void>
 
+export declare function createCredentialPipe(name: string, first: boolean): Promise<NativeCredentialPipe>
+
 /** Create a transport without accessing a display or initializing an encoder. */
 export declare function createPeer(config: PeerConfig): Promise<NativePeer>
 
@@ -194,6 +203,47 @@ export interface DisplayInfo {
   width: number
   height: number
   refreshRateHz: number
+}
+
+export interface GitBranchConfig {
+  name: string
+  remote?: string
+  pushRemote?: string
+  merge?: string
+}
+
+export declare function gitExpandUserPath(raw: string): Promise<string>
+
+export declare function gitIgnoredPaths(root: string, paths: Array<string>): Promise<Array<string>>
+
+export declare function gitInspectPolicy(path: string, gitDirOnly?: boolean | undefined | null): Promise<GitPolicyPreflight>
+
+export interface GitPolicyPreflight {
+  workdir?: string
+  gitDirectory: string
+  commonDirectory: string
+  disabledFilters: Array<string>
+  remotes: Array<GitRemote>
+  refStorage: string
+  headRef?: string
+  remotePushDefault?: string
+  pushDefault?: string
+  branchConfigs: Array<GitBranchConfig>
+}
+
+export interface GitRemote {
+  name: string
+  url?: string
+  pushUrl?: string
+}
+
+export declare function gitWatchState(root: string): Promise<GitWatchState | null>
+
+export interface GitWatchState {
+  metadata: Array<string>
+  tracked: Array<string>
+  submodules: Array<string>
+  excludesFile?: string
 }
 
 export interface IceCandidate {
@@ -439,3 +489,5 @@ export type VideoCodec = 'h264' | 'h265' | 'av1' | 'pyrowave'
 
 /** Wait for Linux authorization changes; X11 has no retained Portal grant. */
 export declare function waitLinuxDesktopAccessChange(seen: number): Promise<number | null>
+
+export declare function windowsAskpassLauncher(): Buffer

@@ -38,6 +38,7 @@ import SidebarSchedulesPanel from "./SidebarSchedulesPanel.vue"
 import SidebarSearchPanel from "./SidebarSearchPanel.vue"
 import { provideSidebarLocate, type SidebarLocateTarget } from "./sidebar-locate.ts"
 import SuperAgentSection from "./SuperAgentSection.vue"
+import WindowsDesktopServiceNotice from "./WindowsDesktopServiceNotice.vue"
 
 const { t } = useI18n()
 const route = useRoute()
@@ -280,7 +281,7 @@ function refresh(): void {
       data-sidebar-panel="conversations"
       class="flex min-h-0 flex-1 flex-col"
     >
-      <div v-if="!projectHome" class="app-no-drag shrink-0 px-2 pb-1">
+      <div class="app-no-drag shrink-0 px-2 pb-1">
         <SidebarLink :to="{ name: 'new-session' }" :icon="SquarePen" :label="t('nav.newSession')" />
       </div>
 
@@ -303,7 +304,7 @@ function refresh(): void {
         data-sidebar-scroll-area
         :viewport-attrs="{ 'data-sidebar-scroll-viewport': '' }"
       >
-        <PinnedSessions :collapsible="projectHome" />
+        <PinnedSessions />
         <SuperAgentSection />
         <div class="sidebar-machines-section">
           <div class="sidebar-sticky-header sidebar-sticky-machines mb-1" data-sidebar-sticky="machines">
@@ -374,6 +375,7 @@ function refresh(): void {
 
     <AccountNotices />
     <ProviderUpdateNotice />
+    <WindowsDesktopServiceNotice />
     <AppUpdateNotice />
     <SidebarFooter />
 

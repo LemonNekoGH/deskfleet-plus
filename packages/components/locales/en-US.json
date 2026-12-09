@@ -329,6 +329,8 @@
     "newWorker": "New Worker",
     "workerModels": "Model and reasoning for new Workers",
     "thisWorker": "This Worker",
+    "workerBadge": "Worker",
+    "workerBadgeTitle": "Worker session managed by Owner Agent",
     "attachmentsUnsupported": "Update DeskFleet on this machine to send attachments.",
     "reselectAttachments": "Add the previous attachments again, or remove them to send only the text.",
     "workerScope": "Applies when this workspace creates a Worker session.",
@@ -585,6 +587,14 @@
     "downloading": "Downloading {percent}%",
     "installing": "Restarting…",
     "failed": "Update failed. Retry, or quit and reopen DeskFleet."
+  },
+  "windowsServiceUpdates": {
+    "available": "Desktop service update needs administrator approval",
+    "update": "Update service",
+    "updating": "Updating service…",
+    "retry": "Retry service update",
+    "dismiss": "Dismiss desktop service update",
+    "failed": "Service update failed. Approve administrator access and retry, or update from Settings → Permissions."
   },
   "providerUpdates": {
     "available": "{count} agent update available | {count} agent updates available",
@@ -932,6 +942,11 @@
       "description": "While YOLO is enabled, agent permission requests from this task’s runs are approved automatically. New sessions are created with YOLO on; an existing session target keeps YOLO enabled after the run.",
       "confirm": "Enable YOLO"
     },
+    "targetSwitchConfirmation": {
+      "title": "Stop the active scheduled turn and switch destination?",
+      "description": "A turn started by this task is still running in its previous session. Saving will stop that scheduled turn and send future runs to the new destination. Other turns in that session are not affected.",
+      "confirm": "Stop turn and save"
+    },
     "cancel": "Cancel",
     "save": "Save changes",
     "createAction": "Create task",
@@ -1098,6 +1113,8 @@
     "outlineAudioUnsupported": "Audio capture is not supported in this browser or OS version.",
     "outlineAudioPermissionDenied": "Audio capture permission was denied.",
     "outlineAudioUnavailable": "System audio broadcast is unavailable in this build.",
+    "outlineAudioDevice": "Output device",
+    "outlineAudioReconnect": "Reconnect",
     "outlineAudioRgb": "RGB",
     "outlineAudioRgbHint": "Cycle rainbow colors across the bars.",
     "outlineAudioMaxWidth": "Maximum width",
@@ -2129,7 +2146,24 @@
     "forkUnsupported": "This Worker’s provider does not support session forks.",
     "forkUnavailable": "Wait until this Worker is ready and any turn, question, approval, or previous fork has finished.",
     "searchLabel": "Search session",
-    "searchPlaceholder": "Find in session…"
+    "searchPlaceholder": "Find in session…",
+    "paneContextMenu": "Conversation actions",
+    "contextMenu": {
+      "undo": "Undo",
+      "redo": "Redo",
+      "cut": "Cut",
+      "copy": "Copy",
+      "paste": "Paste",
+      "selectAll": "Select all",
+      "quoteSelection": "Quote selection",
+      "openLink": "Open link",
+      "copyLink": "Copy link address",
+      "copyCode": "Copy code",
+      "copyMessage": "Copy message",
+      "search": "Find in session",
+      "searchSelection": "Find selection in session",
+      "inspect": "Inspect element"
+    }
   },
   "providers": {
     "workspaceImport": {
@@ -2551,6 +2585,8 @@
     "zoomOut": "Zoom out",
     "resetView": "Reset zoom and position",
     "pickColor": "Pick color",
+    "locateRegionComment": "Locate selected region #{index} in composer",
+    "removeRegionComment": "Remove selected region #{index}",
     "locateMessage": "Locate original message",
     "focus": "Focus",
     "more": "More",
@@ -2866,7 +2902,11 @@
     "addressLabel": "Preview address or port",
     "addressPlaceholder": "Enter port or localhost URL (e.g. 5173)",
     "open": "Open",
+    "openInPreview": "Open in preview",
     "openExternal": "Open in browser",
+    "linkDialogTitle": "Open loopback link?",
+    "linkDialogLocalDescription": "Open this local loopback address in the session web preview, or launch it in your system browser.",
+    "linkDialogRemoteDescription": "Forward this loopback port from {machine} to preview it in the session, or open it in your system browser.",
     "loadingProgress": "Page loading progress",
     "viewport": "Viewport size",
     "viewportResponsive": "Responsive",

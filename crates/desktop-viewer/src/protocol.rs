@@ -15,6 +15,10 @@ pub(crate) enum Command {
         #[serde(rename = "relayOnly")]
         relay_only: bool,
         control: bool,
+        #[serde(default)]
+        audio: bool,
+        #[serde(default, rename = "audioMuted")]
+        audio_muted: bool,
         codec: Codec,
         #[serde(default, rename = "forceCodec")]
         force_codec: bool,
@@ -89,6 +93,10 @@ pub(crate) struct UiState {
     pub(crate) displays: Vec<Display>,
     pub(crate) display_id: u32,
     pub(crate) control: bool,
+    #[serde(default)]
+    pub(crate) audio_available: bool,
+    #[serde(default)]
+    pub(crate) audio_muted: bool,
     pub(crate) input_ready: bool,
     pub(crate) secure_attention: bool,
     pub(crate) error: Option<String>,
@@ -162,7 +170,7 @@ impl From<Server> for IceServer {
 pub(crate) struct Candidate {
     pub(crate) candidate: String,
     pub(crate) sdp_mid: Option<String>,
-    #[serde(rename = "sdpMlineIndex", alias = "sdpMLineIndex")]
+    #[serde(rename = "sdpMlineIndex")]
     pub(crate) sdp_mline_index: Option<u16>,
     pub(crate) username_fragment: Option<String>,
 }
@@ -189,7 +197,8 @@ impl From<IceCandidate> for Candidate {
     }
 }
 
-use std::sync::{Mutex, OnceLock};
+use parking_lot::Mutex;
+use std::sync::OnceLock;
 
 pub(crate) type Emitter = Box<dyn Fn(String) -> io::Result<()> + Send + Sync>;
 
@@ -197,19 +206,17 @@ static EMITTER: OnceLock<Mutex<Option<Emitter>>> = OnceLock::new();
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub(crate) fn set_emitter(emitter: Option<Emitter>) {
-    if let Ok(mut guard) = EMITTER.get_or_init(|| Mutex::new(None)).lock() {
-        *guard = emitter;
-    }
+    *EMITTER.get_or_init(|| Mutex::new(None)).lock() = emitter;
 }
 
 pub(crate) fn emit(event: impl Serialize) -> io::Result<()> {
-    if let Some(mutex) = EMITTER.get()
-        && let Ok(guard) = mutex.lock()
-        && let Some(emitter) = guard.as_ref()
-    {
-        let payload = serde_json::to_string(&event)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        return emitter(payload);
+    if let Some(mutex) = EMITTER.get() {
+        let guard = mutex.lock();
+        if let Some(emitter) = guard.as_ref() {
+            let payload = serde_json::to_string(&event)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            return emitter(payload);
+        }
     }
     let mut out = io::stdout().lock();
     serde_json::to_writer(&mut out, &event)?;

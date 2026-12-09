@@ -6,12 +6,13 @@ import { formatWorkerReference } from "@deskfleet/client/worker-reference"
 import { DialogTitle } from "reka-ui"
 import { computed, ref, useTemplateRef } from "vue"
 import { useI18n } from "vue-i18n"
-import { openSessionInNewWindow } from "@deskfleet/client/session-window"
+import { canOpenSessionInNewWindow, openSessionInNewWindow } from "@deskfleet/client/session-window"
 import { useAccountSession } from "../../composables/useAccountSession.ts"
 import { usePlatformClient } from "../../composables/usePlatformClient.ts"
 import { sessionCanMarkUnread } from "../../services/agent-conversation.ts"
 import { useAgentSessionsStore } from "../../stores/agent-sessions.ts"
 import { useFleetStore } from "../../stores/fleet.ts"
+import { useLayoutStore } from "../../stores/layout.ts"
 import { usePinnedSessionsStore } from "../../stores/pinned-sessions.ts"
 import UiButton from "../common/UiButton.vue"
 import UiContextMenu from "../common/UiContextMenu.vue"
@@ -26,6 +27,7 @@ const client = usePlatformClient()
 const account = useAccountSession()
 const agents = useAgentSessionsStore()
 const fleet = useFleetStore()
+const layout = useLayoutStore()
 const pins = usePinnedSessionsStore()
 const machineId = computed(() => props.machineId ?? fleet.findSession(props.sessionId)?.machine.id ?? account?.machineId.value ?? fleet.targetId)
 const workspaceMode = useWorkspaceAgentMode()
@@ -43,7 +45,7 @@ const workerRegistration = computed(() => {
 })
 const copyFeedback = ref<"copied" | "failed">()
 const { start: resetCopyFeedback, stop: cancelCopyReset } = useTimeoutFn(() => { copyFeedback.value = undefined }, 2200, { immediate: false })
-const canOpenInNewWindow = computed(() => client.platform !== "web" && !client.mobile)
+const canOpenInNewWindow = computed(() => !layout.standaloneSession && canOpenSessionInNewWindow(client))
 const pinned = computed(() => pins.isPinned(machineId.value, props.sessionId))
 const canMarkUnread = computed(() => sessionCanMarkUnread(agents.sessions[props.sessionId]))
 const menu = useTemplateRef<InstanceType<typeof UiContextMenu>>("menu")
@@ -95,14 +97,14 @@ function openInNewWindow(): void {
     sessionId: props.sessionId,
     ...(account?.teamId.value ? { teamId: account.teamId.value } : {}),
     ...(machineId.value ? { machineId: machineId.value } : {}),
-  })
+  }, client)
 }
 function confirm(): void {
   if (props.disabled || !props.context) return
   const action = dialog.value
   dialog.value = undefined
-  if (action === "restore") void agents.restore(props.sessionId).catch(() => {})
-  else if (action === "archive") void agents.archive(props.sessionId).catch(() => {})
+  if (action === "restore") void agents.restore(props.sessionId).catch(error => console.warn("[deskfleet] restore session failed:", error))
+  else if (action === "archive") void agents.archive(props.sessionId).catch(error => console.warn("[deskfleet] archive session failed:", error))
 }
 
 defineExpose({ cursor: computed(() => menu.value?.cursor), pointerReference: computed(() => menu.value?.pointerReference ?? null) })

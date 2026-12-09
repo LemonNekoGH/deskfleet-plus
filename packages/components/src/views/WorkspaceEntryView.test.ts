@@ -9,6 +9,7 @@ import { i18n } from "../i18n/index.ts"
 import { fakeCentral, machineFixture } from "../test/central.ts"
 import WorkspaceEntryView from "./WorkspaceEntryView.vue"
 
+vi.mock("./SessionView.vue", () => ({ default: { name: "SessionView", render: () => null } }))
 vi.mock("./WorkspaceAgentView.vue", () => ({ default: { name: "WorkspaceAgentView", render: () => null } }))
 vi.mock("./NewProjectView.vue", () => ({ default: { name: "NewProjectView", render: () => null } }))
 
@@ -44,7 +45,7 @@ async function openHome(options: { web?: boolean; ios?: boolean; offline?: boole
     global: {
       plugins: [router, i18n],
       provide: { [accountSessionKey as symbol]: account, [platformClientKey as symbol]: client },
-      stubs: { PaneHeader: true, WorkspaceAgentView: true, WorkspaceAgentSetupView: true, NewProjectView: true, NewSessionView: true },
+      stubs: { PaneHeader: true, WorkspaceAgentView: true, WorkspaceAgentSetupView: true, NewProjectView: true, SessionView: true },
     },
   })
   await flushPromises()
@@ -59,26 +60,26 @@ afterEach(() => {
 test("shows setup on desktop with existing remote machines and no local registration", async () => {
   const { page, openMachineRoute } = await openHome()
   expect(page.find("workspace-agent-setup-view-stub").exists()).toBe(true)
-  expect(page.find("new-session-view-stub").exists()).toBe(false)
+  expect(page.find("session-view-stub").exists()).toBe(false)
   expect(openMachineRoute).not.toHaveBeenCalled()
 })
 
 test("opening home on a remote surface switches to the enrolled local machine", async () => {
   const { page, openMachineRoute } = await openHome({ enrolled: true })
-  expect(openMachineRoute).toHaveBeenCalledExactlyOnceWith(local.id, { name: "new-session" })
-  expect(page.find("new-session-view-stub").exists()).toBe(false)
+  expect(openMachineRoute).toHaveBeenCalledExactlyOnceWith(local.id, { name: "workspace-agent" })
+  expect(page.find("session-view-stub").exists()).toBe(false)
 })
 
 test("stale local enrollment cannot switch the user to a machine outside the current roster", async () => {
   const { page, openMachineRoute } = await openHome({ enrolled: true, missingFromRoster: true })
   expect(openMachineRoute).not.toHaveBeenCalled()
-  expect(page.find("new-session-view-stub").exists()).toBe(false)
+  expect(page.find("session-view-stub").exists()).toBe(false)
 })
 
 test("the local machine opens its default workspace conversation", async () => {
   const { page, openMachineRoute } = await openHome({ enrolled: true, onLocal: true })
   expect(page.find("workspace-agent-view-stub").exists()).toBe(true)
-  expect(page.find("new-session-view-stub").exists()).toBe(false)
+  expect(page.find("session-view-stub").exists()).toBe(false)
   expect(openMachineRoute).not.toHaveBeenCalled()
 })
 
@@ -116,7 +117,7 @@ test("an inaccessible machine link does not open a same-numbered local project",
 
 test("the browser keeps its manual session composer", async () => {
   const { page, openMachineRoute } = await openHome({ web: true })
-  expect(page.find("new-session-view-stub").exists()).toBe(true)
+  expect(page.find("session-view-stub").exists()).toBe(true)
   expect(openMachineRoute).not.toHaveBeenCalled()
 })
 
@@ -138,7 +139,7 @@ test("iOS shows the old machine's upgrade state with navigation instead of creat
   expect(page.get("[data-agent-upgrade]").text()).toContain(remote.name)
   expect(page.find("pane-header-stub").exists()).toBe(true)
   expect(page.find("new-project-view-stub").exists()).toBe(false)
-  expect(page.find("new-session-view-stub").exists()).toBe(false)
+  expect(page.find("session-view-stub").exists()).toBe(false)
 })
 
 test("iOS offers a reconnect for an initially offline project and retains the live view if it drops offline later", async () => {
@@ -161,13 +162,13 @@ afterEach(() => { useWorkspaceAgentMode().value = false })
 test("an upgrade opens the session composer and switching project mode twice preserves the selected machine", async () => {
   useWorkspaceAgentMode().value = false
   const { page, openMachineRoute } = await openHome({ onLocal: true, enrolled: true })
-  expect(page.findComponent({ name: "NewSessionView" }).exists()).toBe(true)
+  expect(page.findComponent({ name: "SessionView" }).exists()).toBe(true)
   expect(openMachineRoute).not.toHaveBeenCalled()
   useWorkspaceAgentMode().value = true
   await flushPromises()
   expect(page.findComponent({ name: "WorkspaceAgentView" }).exists()).toBe(true)
   useWorkspaceAgentMode().value = false
   await flushPromises()
-  expect(page.findComponent({ name: "NewSessionView" }).exists()).toBe(true)
+  expect(page.findComponent({ name: "SessionView" }).exists()).toBe(true)
   expect(openMachineRoute).not.toHaveBeenCalled()
 })

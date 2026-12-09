@@ -1,5 +1,6 @@
 import { configureClient, getClient } from "@deskfleet/client/platform"
 import { flushPromises, mount, type VueWrapper } from "@vue/test-utils"
+import { createPinia } from "pinia"
 import { ref } from "vue"
 import { createMemoryHistory, createRouter } from "vue-router"
 import { afterEach, expect, test, vi } from "vitest"
@@ -10,6 +11,8 @@ const mockLocalMachineId = ref<string | undefined>(undefined)
 
 vi.mock("../composables/useAccountSession.ts", () => ({
   useAccountSession: () => ({
+    account: ref({ serverUrl: "https://deskfleet.yetanother.ai", user: undefined }),
+    team: ref(undefined),
     machine: ref(undefined),
     localMachineId: mockLocalMachineId,
   }),
@@ -30,6 +33,7 @@ async function mountSettingsView() {
     history: createMemoryHistory(),
     routes: [
       { path: "/", name: "new-session", component: { template: "<div />" } },
+      { path: "/settings", name: "settings", component: { template: "<div />" } },
       { path: "/settings/preferences", name: "settings-preferences", component: { template: "<div />" } },
       { path: "/settings/worktrees", name: "settings-worktrees", component: { template: "<div />" } },
       { path: "/settings/appearance", name: "settings-appearance", component: { template: "<div />" } },
@@ -39,6 +43,7 @@ async function mountSettingsView() {
       { path: "/settings/agents", name: "settings-agents", component: { template: "<div />" } },
       { path: "/settings/mcp-servers", name: "settings-mcp-servers", component: { template: "<div />" } },
       { path: "/settings/developer", name: "settings-developer", component: { template: "<div />" } },
+      { path: "/settings/labs", name: "settings-labs", component: { template: "<div />" } },
       { path: "/settings/about", name: "settings-about", component: { template: "<div />" } },
     ],
   })
@@ -46,7 +51,7 @@ async function mountSettingsView() {
   await router.isReady()
   wrapper = mount(SettingsView, {
     global: {
-      plugins: [i18n, router],
+      plugins: [createPinia(), i18n, router],
     },
   })
   await flushPromises()

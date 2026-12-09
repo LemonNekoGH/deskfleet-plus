@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto"
 import type { AgentActor, AgentCommand, AgentEvent, AgentMethod, AgentPreview, AgentSnapshot } from "@deskfleet/protocol/agent"
 import { isSnapshotReference } from "@deskfleet/protocol/agent-command-results"
-import { validateAgentConfigurationSelection, type AgentConfiguration, type AgentConfigurationSelection } from "@deskfleet/protocol/agent-configuration"
+import { validateAgentConfigurationSelection, type AgentConfigurationSelection } from "@deskfleet/protocol/agent-configuration"
+import { auditedElicitationResponse } from "@deskfleet/protocol/agent-elicitation"
 import type { AgentLiveUpdate } from "@deskfleet/protocol/agent-live"
 import { validateProviderId } from "@deskfleet/protocol/provider"
 import { emptySessionDefaultsSnapshot, parseCoordinatorOptionsParams } from "@deskfleet/protocol/session-defaults"
@@ -42,20 +43,6 @@ export interface AgentSessionDefaultsHost {
   authorize?: (actor: AgentActor) => Promise<AgentActor>
 }
 
-function withAdhdSkill<T extends AgentConfiguration | null>(configuration: T): T {
-  if (!configuration) return configuration
-  return {
-    ...configuration,
-    supportsAdhdSkill: true,
-    ...(configuration.matrix ? {
-      matrix: {
-        ...configuration.matrix,
-        configurations: configuration.matrix.configurations.map(entry => ({ ...entry, supportsAdhdSkill: true })),
-      },
-    } : {}),
-  } as T
-}
-
 /**
  * Durable collaboration belongs to the daemon, not to a client connection.
  * This service validates Agent requests, deduplicates operations, and routes
@@ -72,6 +59,7 @@ export class AgentSessions {
   readonly #quotas: AgentQuotaAuthority
   readonly #admissions: SessionAdmissions
   readonly #presence = new SessionPresence()
+  readonly #pendingVisits = new Set<{ sessionId: string; connectionId: string }>()
   readonly #git = new GitInspection()
   readonly #references: ComposerReferences
   readonly #discovery: AgentDiscovery
@@ -131,7 +119,11 @@ export class AgentSessions {
       closed: this.#isClosed,
       runtime: (sessionId: string) => this.#runtime(sessionId),
       existingRuntime: (sessionId: string) => this.#runtimes.get(sessionId),
-      forget: (sessionId: string) => { this.#runtimes.delete(sessionId) },
+      forget: (sessionId: string) => {
+        const runtime = this.#runtimes.get(sessionId)
+        this.#runtimes.delete(sessionId)
+        void runtime?.dispose()
+      },
     }
     this.#provisioning = new SessionProvisioning(host)
     this.#conversation = new SessionConversation({ ...host, provisioning: this.#provisioning })
@@ -161,19 +153,32 @@ export class AgentSessions {
   live(sessionId: string): AgentLiveUpdate | undefined { return this.journal.live.current(sessionId) }
   onPresence(listener: (update: SessionPresenceUpdate) => void): () => void { return this.#presence.onChange(listener) }
   presence(): SessionPresenceUpdate[] { return this.#presence.snapshot() }
+  subscribed(sessionId: string, connectionId: string): void { this.#presence.subscribe(sessionId, connectionId) }
+  unsubscribed(sessionId: string, connectionId: string): void { this.#presence.unsubscribe(sessionId, connectionId) }
   preview(sessionId: string): AgentPreview | undefined { return this.journal.preview(sessionId) }
   actor(): AgentActor { return this.journal.actor() }
 
   async attend(sessionId: string, connectionId: string, actor: AgentActor): Promise<void> {
     if (this.#closed || actor.kind !== "user" || !actor.userId) return
-    const session = await this.journal.session(recordId(sessionId, "Session ID"))
-    if (this.#closed) return
-    this.#presence.watch(session.id, connectionId, actor.userId)
-    await rememberSessionViewer(this.journal, session.id, actor.userId, this.#isClosed)
+    const visit = { sessionId: recordId(sessionId, "Session ID"), connectionId }
+    this.#pendingVisits.add(visit)
+    try {
+      await this.journal.session(sessionId)
+      if (this.#closed || !this.#pendingVisits.has(visit)) return
+      this.#presence.watch(sessionId, connectionId, actor.userId)
+    } finally { this.#pendingVisits.delete(visit) }
+    await rememberSessionViewer(this.journal, sessionId, actor.userId, this.#isClosed)
       .catch(error => console.error("Could not record a Session visitor", error))
   }
 
+  #cancelPendingVisits(connectionId: string, sessionId?: string): void {
+    for (const visit of this.#pendingVisits) {
+      if (visit.connectionId === connectionId && (sessionId === undefined || visit.sessionId === sessionId)) this.#pendingVisits.delete(visit)
+    }
+  }
+
   leave(sessionId: string, connectionId: string): void {
+    this.#cancelPendingVisits(connectionId, sessionId)
     for (const visit of this.#presence.visits(connectionId).filter(visit => visit.sessionId === sessionId)) {
       void rememberSessionViewer(this.journal, sessionId, visit.userId, this.#isClosed)
         .catch(error => console.error("Could not record Session activity", error))
@@ -182,6 +187,7 @@ export class AgentSessions {
   }
 
   leaveAll(connectionId: string): void {
+    this.#cancelPendingVisits(connectionId)
     for (const visit of this.#presence.visits(connectionId)) {
       void rememberSessionViewer(this.journal, visit.sessionId, visit.userId, this.#isClosed)
         .catch(error => console.error("Could not record Session activity", error))
@@ -289,7 +295,7 @@ export class AgentSessions {
   async handle(method: AgentMethod, value: unknown, actor: AgentActor): Promise<unknown> {
     if (this.#closed) throw new Error("Agent service is stopping")
     const params = requestParams(value)
-    if (method === "_deskfleet/agent/configuration") return this.#track(this.#discovery.configuration(params, actor)).then(withAdhdSkill)
+    if (method === "_deskfleet/agent/configuration") return this.#track(this.#discovery.configuration(params, actor))
     if (method === "_deskfleet/agent/usage") return this.#track(this.#discovery.usage(params))
     if (method === "_deskfleet/session-defaults/get") {
       if (!this.#sessionDefaults) return emptySessionDefaultsSnapshot()
@@ -310,7 +316,7 @@ export class AgentSessions {
       if (params.composer !== undefined && typeof params.composer !== "boolean") throw new Error("Invalid composer discovery flag")
       await this.#provisioning.ready(sessionId)
       await this.journal.session(sessionId)
-      return this.#track(this.#runtime(sessionId).configuration(this.#closing.signal, params.composer === true)).then(withAdhdSkill)
+      return this.#track(this.#runtime(sessionId).configuration(this.#closing.signal, params.composer === true))
     }
     if (method === "_deskfleet/composer/references" || method === "_deskfleet/composer/resolve") return this.#composer(method, params, actor)
     if (method === "_deskfleet/session/list") return this.journal.list()
@@ -352,6 +358,7 @@ export class AgentSessions {
     // Stop. Once accepted commands settle, close any generation they restarted.
     const restarted = await Promise.allSettled([...this.#runtimes.values()].map(runtime => runtime.stop()))
     const errors = [...await stopping, ...restarted].flatMap(result => result.status === "rejected" ? [result.reason] : [])
+    await Promise.allSettled([...this.#runtimes.values()].map(runtime => runtime.dispose()))
     if (errors.length) throw new AggregateError(errors, "Could not stop Agent sessions")
   }
 
@@ -413,11 +420,35 @@ export class AgentSessions {
     }, directories, baseBranch)
   }
 
+  /**
+   * What the command audit records in place of an answer.
+   *
+   * A digest binds a reused operation ID to the same answer, but a digest of a
+   * secret is itself secret-bearing: unsalted, unstretched, over a
+   * user-chosen passphrase, and audit commands sync upstream. So answers to a
+   * request with a secret field get a constant marker and no derived value at
+   * all. The cost is narrow: a client that reuses one operation ID with two
+   * different secrets is no longer detected as a conflict and instead replays
+   * idempotently, which is safe, where a crackable fingerprint is not.
+   */
+  async #auditedResponse(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined
+    const elicitationId = typeof params.elicitationId === "string" ? params.elicitationId : undefined
+    const request = sessionId && elicitationId
+      ? await this.journal.read(sessionId)
+        .then(snapshot => snapshot.elicitations.find(entry => entry.id === elicitationId)?.request)
+        // An unreadable Session must not downgrade into fingerprinting a secret.
+        .catch(() => undefined)
+      : undefined
+    return auditedElicitationResponse(request, params.response,
+      value => createHash("sha256").update(canonicalJson(value)).digest("hex"))
+  }
+
   async #command(method: AgentMethod, params: Record<string, unknown>, actor: AgentActor, operationId: string): Promise<unknown> {
     // Bind retries to the same answers without placing secret response values
     // in the command audit, including rejected or malformed submissions.
     const auditParams = method === "_deskfleet/elicitation/respond"
-      ? { ...params, response: { fingerprint: createHash("sha256").update(canonicalJson(params.response)).digest("hex") } } : params
+      ? { ...params, response: await this.#auditedResponse(params) } : params
     const existing = await this.journal.command(operationId)
     if (existing) return this.#replay(existing, method, auditParams, actor, operationId)
     const command: AgentCommand = {
@@ -449,7 +480,7 @@ export class AgentSessions {
       if (method === "_deskfleet/session/configure") {
         if (params.provider !== undefined && params.provider !== session.provider) throw new Error("A Session's Agent cannot be changed")
         validateAgentConfigurationSelection(params)
-        const result = withAdhdSkill(await this.#runtime(sessionId).configure(params as AgentConfigurationSelection))
+        const result = await this.#runtime(sessionId).configure(params as AgentConfigurationSelection)
         await this.journal.complete(command, result)
         return result
       }
@@ -523,7 +554,10 @@ export class AgentSessions {
     let runtime = this.#runtimes.get(sessionId)
     if (!runtime) {
       if (this.#closed) throw new Error("Agent service is stopping")
-      runtime = new AgentRuntime(this.journal, this.#catalog, this.#resolveProvider, sessionId, this.#mcp, this.#terminals, this.#quotas)
+      runtime = new AgentRuntime(this.journal, this.#catalog, this.#resolveProvider, sessionId, this.#mcp, this.#terminals, this.#quotas, {
+        attached: id => this.#presence.attached(id),
+        onChange: listener => this.#presence.onAttachmentChange(listener),
+      })
       this.#runtimes.set(sessionId, runtime)
     }
     return runtime

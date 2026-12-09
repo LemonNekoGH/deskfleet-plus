@@ -49,7 +49,7 @@ pub struct IceCandidate {
     pub candidate: String,
     #[serde(default)]
     pub sdp_mid: Option<String>,
-    #[serde(default, alias = "sdpMLineIndex")]
+    #[serde(default)]
     pub sdp_mline_index: Option<u16>,
     #[serde(default)]
     pub username_fragment: Option<String>,
@@ -128,6 +128,8 @@ pub enum PeerError {
     InvalidSample,
     #[error("remote SDP does not accept the configured video codec profile")]
     IncompatibleVideoCodec,
+    #[error("remote media track failed")]
+    TrackFailed,
     #[error("video reception: {0}")]
     VideoReceive(&'static str),
 }

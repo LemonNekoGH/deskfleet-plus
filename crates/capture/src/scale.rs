@@ -40,21 +40,20 @@ impl FrameScaler {
         }
         #[cfg(target_os = "linux")]
         {
-            let pixels = resize_bgra(
-                frame.surface().bgra_pixels(),
-                frame.width,
-                frame.height,
-                frame.stride,
-                width,
-                height,
-            )?;
+            let crate::surface::LinuxFrameStorage::Bgra(bgra) = frame.surface().linux_storage()
+            else {
+                return Err(CaptureError::Unsupported("CPU scaling a VA surface"));
+            };
+            let pixels = resize_bgra(bgra, frame.width, frame.height, frame.stride, width, height)?;
             Ok(Frame::new(
                 width,
                 height,
                 width * 4,
                 frame.pixel_format,
                 frame.timestamp_ns,
-                crate::NativeSurface { inner: pixels },
+                crate::NativeSurface {
+                    inner: pixels.into(),
+                },
             ))
         }
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -67,7 +66,7 @@ impl FrameScaler {
 }
 
 /// Box filtering keeps thin text and high-frequency desktop details visible in
-/// small previews. Linux capture already owns CPU BGRA pixels, so no readback is needed.
+/// small previews made from system-memory BGRA frames.
 #[cfg(any(target_os = "linux", test))]
 fn resize_bgra(
     pixels: &[u8],
@@ -82,13 +81,7 @@ fn resize_bgra(
         .ok_or(CaptureError::InvalidConfig("source row is too large"))?;
     let length = usize::try_from(u64::from(stride) * u64::from(source_height))
         .map_err(|_| CaptureError::InvalidConfig("source frame is too large"))?;
-    if width == 0
-        || height == 0
-        || width > source_width
-        || height > source_height
-        || stride < source_row
-        || pixels.len() < length
-    {
+    if stride < source_row || pixels.len() < length {
         return Err(CaptureError::InvalidConfig("invalid BGRA resize layout"));
     }
     let output_length = usize::try_from(u64::from(width) * u64::from(height) * 4)
@@ -146,12 +139,9 @@ mod tests {
 
     #[test]
     fn rejects_invalid_layouts() {
-        for (pixels, stride, width, height) in [
-            (&[0_u8; 15][..], 8, 1, 1),
-            (&[0_u8; 16][..], 7, 1, 1),
-            (&[0_u8; 16][..], 8, 0, 1),
-            (&[0_u8; 16][..], 8, 3, 1),
-        ] {
+        for (pixels, stride, width, height) in
+            [(&[0_u8; 15][..], 8, 1, 1), (&[0_u8; 16][..], 7, 1, 1)]
+        {
             assert!(resize_bgra(pixels, 2, 2, stride, width, height).is_err());
         }
     }

@@ -6,8 +6,15 @@ import type { RemoteMcpOperation } from "@deskfleet/protocol/generated/central-c
 import type { AgentActor } from "@deskfleet/protocol/agent"
 import { FilesService } from "../files/service.ts"
 import type { MachineOperations } from "../machine/operations.ts"
-import { createMcpSession, createMcpWorkspace, queryMcpProviderConfiguration, sendMcpSession } from "./dispatch.ts"
+import { answerMcpSession, createMcpSession, createMcpWorkspace, queryMcpProviderConfiguration, sendMcpSession, validateGitBranches, validateGitDiff, validateGitStatus } from "./dispatch.ts"
+import { archiveMcpSession, cancelMcpSessionTurn, deleteMcpSession, forkMcpSession, restoreMcpSession, stopMcpSession } from "./lifecycle.ts"
+import {
+  readBoundedTextFile, validateFileList, validateFileReadText, validateProviderTarget,
+  validateRemoteScheduleCreate, validateRemoteScheduleId, validateRemoteScheduleList,
+  validateRemoteScheduleUpdate, validateWorkspaceDelete, validateWorkspaceUpdate,
+} from "./inspection.ts"
 import { readRemoteAgentSettings } from "../machine/host-settings.ts"
+import { collectMachineRuntimeStatus, enrichSessionRecords } from "./telemetry.ts"
 
 const nonEmpty = z.string().refine(v => v.trim().length > 0)
 const record = z.record(z.string(), z.unknown())
@@ -23,8 +30,6 @@ export class RemoteMcp {
   readonly #closing = new AbortController()
   readonly #invoke: typeof invokeMcp
   readonly #files = new FilesService()
-  readonly #reads = new Set<string>()
-  readonly #transfers = new Set<string>()
 
   constructor(directory: string, operations: MachineOperations, invoke: typeof invokeMcp = invokeMcp) {
     this.#directory = directory; this.#operations = operations; this.#invoke = invoke
@@ -62,7 +67,13 @@ export class RemoteMcp {
       }
       return { allowRead: allowSuperAgent, allowOperate: allowSuperAgent, allowSessions: allowSuperAgent, allowWorkspaces: allowSuperAgent }
     }
-    if (method === "remoteMcpDiscover") return readAccess()
+    if (method === "remoteMcpDiscover") {
+      const discovered = await readAccess()
+      const hasAnyAccess = discovered.allowRead || discovered.allowOperate || discovered.allowSessions || discovered.allowWorkspaces
+      if (!hasAnyAccess) return discovered
+      const status = await collectMachineRuntimeStatus(this.#operations, { includeTerminals: false })
+      return status ? { ...discovered, status } : discovered
+    }
     if (stopping || exchange) {
       const sameMachine = "machineId" in source && source.machineId === target.machineId
       if (!sameMachine && !(await readAccess()).allowSessions) throw new Error("Session collaboration access was withdrawn")
@@ -73,20 +84,29 @@ export class RemoteMcp {
     const operation = envelope.operation as RemoteMcpOperation
     const params = record.parse(envelope.arguments)
     const rawFileParams = record.safeParse(params.params).data
-    const isFileCleanup = (operation === "filesRead" && params.method === "closeRead" && typeof rawFileParams?.readId === "string" && this.#reads.has(rawFileParams.readId))
-      || (operation === "filesWrite" && params.method === "abort" && typeof rawFileParams?.transferId === "string" && this.#transfers.has(rawFileParams.transferId))
+    // The backend authenticates the source registration and stamps the delegated actor.
+    const fileOwner = JSON.stringify([source.teamId, actor.sourceMachine?.originId, actor.sourceMachine?.id,
+      source.kind, source.sessionId, actor.userId, actor.deviceId])
+    const isFileCleanup = ((operation === "filesRead" && params.method === "closeRead")
+      || (operation === "filesWrite" && params.method === "abort")) && this.#files.ownsCleanup(params.method, rawFileParams, fileOwner)
     const authorize = async () => {
       this.#closing.signal.throwIfAborted()
       const current = await readAccess()
-      if (operation === "sessionCreate" || operation === "sessionSend") {
+      if (operation === "sessionCreate" || operation === "sessionSend"
+        || operation === "sessionCancel" || operation === "sessionStop"
+        || operation === "sessionArchive" || operation === "sessionRestore"
+        || operation === "sessionFork" || operation === "sessionDelete"
+        || operation === "sessionAnswer"
+        || operation === "scheduleCreate" || operation === "scheduleUpdate"
+        || operation === "scheduleDelete" || operation === "scheduleRun") {
         if (!current.allowSessions) throw new Error("This machine does not allow remote Agents to start or message Sessions on it")
-      } else if (operation === "workspaceCreate") {
+      } else if (operation === "workspaceCreate" || operation === "workspaceUpdate" || operation === "workspaceDelete") {
         if (!current.allowWorkspaces) throw new Error("This machine does not allow remote Agents to create Workspaces on it")
       } else if (operation === "mcpCall" || operation === "filesWrite") {
         if (!current.allowOperate) throw new Error("This machine does not allow remote Agents to operate it")
-      } else if (operation === "mcpServers" || operation === "mcpTools" || operation === "filesRead") {
+      } else if (operation === "mcpServers" || operation === "mcpTools" || operation === "filesRead" || operation === "fileList" || operation === "fileReadText") {
         if (!current.allowRead && !current.allowOperate) throw new Error("This machine does not allow remote Agent access")
-      } else if (operation === "providerConfiguration") {
+      } else if (operation === "providerConfiguration" || operation === "providerProbe" || operation === "agentUsage" || operation === "schedules") {
         if (!current.allowRead && !current.allowSessions) throw new Error("This machine does not allow remote Agents to inspect Agent configurations")
       } else if (operation === "machine") {
         if (!current.allowRead && !current.allowSessions && !current.allowWorkspaces) throw new Error("This machine does not allow remote Agents to read it")
@@ -95,14 +115,24 @@ export class RemoteMcp {
     }
     const access = isFileCleanup ? undefined : await authorize()
     switch (operation) {
-      case "machine":
+      case "machine": {
         z.strictObject({}).parse(params)
-        return { catalog: await this.#operations.catalog.native.snapshot(), providers: this.#operations.providers.metadata(), access }
+        const runtimeStatus = (access?.allowRead || access?.allowSessions)
+          ? await collectMachineRuntimeStatus(this.#operations, { includeTerminals: true })
+          : undefined
+        return {
+          catalog: await this.#operations.catalog.native.snapshot(),
+          providers: this.#operations.providers.metadata(),
+          access,
+          ...(runtimeStatus ? { runtimeStatus } : {}),
+        }
+      }
       case "providerConfiguration":
         return queryMcpProviderConfiguration(this.#operations.agents, params, actor)
       case "sessions": {
         const { workspaceId } = z.strictObject({ workspaceId: nonEmpty.optional() }).parse(params)
-        return (await this.#operations.agents.journal.list()).filter(session => workspaceId === undefined || session.workspaceId === workspaceId)
+        const list = (await this.#operations.agents.journal.list()).filter(session => workspaceId === undefined || session.workspaceId === workspaceId)
+        return enrichSessionRecords(this.#operations, list, { includeWorktreePaths: true })
       }
       case "session":
         return this.#operations.agents.handle("_deskfleet/session/subscribe", z.strictObject({ sessionId: nonEmpty }).parse(params), actor)
@@ -116,8 +146,64 @@ export class RemoteMcp {
         return createMcpSession(this.#operations.agents, params, actor, source)
       case "sessionSend":
         return sendMcpSession(this.#operations.agents, params, actor, source)
+      case "sessionCancel":
+        return cancelMcpSessionTurn(this.#operations.agents, params, actor, source)
+      case "sessionStop":
+        return stopMcpSession(this.#operations.agents, params, actor, source)
+      case "sessionArchive":
+        return archiveMcpSession(this.#operations.agents, params, actor, source)
+      case "sessionRestore":
+        return restoreMcpSession(this.#operations.agents, params, actor, source)
+      case "sessionFork":
+        return forkMcpSession(this.#operations.agents, params, actor, source)
+      case "sessionDelete":
+        return deleteMcpSession(this.#operations.agents, params, actor, source)
+      case "sessionAnswer":
+        return answerMcpSession(this.#operations.agents, params, actor, source)
       case "workspaceCreate":
         return createMcpWorkspace(this.#operations.catalog, params)
+      case "workspaceUpdate":
+        return this.#operations.catalog.handle({ method: "workspaceUpdate", params: validateWorkspaceUpdate(params) })
+      case "workspaceDelete":
+        return this.#operations.handle("workspaceDelete", validateWorkspaceDelete(params), actor)
+      case "fileList": {
+        const { path } = validateFileList(params)
+        return (await this.#files.call("list", path !== undefined ? { path } : {})).value
+      }
+      case "fileReadText":
+        return readBoundedTextFile(validateFileReadText(params))
+      case "schedules": {
+        const { workspaceId } = validateRemoteScheduleList(params)
+        const tasks = await this.#operations.handle("scheduleList", {}, actor) as { workspaceId: string }[]
+        return workspaceId === undefined ? tasks : tasks.filter(task => task.workspaceId === workspaceId)
+      }
+      case "scheduleCreate": {
+        const { workspaceId, schedule } = validateRemoteScheduleCreate(params)
+        return this.#operations.handle("scheduleCreate", { schedule: { ...schedule, workspaceId } }, actor)
+      }
+      case "scheduleUpdate": {
+        const { scheduleId, changes } = validateRemoteScheduleUpdate(params)
+        return this.#operations.handle("scheduleUpdate", { scheduleId, changes }, actor)
+      }
+      case "scheduleDelete":
+        return this.#operations.handle("scheduleDelete", validateRemoteScheduleId(params), actor)
+      case "scheduleRun":
+        return this.#operations.handle("scheduleRun", validateRemoteScheduleId(params), actor)
+      case "providerProbe": {
+        const { provider } = validateProviderTarget(params)
+        const config = this.#operations.providers.get(provider)
+        return this.#operations.setup.probe(config)
+      }
+      case "agentUsage": {
+        const { provider } = validateProviderTarget(params)
+        return this.#operations.agents.handle("_deskfleet/agent/usage", { provider }, actor)
+      }
+      case "gitBranches":
+        return this.#operations.agents.handle("_deskfleet/git/branches", validateGitBranches(params), actor)
+      case "gitStatus":
+        return this.#operations.agents.handle("_deskfleet/git/status", validateGitStatus(params), actor)
+      case "gitDiff":
+        return this.#operations.agents.handle("_deskfleet/git/diff", validateGitDiff(params), actor)
       case "mcpServers":
         z.strictObject({}).parse(params)
         return this.#operations.mcpServers?.snapshot().servers.filter(server => server.enabled).map(({ id, name, transport }) => ({ id, name, transport })) ?? []
@@ -148,9 +234,7 @@ export class RemoteMcp {
           method: z.enum(["list", "stat", "openRead", "read", "closeRead"]),
           params: record.default({}),
         }).parse(params)
-        const reply = await this.#files.call(fileMethod, fileParams as never)
-        if (fileMethod === "openRead") this.#reads.add((reply.value as { readId: string }).readId)
-        if (fileMethod === "closeRead" && typeof fileParams.readId === "string") this.#reads.delete(fileParams.readId)
+        const reply = await this.#files.call(fileMethod, fileParams as never, undefined, fileOwner)
         return reply.data ? { value: reply.value, data: Buffer.from(reply.data).toString("base64") } : { value: reply.value }
       }
       case "filesWrite": {
@@ -160,9 +244,7 @@ export class RemoteMcp {
           data: z.string().optional(),
         }).parse(params)
         if (fileMethod === "begin" && "sessionId" in fileParams) throw new Error("Session attachment uploads are not supported over remote MCP")
-        const reply = await this.#files.call(fileMethod, fileParams as never, data !== undefined ? Buffer.from(data, "base64") : undefined)
-        if (fileMethod === "begin" && (reply.value as { transferId: string }).transferId) this.#transfers.add((reply.value as { transferId: string }).transferId)
-        if ((fileMethod === "commit" || fileMethod === "abort") && typeof fileParams.transferId === "string") this.#transfers.delete(fileParams.transferId)
+        const reply = await this.#files.call(fileMethod, fileParams as never, data !== undefined ? Buffer.from(data, "base64") : undefined, fileOwner)
         return { value: reply.value }
       }
       default: throw new Error("Unsupported remote MCP operation")
