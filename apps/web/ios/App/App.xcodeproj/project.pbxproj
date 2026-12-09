@@ -558,6 +558,8 @@
 				CODE_SIGN_ENTITLEMENTS = App/App.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DESKFLEET_APP_DISPLAY_NAME = "DeskFleet Plus Debug";
+				DESKFLEET_APP_GROUP_IDENTIFIER = group.moe.remon.deskfleet.plus.debug;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -566,7 +568,7 @@
 				);
 				MARKETING_VERSION = 1.0;
 				OTHER_SWIFT_FLAGS = "$(inherited) \"-DDEBUG\"";
-				PRODUCT_BUNDLE_IDENTIFIER = moe.remon.deskfleet.plus;
+				PRODUCT_BUNDLE_IDENTIFIER = moe.remon.deskfleet.plus.debug;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_VERSION = 6.0;
@@ -582,6 +584,8 @@
 				CODE_SIGN_IDENTITY = "$(DESKFLEET_IOS_SIGNING_IDENTITY)";
 				CODE_SIGN_STYLE = Manual;
 				CURRENT_PROJECT_VERSION = 1;
+				DESKFLEET_APP_DISPLAY_NAME = "DeskFleet Plus";
+				DESKFLEET_APP_GROUP_IDENTIFIER = group.moe.remon.deskfleet.plus;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -605,6 +609,8 @@
 				CODE_SIGN_ENTITLEMENTS = BroadcastUpload/BroadcastUpload.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DESKFLEET_APP_DISPLAY_NAME = "DeskFleet Plus Debug";
+				DESKFLEET_APP_GROUP_IDENTIFIER = group.moe.remon.deskfleet.plus.debug;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = BroadcastUpload/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
@@ -614,7 +620,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = moe.remon.deskfleet.plus.BroadcastUpload;
+				PRODUCT_BUNDLE_IDENTIFIER = moe.remon.deskfleet.plus.debug.BroadcastUpload;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
@@ -631,6 +637,8 @@
 				CODE_SIGN_IDENTITY = "$(DESKFLEET_IOS_SIGNING_IDENTITY)";
 				CODE_SIGN_STYLE = Manual;
 				CURRENT_PROJECT_VERSION = 1;
+				DESKFLEET_APP_DISPLAY_NAME = "DeskFleet Plus";
+				DESKFLEET_APP_GROUP_IDENTIFIER = group.moe.remon.deskfleet.plus;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = BroadcastUpload/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
@@ -657,6 +665,7 @@
 				CODE_SIGN_ENTITLEMENTS = DeskFleetJITHelper/DeskFleetJITHelper.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DESKFLEET_APP_GROUP_IDENTIFIER = group.moe.remon.deskfleet.plus.debug;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = DeskFleetJITHelper/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.4;
@@ -666,7 +675,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = moe.remon.deskfleet.plus.jit-helper;
+				PRODUCT_BUNDLE_IDENTIFIER = moe.remon.deskfleet.plus.debug.jit-helper;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
@@ -682,6 +691,7 @@
 				CODE_SIGN_ENTITLEMENTS = DeskFleetJITHelper/DeskFleetJITHelper.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DESKFLEET_APP_GROUP_IDENTIFIER = group.moe.remon.deskfleet.plus;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = DeskFleetJITHelper/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.4;

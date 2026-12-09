@@ -1,0 +1,6 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">DeskFleet Plus Debug</string>
+    <string name="title_activity_main">DeskFleet Plus Debug</string>
+    <string name="package_name">moe.remon.deskfleet.plus.debug</string>
+</resources>

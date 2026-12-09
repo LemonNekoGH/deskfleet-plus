@@ -13,9 +13,13 @@ const signingType = env.ANDROID_SIGNING_TYPE === "apksigner"
       ? "apksigner"
       : undefined
 
+const isRelease = env.DESKFLEET_ANDROID_RELEASE === "1" || env.DESKFLEET_IOS_RELEASE === "1"
+const appId = isRelease ? "moe.remon.deskfleet.plus" : "moe.remon.deskfleet.plus.debug"
+const appName = isRelease ? "DeskFleet Plus" : "DeskFleet Plus Debug"
+
 const config: CapacitorConfig = {
-  appId: "moe.remon.deskfleet.plus",
-  appName: "DeskFleet Plus",
+  appId,
+  appName,
   webDir: "dist",
   server: serverURL
     ? {

@@ -3,7 +3,15 @@ import Foundation
 
 /// Cross-process 512-byte memory-mapped spectrum file inside the shared App Group container.
 final class OutlineAudioSharedStore {
-    static let appGroupId = "group.moe.remon.deskfleet.plus"
+    static var appGroupId: String {
+        if let configured = Bundle.main.object(forInfoDictionaryKey: "DeskFleetAppGroupIdentifier") as? String {
+            let trimmed = configured.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !trimmed.contains("$(") {
+                return trimmed
+            }
+        }
+        return "group.moe.remon.deskfleet.plus"
+    }
     static let spectrumBins = 224
     static let stereoSpectrumBytes = spectrumBins * 2
     static let heartbeatTimeoutMs: UInt64 = 5_000

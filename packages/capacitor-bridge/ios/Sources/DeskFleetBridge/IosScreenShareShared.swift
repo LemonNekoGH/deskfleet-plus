@@ -6,7 +6,15 @@ import Foundation
 /// the main DeskFleet Plus app (`DeskFleetBridge`) and the ReplayKit `BroadcastUpload`
 /// extension (and unit-tested on macOS without UIKit/ReplayKit).
 internal enum IosScreenShareProtocol {
-    static let appGroupId = "group.moe.remon.deskfleet.plus"
+    static var appGroupId: String {
+        if let configured = Bundle.main.object(forInfoDictionaryKey: "DeskFleetAppGroupIdentifier") as? String {
+            let trimmed = configured.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !trimmed.contains("$(") {
+                return trimmed
+            }
+        }
+        return "group.moe.remon.deskfleet.plus"
+    }
     static let replayKitSocketFileName = "df-screen.sock"
     static let guestBridgeHost = "10.0.2.2"
     static let coreDeviceHostIp = "10.7.0.1"
