@@ -15,15 +15,21 @@ without root access, external Termux setup, or a separate desktop host.
 - **Fork-owned surface**:
   - **Shared embedded Linux runtime (`unkernel-v8`)**: `packages/capacitor-bridge/unkernel-v8/`
     (excluded from root `Cargo.toml`) centralizes the entire mobile `unkernel + V8` runtime in
-    Rust: V8 isolate + WebAssembly `pithings/unkernel` host (`v8_engine.rs`, `build.rs` embedding
-    the MIT JS host SDK extracted via `scripts/unkernel-v8-common.ts`), native BSD socket
-    TCP/UDP/DNS `NetBackend` with host-loopback routing (`10.0.2.2` → host `127.0.0.1`, `net.rs`),
-    persistent sparse `ext4` data disk (`disk.rs`), resumable multi-chunk SHA-256 asset downloads
-    via `yet-another-ai/takanawa` (`downloader.rs`, runtime-downloaded `unkernel.wasm` Linux 7.3.4
-    + `debian.erofs` Debian 13 `aarch64` userland — zero GPL/LGPL binaries bundled in APK or IPA),
-    `AF_VSOCK` `kwtty` framed command channel (`exec_channel.rs`), daemon provisioning & lifecycle
-    state machine (`commands.rs`, `lifecycle.rs`, `manager.rs`), plus C FFI (`ffi.rs`,
-    `include/unkernel_v8_host.h`) for iOS and JNI (`jni_bridge.rs`) for Android.
+    Rust: multi-core SMP V8 isolates (`vm/engine.rs`, `vm/smp.rs`, `assets/cpu-worker.js`) +
+    WebAssembly `pithings/unkernel` v0.3.0 host (`build.rs` embedding the MIT JS host SDK extracted
+    via `scripts/unkernel-v8-common.ts`), native BSD socket TCP/UDP/DNS `NetBackend` with
+    host-loopback routing (`10.0.2.2` → host `127.0.0.1`, `vm/net.rs`), persistent sparse `ext4`
+    data disk with lock-free multi-CPU `KWBLK_F_ANY_CPU` direct reads and `.kwsnap` dirty-epoch
+    tracking (`vm/disk.rs`), sandboxed 9p host directory mounts (`/mnt/host`, `vm/host_fs.rs`),
+    resumable multi-chunk SHA-256 asset downloads via `yet-another-ai/takanawa` (`downloader.rs`,
+    runtime-downloaded `unkernel.wasm` Linux 7.3.8 + `debian.erofs` Debian 13.7 `aarch64` userland
+    with `.sha256` stamp validation — zero GPL/LGPL binaries bundled in APK or IPA), guest `zswap`
+    + `/data/swapfile` swap support, VM snapshots paired with Android/iOS background lifecycle
+    modes (`keep_online` default warm snapshot vs `suspend_on_background`), high-level `VsockHost`
+    (`vm.exec` / `vm.connect` / `vm.fetch`), Host Commands (`df-host-info`, `df-host-stats`,
+    `df-host-ping`), `kwshm` shared memory, structured runtime/JIT stats logging, daemon
+    provisioning & lifecycle state machine (`commands.rs`, `lifecycle.rs`, `manager.rs`), plus C
+    FFI (`ffi.rs`, `include/unkernel_v8_host.h`) for iOS and JNI (`jni_bridge.rs`) for Android.
   - **Android embedded host shell**: Thin Kotlin JNI host (`UnkernelDaemonHost.kt`,
     `UnkernelV8Native.kt`) backed by `libdeskfleet_unkernel_v8.so` (unpatched JIT-enabled
     `rusty_v8 v152.2.0` built via `scripts/build-android-v8.ts` / `.github/workflows/android-v8.yml`
@@ -56,9 +62,12 @@ without root access, external Termux setup, or a separate desktop host.
     and CLI-backed `localDaemonSettings` (`deskfleet-daemon settings get/set`) so mobile clients
     show live enrollment logs in `AddMachineDialog.vue` and expose `RemoteAgentSettings` and
     `WorktreeSettings` in Settings when a local daemon is active.
-  - **Mobile defaults & identity**: Separate package/bundle ID (`moe.remon.deskfleet.plus`) so
-    DeskFleet Plus installs alongside the official app; native mobile builds default to
-    `https://deskfleet.yetanother.ai` when `VITE_DESKFLEET_SERVER_URL` is unset.
+  - **Mobile defaults & identity**: Separate package/bundle ID (`moe.remon.deskfleet.plus` for
+    Release, `moe.remon.deskfleet.plus.debug` with `DeskFleet Plus Debug` display name and
+    `group.moe.remon.deskfleet.plus.debug` App Group for Debug/dev builds) so DeskFleet Plus
+    installs alongside the official app and debug builds coexist with stable releases; native
+    mobile builds default to `https://deskfleet.yetanother.ai` when `VITE_DESKFLEET_SERVER_URL` is
+    unset.
 
 ## Mobile-Only CI & Release Scope
 

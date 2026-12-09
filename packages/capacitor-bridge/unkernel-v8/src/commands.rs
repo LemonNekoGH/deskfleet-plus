@@ -13,13 +13,13 @@ pub const DAEMON_DISCOVERY_PATH: &str = "/root/.deskfleet/daemon.json";
 pub const DAEMON_RELEASE_ASSET: &str = "deskfleet-linux-arm64.tar.gz";
 pub const KERNEL_WASM_ASSET: &str = "unkernel.wasm";
 pub const KERNEL_WASM_SHA256: &str =
-    "820bc1d4e6d38f09b4e258de42278f5e02d3bb4ab694961163f8dffc9e4e9f12";
+    "d22b3b9da315ac1ac3f4553eb3df3b9f3387d5ca4d62182189722f44e3f1085e";
 pub const DISTRO_IMAGE_ASSET: &str = "debian.erofs";
 pub const DISTRO_IMAGE_SHA256: &str =
-    "220c005af53267f26ab23afe540ca1ae8416463012f9ed1b7de2d19f0e055ab9";
+    "15c80aff5089bf6cbcd82964bcecafa1bea5086aa526170bcbd4974b947cdf78";
 pub const DATA_DISK_FILENAME: &str = "deskfleet-data.img";
 pub const DEFAULT_UNKERNEL_RELEASE_BASE: &str =
-    "https://github.com/pithings/unkernel/releases/download/v0.2.0-261128-df6d726";
+    "https://github.com/pithings/unkernel/releases/download/v0.3.0-261208-e33fa0c";
 pub const UPSTREAM_DAEMON_RELEASE_BASE: &str =
     "https://github.com/yet-another-ai/deskfleet/releases";
 
@@ -53,6 +53,19 @@ pub struct DaemonProbeOutput {
 
 pub fn recommended_memory_mib(physical_memory_bytes: u64) -> u32 {
     if physical_memory_bytes >= 7 * (1 << 30) { 1024 } else { 512 }
+}
+
+pub fn recommended_cpus(physical_memory_bytes: u64) -> u32 {
+    let host_cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(2);
+    if physical_memory_bytes >= 6 * (1 << 30) && host_cores >= 4 {
+        4
+    } else if host_cores >= 2 {
+        2
+    } else {
+        1
+    }
 }
 
 pub fn recommended_code_range_mib(_physical_memory_bytes: u64) -> u32 {

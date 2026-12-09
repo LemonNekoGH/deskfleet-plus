@@ -1,4 +1,5 @@
 import Capacitor
+import DeskFleetBridge
 import UIKit
 
 class AppDelegate: NSObject, UIApplicationDelegate {
@@ -6,6 +7,9 @@ class AppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        #if DEBUG
+        DeskFleetBridge.runDebugUnkernelBenchmarkIfRequested()
+        #endif
         true
     }
 

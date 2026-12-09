@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import UiButton from "../common/UiButton.vue"
+import UiSelect from "../common/UiSelect.vue"
 import UiSwitch from "../common/UiSwitch.vue"
 import { usePlatformClient } from "../../composables/usePlatformClient.ts"
 
 import { computed, onBeforeUnmount, onMounted, ref } from "vue"
 import { useI18n } from "vue-i18n"
-import type { LocalAgentState } from "@deskfleet/client/local-agent"
+import type { LocalAgentState, LocalDaemonBackgroundMode } from "@deskfleet/client/local-agent"
 import SettingsRow from "./SettingsRow.vue"
 
 const platformClient = usePlatformClient()
@@ -83,6 +84,28 @@ async function setEnabled(enabled: boolean) {
   } finally { saving.value = false }
 }
 
+const supportsBackgroundMode = computed(
+  () => typeof platformClient.settings.setBackgroundMode === "function" && Boolean(state.value?.backgroundMode),
+)
+const backgroundModeOptions = computed(() => [
+  { value: "keep_online" as const, label: t("settings.localDaemonBackgroundKeepOnline") },
+  { value: "suspend_on_background" as const, label: t("settings.localDaemonBackgroundSuspend") },
+])
+
+async function setBackgroundMode(mode: string) {
+  if (!platformClient.settings.setBackgroundMode) return
+  if (mode !== "keep_online" && mode !== "suspend_on_background") return
+  saving.value = true
+  requestError.value = null
+  const currentRevision = revision
+  try {
+    const next = await platformClient.settings.setBackgroundMode(mode as LocalDaemonBackgroundMode)
+    if (revision === currentRevision) state.value = next
+  } catch (error) {
+    if (revision === currentRevision) requestError.value = error instanceof Error ? error.message : String(error)
+  } finally { saving.value = false }
+}
+
 onMounted(load)
 onBeforeUnmount(unsubscribe)
 </script>
@@ -104,6 +127,24 @@ onBeforeUnmount(unsubscribe)
       class="ml-2 disabled:cursor-wait"
       @update:model-value="setEnabled"
      />
+  </SettingsRow>
+  <SettingsRow
+    v-if="supportsBackgroundMode"
+    :label="t('settings.localDaemonBackgroundMode')"
+    label-id="local-agent-bg-mode-label"
+    description-id="local-agent-bg-mode-description"
+  >
+    <template #description>{{ t("settings.localDaemonBackgroundModeDescription") }}</template>
+    <UiSelect
+      :model-value="state?.backgroundMode ?? 'keep_online'"
+      :options="backgroundModeOptions"
+      :disabled="busy"
+      aria-labelledby="local-agent-bg-mode-label"
+      aria-describedby="local-agent-bg-mode-description"
+      class="min-w-44"
+      data-local-daemon-background-mode
+      @update:model-value="setBackgroundMode"
+    />
   </SettingsRow>
   <div v-if="permissions.length" data-desktop-permissions role="group" :aria-label="t('settings.desktopPermissions')" class="-mt-1 flex flex-col gap-2 px-4 pb-3 text-[13px]">
     <div

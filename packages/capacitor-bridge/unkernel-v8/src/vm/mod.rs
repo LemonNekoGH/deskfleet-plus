@@ -1,17 +1,21 @@
 // Copyright (c) DeskFleet contributors. Licensed under the Apache License, Version 2.0.
-// Low-level embedded V8 + unkernel VM runtime (engine, block disk, loopback net, console/exec queues).
+// Low-level embedded V8 + unkernel VM runtime (engine, block disk, 9p host FS, loopback net, SMP).
 #[cfg(feature = "v8-runtime")]
 mod disk;
 #[cfg(feature = "v8-runtime")]
 mod engine;
 #[cfg(feature = "v8-runtime")]
+mod host_fs;
+#[cfg(feature = "v8-runtime")]
 mod net;
+#[cfg(feature = "v8-runtime")]
+mod smp;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -29,11 +33,28 @@ struct ChannelState {
 }
 
 #[cfg_attr(not(feature = "v8-runtime"), allow(dead_code))]
+pub(crate) struct ControlRequest {
+    pub id: u64,
+    pub method: String,
+    pub params_json: String,
+}
+
+#[cfg_attr(not(feature = "v8-runtime"), allow(dead_code))]
+struct ControlState {
+    pending: VecDeque<ControlRequest>,
+    replies: HashMap<u64, Result<String, String>>,
+    closed: bool,
+}
+
+#[cfg_attr(not(feature = "v8-runtime"), allow(dead_code))]
 pub(crate) struct VmShared {
     running: AtomicBool,
     stop_requested: AtomicBool,
     channel_mu: Mutex<ChannelState>,
     host_read_cv: Condvar,
+    control_mu: Mutex<ControlState>,
+    control_cv: Condvar,
+    next_control_id: AtomicU64,
     vm_wake_mu: Mutex<bool>,
     vm_wake_cv: Condvar,
     console_file: Mutex<Option<File>>,
@@ -53,6 +74,13 @@ impl VmShared {
                 closed: false,
             }),
             host_read_cv: Condvar::new(),
+            control_mu: Mutex::new(ControlState {
+                pending: VecDeque::new(),
+                replies: HashMap::new(),
+                closed: false,
+            }),
+            control_cv: Condvar::new(),
+            next_control_id: AtomicU64::new(1),
             vm_wake_mu: Mutex::new(false),
             vm_wake_cv: Condvar::new(),
             console_file: Mutex::new(console_file),
@@ -69,6 +97,10 @@ impl VmShared {
             ch.closed = true;
         }
         self.host_read_cv.notify_all();
+        if let Ok(mut ctrl) = self.control_mu.lock() {
+            ctrl.closed = true;
+        }
+        self.control_cv.notify_all();
     }
 
     pub(crate) fn is_running(&self) -> bool {
@@ -174,6 +206,61 @@ impl VmShared {
         }
         if ch.closed { -1 } else { 0 }
     }
+
+    pub(crate) fn call_control(
+        &self,
+        method: &str,
+        params_json: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let id = self.next_control_id.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut st = self.control_mu.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return Err("VM control channel closed".into());
+            }
+            st.pending.push_back(ControlRequest {
+                id,
+                method: method.to_string(),
+                params_json: params_json.to_string(),
+            });
+        }
+        self.wake_vm();
+
+        let deadline = Instant::now() + timeout;
+        let mut st = self.control_mu.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(res) = st.replies.remove(&id) {
+                return res;
+            }
+            if st.closed {
+                return Err("VM stopped before control reply arrived".into());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!("Timed out waiting for VM control reply ({method})"));
+            }
+            let (guard, _) = self
+                .control_cv
+                .wait_timeout(st, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
+    }
+
+    pub(crate) fn drain_control_requests(&self) -> Vec<ControlRequest> {
+        self.control_mu
+            .lock()
+            .map(|mut st| st.pending.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn push_control_reply(&self, id: u64, res: Result<String, String>) {
+        if let Ok(mut st) = self.control_mu.lock() {
+            st.replies.insert(id, res);
+        }
+        self.control_cv.notify_all();
+    }
 }
 
 pub struct UnkernelV8Vm {
@@ -188,6 +275,9 @@ impl UnkernelV8Vm {
         }
         if owned.code_range_mib == 0 {
             owned.code_range_mib = 192;
+        }
+        if owned.cpus == 0 {
+            owned.cpus = 1;
         }
 
         #[cfg(not(feature = "v8-runtime"))]
@@ -257,6 +347,14 @@ impl VmHandle for UnkernelV8Vm {
     }
     fn stop(&self) {
         UnkernelV8Vm::stop(self)
+    }
+    fn call_control(
+        &self,
+        method: &str,
+        params_json: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        self.shared.call_control(method, params_json, timeout)
     }
 }
 

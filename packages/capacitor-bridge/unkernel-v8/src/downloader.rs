@@ -75,14 +75,29 @@ pub fn ensure_asset(
     fs::create_dir_all(vm_dir).map_err(|e| format!("create vm dir {}: {e}", vm_dir.display()))?;
 
     let cached_path = vm_dir.join(&spec.filename);
+    let stamp_path = vm_dir.join(format!("{}.sha256", spec.filename));
+    let verify_sha = base_url.trim_end_matches('/') == default_release_base.trim_end_matches('/')
+        && !spec.expected_sha256.is_empty();
     if let Ok(meta) = fs::metadata(&cached_path)
         && meta.len() >= spec.minimum_valid_bytes
     {
-        logger.success(&format!(
-            "Using cached {} ({}).",
+        let stamp_ok = !verify_sha
+            || fs::read_to_string(&stamp_path)
+                .map(|s| s.trim().eq_ignore_ascii_case(spec.expected_sha256.trim()))
+                .unwrap_or(false);
+        if stamp_ok {
+            logger.success(&format!(
+                "Using cached {} ({}).",
+                spec.display_name, spec.filename
+            ));
+            return Ok(cached_path);
+        }
+        logger.step(&format!(
+            "Cached {} is outdated or unverified; refreshing {}...",
             spec.display_name, spec.filename
         ));
-        return Ok(cached_path);
+        let _ = fs::remove_file(&cached_path);
+        let _ = fs::remove_file(&stamp_path);
     }
 
     if let Some(override_path) = local_override
@@ -95,7 +110,11 @@ pub fn ensure_asset(
         return Ok(override_path.to_path_buf());
     }
 
-    download_with_takanawa(spec, vm_dir, base_url, default_release_base, logger)
+    let path = download_with_takanawa(spec, vm_dir, base_url, default_release_base, logger)?;
+    if verify_sha {
+        let _ = fs::write(&stamp_path, format!("{}\n", spec.expected_sha256.trim()));
+    }
+    Ok(path)
 }
 
 struct ProgressEmitState {

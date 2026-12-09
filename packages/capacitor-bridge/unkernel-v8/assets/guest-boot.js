@@ -1,65 +1,77 @@
 // Copyright (c) DeskFleet contributors. Licensed under the Apache License, Version 2.0.
-// Boots unkernel (Linux aarch64 over WebAssembly) inside the embedded iOS V8 TXM isolate,
-// attaches read-only distro erofs + persistent sparse ext4 data disk, bridges kwnet to
-// native BSD sockets, and serves DeskFleet's framed exec channel over AF_VSOCK kwtty.
+// Boots unkernel v0.3.0 (Linux aarch64 over WebAssembly) via UnkernelCore.createKernelOn:
+// - Guest Swap (zswap on /data/swapfile or zram)
+// - High-level vsock (exec, connect, fetch, spawn)
+// - 9p Host FS mounts (/mnt/host)
+// - Host Commands (/run/kw/bin/df-host-*)
+// - Shared Memory (kwshm)
+// - VM Snapshots & automatic restore with disk generation sidecar (.kwsnap)
+// - Multi-Isolate SMP (smpKernelFromBundle + spawnCpu + KWBLK_F_ANY_CPU direct reads)
+// - Runtime & JIT statistics logging
 (function () {
   "use strict";
 
   const {
-    Kernel,
+    createKernelOn,
     NetStack,
+    FlushTracker,
+    FsError,
     bundledBoot,
     decodeKwsparse,
-    decodeVsockHeader,
-    encodeVsockPacket,
-    encodeTtyOpen,
-    encodeTtyFrame,
-    TtyFrameParser,
+    smpKernelFromBundle,
+    encodeSnapshot,
+    decodeSnapshot,
+    snapshotCpuMismatch,
+    snapshotDeviceMismatch,
+    snapshotDiskMismatch,
     F_RO,
     F_FLUSH,
     F_DISCARD,
-    TTY_PORT,
-    VSOCK_HOST_CID,
-    VSOCK_GUEST_CID,
-    VSOCK_HEADER_SIZE,
   } = globalThis.UnkernelCore;
 
   // Periodic GC hook: prevents freed dynamic kwemu Wasm modules from accumulating
-  // inside the fixed 192 MiB TXM CodeRange and keeps RSS flat.
+  // inside the fixed 192 MiB TXM CodeRange and keeps mobile RSS flat.
   if (typeof globalThis.gc === "function") {
     const OrigWasmModule = WebAssembly.Module;
     let compileCount = 0;
-    const WrappedModule = function (bytes) {
-      compileCount++;
-      if ((compileCount & 63) === 0) {
-        globalThis.gc();
-      }
-      return new OrigWasmModule(bytes);
-    };
-    WrappedModule.prototype = OrigWasmModule.prototype;
-    Object.setPrototypeOf(WrappedModule, OrigWasmModule);
-    WebAssembly.Module = WrappedModule;
+    WebAssembly.Module = new Proxy(OrigWasmModule, {
+      construct(target, args, newTarget) {
+        compileCount++;
+        if ((compileCount & 63) === 0) globalThis.gc();
+        return Reflect.construct(target, args, target);
+      },
+    });
   }
 
   const textEncoder = new TextEncoder();
   const textDecoder = new TextDecoder();
 
   // -------------------------------------------------------------------------
-  // Persistent FileDisk (read-only distro erofs & read-write ext4 data disk)
+  // Persistent FileDisk (read-only distro erofs with KWBLK_F_ANY_CPU &
+  // read-write ext4 data disk with FlushTracker + .kwsnap generation sidecar)
   // -------------------------------------------------------------------------
 
-  const DEFAULT_DATA_DISK_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB sparse APFS file
+  const DEFAULT_DATA_DISK_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB sparse file
 
-  function openFileDisk(path, readOnly) {
+  function openFileDisk(path, readOnly, identity) {
     const info = __host_disk_open(path, !!readOnly);
     const fd = info.fd;
-    const size = info.size;
-    return {
+    const size = Math.floor(info.size / 512) * 512;
+    const tracker = readOnly ? null : new FlushTracker();
+    const diskIdentity = identity || (readOnly ? `ro:${path}:${size}` : `rw:${path}`);
+
+    const dev = {
       size,
       readOnly: !!readOnly,
       flags: readOnly ? F_RO : (F_FLUSH | F_DISCARD),
       blockSize: 4096,
       persistent: !readOnly,
+      get flushSeq() {
+        return tracker ? tracker.flushSeq : 0;
+      },
+      whenFlushed(after) {
+        return tracker ? tracker.whenFlushed(after) : Promise.resolve();
+      },
       read(off, views) {
         let pos = off;
         for (const v of views) {
@@ -76,12 +88,41 @@
         }
       },
       flush() {
-        if (!readOnly) __host_disk_flush(fd);
+        if (readOnly) return;
+        const seq = tracker.begin();
+        try {
+          __host_disk_flush(fd);
+          tracker.done(seq);
+        } catch (err) {
+          tracker.done(seq);
+          throw err;
+        }
       },
       discard(off, len) {
         if (!readOnly) __host_disk_discard(fd, off, len);
       },
+      directRead() {
+        return readOnly ? { kind: "fd", fd } : undefined;
+      },
+      snapshotState() {
+        return {
+          name: path,
+          identity: diskIdentity,
+          gen: readOnly ? 0 : __host_disk_get_gen(fd),
+        };
+      },
+      snapshotSeal() {
+        const gen = readOnly ? 0 : __host_disk_seal(fd);
+        return {
+          state: { name: path, identity: diskIdentity, gen },
+          done: Promise.resolve(),
+        };
+      },
+      close() {
+        __host_disk_close(fd);
+      },
     };
+    return dev;
   }
 
   function ensureDataDiskInitialized(dataPath, mod) {
@@ -112,6 +153,93 @@
   }
 
   // -------------------------------------------------------------------------
+  // Sandboxed Host Fs adapter for unkernel 9p-over-vsock MountTable
+  // -------------------------------------------------------------------------
+
+  function rethrowFsError(err) {
+    const msg = String(err?.message ?? err ?? "");
+    const m = msg.match(/^FS_ERR:([A-Z0-9_]+):(.*)$/);
+    if (m) throw new FsError(m[1], m[2] || m[1]);
+    throw err;
+  }
+
+  function createHostFs(rootPath, readOnly) {
+    const mountId = __host_fs_register(rootPath, !!readOnly);
+    const wrapOpenFile = (fd, ro) => ({
+      read(offset, length) {
+        try { return __host_fs_read(fd, offset, length); } catch (e) { rethrowFsError(e); }
+      },
+      write: ro ? undefined : (offset, data) => {
+        try { return __host_fs_write(fd, offset, data); } catch (e) { rethrowFsError(e); }
+      },
+      getattr() {
+        try { return __host_fs_fgetattr(fd); } catch (e) { rethrowFsError(e); }
+      },
+      setattr: ro ? undefined : (attr) => {
+        try {
+          __host_fs_fsetattr(
+            fd,
+            attr.size !== undefined ? attr.size : -1,
+            attr.mode !== undefined ? attr.mode : -1,
+          );
+        } catch (e) { rethrowFsError(e); }
+      },
+      fsync() {
+        try { __host_fs_fsync(fd); } catch (e) { rethrowFsError(e); }
+      },
+      close() {
+        try { __host_fs_close(fd); } catch {}
+      },
+    });
+
+    const fs = {
+      getattr(path) {
+        try { return __host_fs_getattr(mountId, path); } catch (e) { rethrowFsError(e); }
+      },
+      readdir(path) {
+        try { return __host_fs_readdir(mountId, path); } catch (e) { rethrowFsError(e); }
+      },
+      open(path, flags) {
+        try {
+          const fd = __host_fs_open(mountId, path, !!flags.read, !!flags.write, !!flags.truncate, !!flags.append);
+          return wrapOpenFile(fd, readOnly || !flags.write);
+        } catch (e) { rethrowFsError(e); }
+      },
+      statfs() {
+        try { return __host_fs_statfs(mountId); } catch (e) { rethrowFsError(e); }
+      },
+    };
+    if (!readOnly) {
+      fs.create = (path, mode) => {
+        try {
+          const fd = __host_fs_create(mountId, path, mode ?? 0o644);
+          return wrapOpenFile(fd, false);
+        } catch (e) { rethrowFsError(e); }
+      };
+      fs.mkdir = (path, mode) => {
+        try { __host_fs_mkdir(mountId, path, mode ?? 0o755); } catch (e) { rethrowFsError(e); }
+      };
+      fs.remove = (path, isDir) => {
+        try { __host_fs_remove(mountId, path, !!isDir); } catch (e) { rethrowFsError(e); }
+      };
+      fs.rename = (from, to) => {
+        try { __host_fs_rename(mountId, from, to); } catch (e) { rethrowFsError(e); }
+      };
+      fs.setattr = (path, attr) => {
+        try {
+          __host_fs_setattr(
+            mountId,
+            path,
+            attr.size !== undefined ? attr.size : -1,
+            attr.mode !== undefined ? attr.mode : -1,
+          );
+        } catch (e) { rethrowFsError(e); }
+      };
+    }
+    return fs;
+  }
+
+  // -------------------------------------------------------------------------
   // Native BSD socket NetBackend for unkernel NetStack (TCP + UDP + DNS)
   // -------------------------------------------------------------------------
 
@@ -122,63 +250,33 @@
 
   globalThis.__on_net_event = (kind, id, a, b) => {
     switch (kind) {
-      case "tcp_connect": {
-        const c = tcpConns.get(id);
-        if (c && !c.destroyed) c.ev.onConnect();
-        break;
-      }
-      case "tcp_data": {
-        const c = tcpConns.get(id);
-        if (c && !c.destroyed) c.ev.onData(a);
-        break;
-      }
-      case "tcp_end": {
-        const c = tcpConns.get(id);
-        if (c && !c.destroyed) c.ev.onEnd();
-        break;
-      }
+      case "tcp_connect": { const c = tcpConns.get(id); if (c && !c.destroyed) c.ev.onConnect(); break; }
+      case "tcp_data": { const c = tcpConns.get(id); if (c && !c.destroyed) c.ev.onData(a); break; }
+      case "tcp_end": { const c = tcpConns.get(id); if (c && !c.destroyed) c.ev.onEnd(); break; }
       case "tcp_drain": {
         const c = tcpConns.get(id);
-        if (c && !c.destroyed) {
-          c.buffered = a || 0;
-          c.ev.onDrain();
-        }
+        if (c && !c.destroyed) { c.buffered = a || 0; c.ev.onDrain(); }
         break;
       }
       case "tcp_close": {
         const c = tcpConns.get(id);
         tcpConns.delete(id);
-        if (c && !c.destroyed) {
-          c.destroyed = true;
-          c.ev.onClose(a ? new Error(String(a)) : null);
-        }
+        if (c && !c.destroyed) { c.destroyed = true; c.ev.onClose(a ? new Error(String(a)) : null); }
         break;
       }
-      case "udp_message": {
-        const u = udpConns.get(id);
-        if (u && !u.closed) u.ev.onMessage(a);
-        break;
-      }
+      case "udp_message": { const u = udpConns.get(id); if (u && !u.closed) u.ev.onMessage(a); break; }
       case "udp_close": {
         const u = udpConns.get(id);
         udpConns.delete(id);
         if (u && !u.closed) {
           u.closed = true;
           let err = null;
-          if (a) {
-            err = new Error(String(b || a));
-            err.code = String(a);
-          }
+          if (a) { err = new Error(String(b || a)); err.code = String(a); }
           u.ev.onClose(err);
         }
         break;
       }
-      case "dns_ok": {
-        const d = dnsReqs.get(id);
-        dnsReqs.delete(id);
-        if (d) d.resolve(a);
-        break;
-      }
+      case "dns_ok": { const d = dnsReqs.get(id); dnsReqs.delete(id); if (d) d.resolve(a); break; }
       case "dns_err": {
         const d = dnsReqs.get(id);
         dnsReqs.delete(id);
@@ -200,30 +298,12 @@
         tcpConns.set(id, state);
         __host_net_tcp_connect(id, host, port);
         return {
-          write(u8) {
-            if (state.destroyed) return;
-            state.buffered += u8.byteLength;
-            __host_net_tcp_write(id, u8);
-          },
-          end() {
-            if (state.destroyed) return;
-            __host_net_tcp_end(id);
-          },
-          destroy() {
-            if (state.destroyed) return;
-            state.destroyed = true;
-            tcpConns.delete(id);
-            __host_net_tcp_destroy(id);
-          },
-          pause() {
-            if (!state.destroyed) __host_net_tcp_pause(id, true);
-          },
-          resume() {
-            if (!state.destroyed) __host_net_tcp_pause(id, false);
-          },
-          get buffered() {
-            return state.buffered;
-          },
+          write(u8) { if (!state.destroyed) { state.buffered += u8.byteLength; __host_net_tcp_write(id, u8); } },
+          end() { if (!state.destroyed) __host_net_tcp_end(id); },
+          destroy() { if (!state.destroyed) { state.destroyed = true; tcpConns.delete(id); __host_net_tcp_destroy(id); } },
+          pause() { if (!state.destroyed) __host_net_tcp_pause(id, true); },
+          resume() { if (!state.destroyed) __host_net_tcp_pause(id, false); },
+          get buffered() { return state.buffered; },
         };
       },
       udp({ host, port }, ev) {
@@ -232,15 +312,8 @@
         udpConns.set(id, state);
         __host_net_udp_open(id, host, port);
         return {
-          send(data) {
-            if (!state.closed) __host_net_udp_send(id, data);
-          },
-          close() {
-            if (state.closed) return;
-            state.closed = true;
-            udpConns.delete(id);
-            __host_net_udp_close(id);
-          },
+          send(data) { if (!state.closed) __host_net_udp_send(id, data); },
+          close() { if (!state.closed) { state.closed = true; udpConns.delete(id); __host_net_udp_close(id); } },
         };
       },
       lookup(name) {
@@ -251,391 +324,433 @@
         });
       },
       close() {
-        for (const [id, c] of tcpConns) {
-          c.destroyed = true;
-          __host_net_tcp_destroy(id);
-        }
+        for (const [id, c] of tcpConns) { c.destroyed = true; __host_net_tcp_destroy(id); }
         tcpConns.clear();
-        for (const [id, u] of udpConns) {
-          u.closed = true;
-          __host_net_udp_close(id);
-        }
+        for (const [id, u] of udpConns) { u.closed = true; __host_net_udp_close(id); }
         udpConns.clear();
       },
     };
   }
 
   // -------------------------------------------------------------------------
-  // Framed Host <-> Guest Exec Channel over AF_VSOCK kwtty (port 1022)
-  // Wire format with Swift UnkernelDaemonManager:
-  //   Request:  "<id> <utf8_len>\n<shell_script_bytes>"
-  //   Response: "<id> <exit_code> <out_len>\n<output_bytes>"
+  // SMP secondary CPU endpoint dispatcher
   // -------------------------------------------------------------------------
 
-  const VSOCK_TYPE_STREAM = 1;
-  const VSOCK_OP_REQUEST = 1;
-  const VSOCK_OP_RESPONSE = 2;
-  const VSOCK_OP_RST = 3;
-  const VSOCK_OP_SHUTDOWN = 4;
-  const VSOCK_OP_RW = 5;
-  const VSOCK_OP_CREDIT_UPDATE = 6;
-  const VSOCK_OP_CREDIT_REQUEST = 7;
-  const VSOCK_SHUTDOWN_RCV = 1;
-  const VSOCK_SHUTDOWN_SEND = 2;
+  const cpuListeners = new Map();
 
-  const TTY_OPEN = 1;
-  const TTY_OPENED = 1;
-  const TTY_DATA = 2;
-  const TTY_EXIT = 4;
-  const TTY_ERROR = 5;
-  const TTY_EOF = 7;
-  const TTY_STDERR = 8;
-
-  const VSOCK_BUF_ALLOC = 256 * 1024;
-  const TTY_CHUNK_SIZE = 4096;
-
-  class KwttyExecBridge {
-    constructor() {
-      this.kernel = null;
-      this.guestCid = VSOCK_GUEST_CID;
-      this.rxMax = 65536;
-      this.vsockReady = false;
-      this.nextLocalPort = 49152;
-      this.sessions = new Map(); // localPort -> session
-      this.pendingQueue = [];
-      this.rxBuf = new Uint8Array(0);
+  globalThis.__on_cpu_message = (workerId, msgJson, bytes) => {
+    const h = cpuListeners.get(workerId);
+    if (!h) return;
+    try {
+      const msg = JSON.parse(msgJson);
+      if (bytes !== undefined) msg.bytes = bytes;
+      h.message(msg);
+    } catch (err) {
+      h.error?.(err);
     }
+  };
 
-    attach(kernel) {
-      this.kernel = kernel;
-    }
-
-    onInit(guestCid, rxMax) {
-      this.guestCid = guestCid || VSOCK_GUEST_CID;
-      this.rxMax = Math.max(4096, rxMax || 65536);
-      this.vsockReady = true;
-      for (const req of this.pendingQueue.splice(0)) {
-        this.startRequest(req.id, req.script);
-      }
-    }
-
-    onHostBytes(chunk) {
-      if (!chunk || !chunk.length) return;
-      const merged = new Uint8Array(this.rxBuf.length + chunk.length);
-      merged.set(this.rxBuf, 0);
-      merged.set(chunk, this.rxBuf.length);
-      this.rxBuf = merged;
-      this.parseRequests();
-    }
-
-    parseRequests() {
-      while (true) {
-        const nl = this.rxBuf.indexOf(0x0a);
-        if (nl < 0) return;
-        const headerLine = textDecoder.decode(this.rxBuf.subarray(0, nl)).trim();
-        if (!headerLine) {
-          this.rxBuf = this.rxBuf.subarray(nl + 1);
-          continue;
-        }
-        const parts = headerLine.split(/\s+/);
-        if (parts.length !== 2) {
-          this.rxBuf = this.rxBuf.subarray(nl + 1);
-          continue;
-        }
-        const id = parts[0];
-        const byteLen = Number(parts[1]);
-        if (!Number.isInteger(byteLen) || byteLen < 0) {
-          this.rxBuf = this.rxBuf.subarray(nl + 1);
-          continue;
-        }
-        const total = nl + 1 + byteLen;
-        if (this.rxBuf.length < total) return;
-        const body = this.rxBuf.slice(nl + 1, total);
-        this.rxBuf = this.rxBuf.subarray(total);
-        const script = textDecoder.decode(body);
-        if (this.vsockReady) {
-          this.startRequest(id, script);
-        } else {
-          this.pendingQueue.push({ id, script });
-        }
-      }
-    }
-
-    allocPort() {
-      for (let i = 0; i < 16384; i++) {
-        const port = this.nextLocalPort++;
-        if (this.nextLocalPort > 65000) this.nextLocalPort = 49152;
-        if (!this.sessions.has(port)) return port;
-      }
-      throw new Error("vsock ephemeral ports exhausted");
-    }
-
-    sendVsock(session, op, flags = 0, payload) {
-      session.sentFwd = session.fwdCnt;
-      const pkt = encodeVsockPacket(
-        {
-          srcCid: VSOCK_HOST_CID,
-          dstCid: this.guestCid,
-          srcPort: session.localPort,
-          dstPort: TTY_PORT,
-          type: VSOCK_TYPE_STREAM,
-          op,
-          flags,
-          bufAlloc: VSOCK_BUF_ALLOC,
-          fwdCnt: session.fwdCnt,
-        },
-        payload,
-      );
-      this.kernel.vsock.deliver(pkt);
-    }
-
-    startRequest(id, script, attempt = 0) {
-      const localPort = this.allocPort();
-      const openPayload = encodeTtyOpen({
-        cols: 80,
-        rows: 24,
-        file: "/bin/sh",
-        args: ["-s"],
-        pipes: true,
-        user: "root",
-        cwd: "/root",
-      });
-      const scriptBytes = textEncoder.encode(script);
-      const txFrames = [encodeTtyFrame(TTY_OPEN, openPayload)];
-      for (let off = 0; off < scriptBytes.length; off += TTY_CHUNK_SIZE) {
-        txFrames.push(encodeTtyFrame(TTY_DATA, scriptBytes.subarray(off, off + TTY_CHUNK_SIZE)));
-      }
-      txFrames.push(encodeTtyFrame(TTY_EOF));
-
-      let totalTx = 0;
-      for (const f of txFrames) totalTx += f.length;
-      const txBuf = new Uint8Array(totalTx);
-      let pos = 0;
-      for (const f of txFrames) {
-        txBuf.set(f, pos);
-        pos += f.length;
-      }
-
-      const session = {
-        id,
-        script,
-        attempt,
-        localPort,
-        state: "connecting",
-        txBuf,
-        txOff: 0,
-        txCnt: 0,
-        peerBufAlloc: 0,
-        peerFwdCnt: 0,
-        fwdCnt: 0,
-        sentFwd: 0,
-        parser: new TtyFrameParser(),
-        outChunks: [],
-        outBytes: 0,
-        done: false,
-      };
-      this.sessions.set(localPort, session);
-      this.sendVsock(session, VSOCK_OP_REQUEST);
-    }
-
-    flushTx(session) {
-      if (session.state !== "established" || session.done) return;
-      const maxPayload = Math.max(1024, this.rxMax - VSOCK_HEADER_SIZE);
-      while (session.txOff < session.txBuf.length) {
-        const credit = session.peerBufAlloc - ((session.txCnt - session.peerFwdCnt) >>> 0);
-        if (credit <= 0) {
-          this.sendVsock(session, VSOCK_OP_CREDIT_REQUEST);
-          return;
-        }
-        const n = Math.min(session.txBuf.length - session.txOff, credit, maxPayload);
-        const slice = session.txBuf.subarray(session.txOff, session.txOff + n);
-        session.txOff += n;
-        session.txCnt = (session.txCnt + n) >>> 0;
-        this.sendVsock(session, VSOCK_OP_RW, 0, slice);
-      }
-    }
-
-    finishSession(session, exitCode, extraMsg) {
-      if (session.done) return;
-      session.done = true;
-      this.sessions.delete(session.localPort);
-      try {
-        this.sendVsock(session, VSOCK_OP_SHUTDOWN, VSOCK_SHUTDOWN_RCV | VSOCK_SHUTDOWN_SEND);
-      } catch {}
-
-      if (extraMsg) {
-        const b = textEncoder.encode(extraMsg);
-        session.outChunks.push(b);
-        session.outBytes += b.length;
-      }
-      const header = textEncoder.encode(`\n${session.id} ${exitCode} ${session.outBytes}\n`);
-      const reply = new Uint8Array(header.length + session.outBytes);
-      reply.set(header, 0);
-      let off = header.length;
-      for (const c of session.outChunks) {
-        reply.set(c, off);
-        off += c.length;
-      }
-      __host_channel_reply(reply);
-    }
-
-    onPacket(pkt) {
-      if (pkt.length < VSOCK_HEADER_SIZE) return;
-      const h = decodeVsockHeader(pkt);
-      const session = this.sessions.get(h.dstPort);
-      if (!session || session.done) {
-        if (h.op !== VSOCK_OP_RST && this.kernel) {
-          const rst = encodeVsockPacket({
-            srcCid: VSOCK_HOST_CID,
-            dstCid: h.srcCid,
-            srcPort: h.dstPort,
-            dstPort: h.srcPort,
-            type: VSOCK_TYPE_STREAM,
-            op: VSOCK_OP_RST,
-            flags: 0,
-            bufAlloc: 0,
-            fwdCnt: 0,
-          });
-          this.kernel.vsock.deliver(rst);
-        }
-        return;
-      }
-
-      session.peerBufAlloc = h.bufAlloc;
-      session.peerFwdCnt = h.fwdCnt;
-
-      if (h.op === VSOCK_OP_RESPONSE) {
-        if (session.state === "connecting") {
-          session.state = "established";
-          this.flushTx(session);
-        }
-        return;
-      }
-
-      if (h.op === VSOCK_OP_RST) {
-        if (session.state === "connecting" && session.attempt < 150) {
-          // kwbox tty serve not listening yet during early boot; retry cleanly.
-          this.sessions.delete(session.localPort);
-          const { id, script, attempt } = session;
-          setTimeout(() => this.startRequest(id, script, attempt + 1), 100);
-          return;
-        }
-        this.finishSession(session, 125, "vsock connection reset by guest\n");
-        return;
-      }
-
-      if (h.op === VSOCK_OP_CREDIT_REQUEST) {
-        this.sendVsock(session, VSOCK_OP_CREDIT_UPDATE);
-        this.flushTx(session);
-        return;
-      }
-
-      if (h.op === VSOCK_OP_CREDIT_UPDATE) {
-        this.flushTx(session);
-        return;
-      }
-
-      if (h.op === VSOCK_OP_RW && h.len > 0) {
-        const data = pkt.subarray(VSOCK_HEADER_SIZE, VSOCK_HEADER_SIZE + h.len);
-        session.fwdCnt = (session.fwdCnt + data.length) >>> 0;
-        if (((session.fwdCnt - session.sentFwd) >>> 0) >= (VSOCK_BUF_ALLOC >> 2)) {
-          this.sendVsock(session, VSOCK_OP_CREDIT_UPDATE);
-        }
-        session.parser.push(data);
-        let frame;
-        while ((frame = session.parser.next()) !== undefined) {
-          if (frame.type === TTY_DATA || frame.type === TTY_STDERR) {
-            if (frame.payload.length > 0) {
-              const copy = frame.payload.slice();
-              session.outChunks.push(copy);
-              session.outBytes += copy.length;
-            }
-          } else if (frame.type === TTY_EXIT) {
-            const how = frame.payload.length >= 1 ? frame.payload[0] : 0;
-            const code = frame.payload.length >= 2 ? frame.payload[1] : 0;
-            const exitCode = how === 0 ? code : (128 + code);
-            this.finishSession(session, exitCode);
-            return;
-          } else if (frame.type === TTY_ERROR) {
-            const msg = textDecoder.decode(frame.payload);
-            this.finishSession(session, 127, `${msg}\n`);
-            return;
-          } else if (frame.type === TTY_OPENED) {
-            // Session opened cleanly.
-          }
-        }
-        this.flushTx(session);
-        return;
-      }
-
-      if (h.op === VSOCK_OP_SHUTDOWN) {
-        if (h.flags & VSOCK_SHUTDOWN_SEND) {
-          this.finishSession(session, 0);
-        }
-      }
-    }
+  function spawnSecondaryCpu(init) {
+    const workerId = __host_spawn_cpu(init);
+    return {
+      listen(h) {
+        cpuListeners.set(workerId, h);
+      },
+      terminate() {
+        cpuListeners.delete(workerId);
+        __host_terminate_cpu(workerId);
+      },
+    };
   }
 
   // -------------------------------------------------------------------------
-  // Main boot flow
+  // Framed Host <-> Guest Exec Channel backed by high-level vm.exec()
+  // Wire format:
+  //   Request:  "<id> <utf8_len>\n<shell_script_bytes>"
+  //   Response: "\n<id> <exit_code> <out_len>\n<output_bytes>"
   // -------------------------------------------------------------------------
 
   const cfg = __host_get_config();
-  const execBridge = new KwttyExecBridge();
-  const liveJitSlots = new Set();
-  let activeKernel = null;
-  let activeNet = null;
+  let activeVm = null;
+  let bootInfo = { restored: false, bootMs: 0, cpusRequested: cfg.cpus || 1 };
   let stopping = false;
+  let statsTimer = null;
+  let rxBuf = new Uint8Array(0);
+  const pendingExecQueue = [];
+  const pendingControlQueue = [];
+  const shmHandles = new Map();
+  let nextShmHandleId = 1;
 
-  function teardownKernel() {
-    try { activeNet?.close?.(); } catch {}
-    activeNet = null;
-    execBridge.kernel = null;
-    execBridge.sessions.clear();
-    execBridge.pendingQueue.length = 0;
-    const k = activeKernel;
-    activeKernel = null;
-    if (!k) return;
-    try { k.stop(); } catch {}
-    k.log = () => {};
-    if (k.resumers && typeof k.resumers.values === "function") {
-      for (const resume of [...k.resumers.values()]) {
-        const rej = Promise.reject("stopped");
-        rej.catch(() => {});
-        try { resume(rej); } catch {}
-      }
-      k.resumers.clear();
+  function sendExecReply(id, exitCode, outputText) {
+    const body = textEncoder.encode(outputText);
+    const header = textEncoder.encode(`\n${id} ${exitCode} ${body.length}\n`);
+    const reply = new Uint8Array(header.length + body.length);
+    reply.set(header, 0);
+    reply.set(body, header.length);
+    __host_channel_reply(reply);
+  }
+
+  async function runExecRequest(id, script) {
+    if (!activeVm) {
+      sendExecReply(id, 125, "VM not ready\n");
+      return;
     }
-    if (k.jit && typeof k.jit.free === "function") {
-      for (const slot of [...liveJitSlots]) {
-        try { k.jit.free(slot); } catch {}
-      }
+    try {
+      const res = await activeVm.exec("/bin/sh", ["-s"], {
+        input: script,
+        user: "root",
+        cwd: "/root",
+        timeout: 240000,
+      });
+      const combined = (res.stdout || "") + (res.stderr || "");
+      const code = res.exitCode !== null && res.exitCode !== undefined
+        ? res.exitCode
+        : (res.signal ? 128 : 0);
+      sendExecReply(id, code, combined);
+    } catch (err) {
+      sendExecReply(id, 125, `${err?.message ?? err}\n`);
     }
-    liveJitSlots.clear();
-    try { k.resumers?.clear?.(); } catch {}
-    k.idleWake = null;
-    k.exports = undefined;
-    k.memory = undefined;
-    if (typeof globalThis.gc === "function") {
-      try { globalThis.gc(); } catch {}
+  }
+
+  function parseExecRequests() {
+    while (true) {
+      const nl = rxBuf.indexOf(0x0a);
+      if (nl < 0) return;
+      const headerLine = textDecoder.decode(rxBuf.subarray(0, nl)).trim();
+      if (!headerLine) { rxBuf = rxBuf.subarray(nl + 1); continue; }
+      const parts = headerLine.split(/\s+/);
+      if (parts.length !== 2) { rxBuf = rxBuf.subarray(nl + 1); continue; }
+      const id = parts[0];
+      const byteLen = Number(parts[1]);
+      if (!Number.isInteger(byteLen) || byteLen < 0) { rxBuf = rxBuf.subarray(nl + 1); continue; }
+      const total = nl + 1 + byteLen;
+      if (rxBuf.length < total) return;
+      const body = rxBuf.slice(nl + 1, total);
+      rxBuf = rxBuf.subarray(total);
+      const script = textDecoder.decode(body);
+      if (activeVm) {
+        void runExecRequest(id, script);
+      } else {
+        pendingExecQueue.push({ id, script });
+      }
     }
   }
 
   globalThis.__on_channel_data = (bytes) => {
-    execBridge.onHostBytes(bytes);
+    if (!bytes || !bytes.length) return;
+    const merged = new Uint8Array(rxBuf.length + bytes.length);
+    merged.set(rxBuf, 0);
+    merged.set(bytes, rxBuf.length);
+    rxBuf = merged;
+    parseExecRequests();
   };
+
+  // -------------------------------------------------------------------------
+  // Stats formatting & Control RPC dispatcher
+  // -------------------------------------------------------------------------
+
+  function collectStatsPayload() {
+    if (!activeVm) return null;
+    const s = activeVm.stats();
+    return {
+      ...s,
+      restored: bootInfo.restored,
+      bootMs: Math.round(bootInfo.bootMs * 10) / 10,
+      swapMode: cfg.swapMode || "zswap",
+      memoryMiB: activeVm.memoryMiB,
+      memory64: activeVm.memory64,
+    };
+  }
+
+  function logStatsSummary(tag) {
+    const s = collectStatsPayload();
+    if (!s) return;
+    const jit = s.jit || {};
+    const blk = s.block || {};
+    const net = s.net || {};
+    const limitNote = s.cpuLimit ? ` cpuLimit=${s.cpuLimit.reason}(req=${s.cpuLimit.requested})` : "";
+    __host_log(
+      `[unkernel-v8] stats(${tag}): cpus=${s.cpus}${limitNote} mem=${s.memoryMiB}MiB swap=${s.swapMode} restored=${s.restored} ` +
+      `sw=${s.switches} idle=${s.idles} yield=${s.yields} ` +
+      `jit(compiled=${jit.compiled ?? 0} live=${jit.live ?? 0} max=${jit.maxLive ?? 0} ret=${jit.retained ?? 0} ref=${jit.refused ?? 0} ms=${Math.round(jit.compileMs ?? 0)}) ` +
+      `blk(r=${blk.reads ?? 0} direct=${blk.direct ?? 0} w=${blk.writes ?? 0}) ` +
+      `net(rx=${net.rxPackets ?? 0} tx=${net.txPackets ?? 0})`,
+    );
+  }
+
+  function bytesToBase64(u8) {
+    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let out = "";
+    for (let i = 0; i < u8.length; i += 3) {
+      const a = u8[i], b = i + 1 < u8.length ? u8[i + 1] : 0, c = i + 2 < u8.length ? u8[i + 2] : 0;
+      const n = (a << 16) | (b << 8) | c;
+      out += chars[(n >> 18) & 63] + chars[(n >> 12) & 63] +
+        (i + 1 < u8.length ? chars[(n >> 6) & 63] : "=") +
+        (i + 2 < u8.length ? chars[n & 63] : "=");
+    }
+    return out;
+  }
+
+  function base64ToBytes(b64) {
+    const clean = String(b64 || "").replace(/[^A-Za-z0-9+/=]/g, "");
+    const table = new Int16Array(128).fill(-1);
+    const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (let i = 0; i < 64; i++) table[chars.charCodeAt(i)] = i;
+    let pad = 0;
+    if (clean.endsWith("==")) pad = 2;
+    else if (clean.endsWith("=")) pad = 1;
+    const out = new Uint8Array(((clean.length * 3) >> 2) - pad);
+    let p = 0;
+    for (let i = 0; i < clean.length; i += 4) {
+      const v0 = table[clean.charCodeAt(i)], v1 = table[clean.charCodeAt(i + 1)];
+      const v2 = clean[i + 2] === "=" ? 0 : table[clean.charCodeAt(i + 2)];
+      const v3 = clean[i + 3] === "=" ? 0 : table[clean.charCodeAt(i + 3)];
+      const n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+      if (p < out.length) out[p++] = (n >> 16) & 0xff;
+      if (p < out.length) out[p++] = (n >> 8) & 0xff;
+      if (p < out.length) out[p++] = n & 0xff;
+    }
+    return out;
+  }
+
+  async function handleControlRpc(id, method, paramsJson) {
+    if (!activeVm) {
+      __host_control_reply(id, false, "VM not ready");
+      return;
+    }
+    let params = {};
+    try {
+      if (paramsJson && paramsJson.trim()) params = JSON.parse(paramsJson);
+    } catch (e) {
+      __host_control_reply(id, false, `invalid params: ${e}`);
+      return;
+    }
+
+    try {
+      let result;
+      switch (method) {
+        case "stats": {
+          result = collectStatsPayload();
+          if (params.log) logStatsSummary(params.tag || "query");
+          break;
+        }
+        case "snapshot": {
+          const path = params.path;
+          if (!path) throw new Error("missing snapshot path");
+          const stop = !!params.stop;
+          const dropCaches = params.dropCaches !== undefined ? !!params.dropCaches : stop;
+          const t0 = performance.now();
+          logStatsSummary(stop ? "pre-suspend-snapshot" : "pre-warm-snapshot");
+          const snap = await activeVm.snapshot({ stop, dropCaches });
+          const encoded = encodeSnapshot(snap);
+          __host_write_file_atomic(path, encoded);
+          const elapsedMs = Math.round((performance.now() - t0) * 10) / 10;
+          __host_log(`[unkernel-v8] Snapshot saved (${(encoded.byteLength / (1024 * 1024)).toFixed(1)} MiB, stop=${stop}, ${elapsedMs} ms)`);
+          result = {
+            path,
+            bytes: encoded.byteLength,
+            freeBytes: snap.freeBytes || 0,
+            cpus: snap.cpus || 1,
+            elapsedMs,
+            stopped: stop,
+          };
+          break;
+        }
+        case "guest_connect_rpc": {
+          // Direct TCP round-trip to guest 127.0.0.1:<port> over vsock without spawning a shell.
+          const port = Number(params.port);
+          const payloadBytes = params.payloadBase64
+            ? base64ToBytes(params.payloadBase64)
+            : textEncoder.encode(String(params.payload || ""));
+          const sock = await activeVm.connect(port, { timeout: Number(params.timeoutMs) || 10000 });
+          try {
+            const writer = sock.writable.getWriter();
+            if (payloadBytes.length > 0) await writer.write(payloadBytes);
+            await writer.close();
+            writer.releaseLock();
+            const reader = sock.readable.getReader();
+            const chunks = [];
+            let total = 0;
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              chunks.push(value);
+              total += value.length;
+            }
+            reader.releaseLock();
+            const out = new Uint8Array(total);
+            let off = 0;
+            for (const c of chunks) { out.set(c, off); off += c.length; }
+            result = params.binary
+              ? { bytesBase64: bytesToBase64(out), bytes: out.length }
+              : { text: textDecoder.decode(out), bytes: out.length };
+          } finally {
+            await sock.close().catch(() => {});
+          }
+          break;
+        }
+        case "guest_fetch": {
+          const url = String(params.url || "");
+          const res = await activeVm.fetch(url, {
+            method: params.method || "GET",
+            headers: params.headers,
+            body: params.body,
+          });
+          const bodyText = await res.text();
+          result = { status: res.status, ok: res.ok, body: bodyText };
+          break;
+        }
+        case "shm_create": {
+          if (!activeVm.shm) throw new Error("kwshm is disabled");
+          const f = await activeVm.shm.create(String(params.name), Number(params.size));
+          const hid = nextShmHandleId++;
+          shmHandles.set(hid, f);
+          result = { handleId: hid, id: f.id, size: f.size, writable: f.writable, inPlace: f.inPlace };
+          break;
+        }
+        case "shm_open": {
+          if (!activeVm.shm) throw new Error("kwshm is disabled");
+          const f = params.id !== undefined
+            ? await activeVm.shm.openId(Number(params.id))
+            : await activeVm.shm.open(String(params.name), { readOnly: !!params.readOnly });
+          const hid = nextShmHandleId++;
+          shmHandles.set(hid, f);
+          result = { handleId: hid, id: f.id, size: f.size, writable: f.writable, inPlace: f.inPlace };
+          break;
+        }
+        case "shm_write": {
+          const f = shmHandles.get(Number(params.handleId));
+          if (!f) throw new Error("unknown shm handle");
+          const data = params.bytesBase64
+            ? base64ToBytes(params.bytesBase64)
+            : textEncoder.encode(String(params.text || ""));
+          await f.write(Number(params.offset) || 0, data);
+          result = { written: data.length };
+          break;
+        }
+        case "shm_read": {
+          const f = shmHandles.get(Number(params.handleId));
+          if (!f) throw new Error("unknown shm handle");
+          const off = Number(params.offset) || 0;
+          const len = params.length !== undefined ? Number(params.length) : (f.size - off);
+          const data = f.inPlace ? f.readSync(off, len) : await f.read(off, len);
+          result = params.binary
+            ? { bytesBase64: bytesToBase64(data), bytes: data.length }
+            : { text: textDecoder.decode(data), bytes: data.length };
+          break;
+        }
+        case "shm_close": {
+          const hid = Number(params.handleId);
+          const f = shmHandles.get(hid);
+          shmHandles.delete(hid);
+          if (f) await f.close();
+          result = { closed: true };
+          break;
+        }
+        case "shm_bench": {
+          // Zero-copy in-place shm transfer throughput benchmark (writes & reads sizeBytes * rounds).
+          if (!activeVm.shm) throw new Error("kwshm is disabled");
+          const sizeBytes = Math.max(4096, Number(params.sizeBytes) || (1024 * 1024));
+          const rounds = Math.max(1, Number(params.rounds) || 20);
+          const name = String(params.name || "df_bench");
+          const f = await activeVm.shm.create(name, sizeBytes);
+          try {
+            const pattern = new Uint8Array(sizeBytes);
+            for (let i = 0; i < sizeBytes; i += 4096) pattern[i] = (i >> 12) & 0xff;
+            const tw0 = performance.now();
+            for (let r = 0; r < rounds; r++) {
+              await f.write(0, pattern);
+            }
+            const writeMs = performance.now() - tw0;
+            const tr0 = performance.now();
+            let checksum = 0;
+            for (let r = 0; r < rounds; r++) {
+              const views = f.views();
+              for (const v of views) checksum = (checksum + v[0]) & 0xffffffff;
+            }
+            const readViewsMs = performance.now() - tr0;
+            const trc0 = performance.now();
+            for (let r = 0; r < rounds; r++) {
+              const copy = f.readSync(0, sizeBytes);
+              checksum = (checksum + copy[0]) & 0xffffffff;
+            }
+            const readCopyMs = performance.now() - trc0;
+            result = {
+              sizeBytes,
+              rounds,
+              inPlace: f.inPlace,
+              writeMs: Math.round(writeMs * 100) / 100,
+              readViewsMs: Math.round(readViewsMs * 100) / 100,
+              readCopyMs: Math.round(readCopyMs * 100) / 100,
+              writeMiBs: Math.round(((sizeBytes * rounds) / (1024 * 1024)) / (writeMs / 1000) * 10) / 10,
+              readViewsMiBs: Math.round(((sizeBytes * rounds) / (1024 * 1024)) / (readViewsMs / 1000) * 10) / 10,
+              readCopyMiBs: Math.round(((sizeBytes * rounds) / (1024 * 1024)) / (readCopyMs / 1000) * 10) / 10,
+              checksum,
+            };
+          } finally {
+            await f.close();
+          }
+          break;
+        }
+        case "mount_host": {
+          const guestPath = String(params.guestPath || "");
+          const hostPath = String(params.hostPath || "");
+          const readOnly = !!params.readOnly;
+          const m = await activeVm.mount(guestPath, createHostFs(hostPath, readOnly), { readOnly });
+          result = { path: m.path, mounted: m.mounted };
+          break;
+        }
+        default:
+          throw new Error(`unknown control method: ${method}`);
+      }
+      __host_control_reply(id, true, JSON.stringify(result ?? {}));
+    } catch (err) {
+      __host_control_reply(id, false, String(err?.message ?? err));
+    }
+  }
+
+  globalThis.__on_host_control = (id, method, paramsJson) => {
+    if (activeVm) {
+      void handleControlRpc(id, method, paramsJson);
+    } else {
+      pendingControlQueue.push({ id, method, paramsJson });
+    }
+  };
+
+  // -------------------------------------------------------------------------
+  // Graceful shutdown & teardown
+  // -------------------------------------------------------------------------
+
+  async function shutdownVm() {
+    if (statsTimer !== null) {
+      clearInterval(statsTimer);
+      statsTimer = null;
+    }
+    logStatsSummary("shutdown");
+    for (const f of shmHandles.values()) {
+      try { await f.close(); } catch {}
+    }
+    shmHandles.clear();
+    const vm = activeVm;
+    activeVm = null;
+    if (vm) {
+      try { await vm.stop({ code: 0, reason: "host stop" }); } catch {}
+    }
+    if (typeof globalThis.gc === "function") {
+      try { globalThis.gc(); } catch {}
+    }
+  }
 
   globalThis.__on_host_stop = () => {
     if (stopping) return;
     stopping = true;
     __host_log("[unkernel-v8] Graceful shutdown requested...");
     const finish = () => {
-      teardownKernel();
-      Promise.resolve().then(() => __host_exit(0));
+      shutdownVm().finally(() => Promise.resolve().then(() => __host_exit(0)));
     };
-    if (activeKernel && typeof activeKernel.requestSync === "function") {
+    if (activeVm) {
       Promise.race([
-        activeKernel.requestSync().catch(() => {}),
+        activeVm.sync({ timeout: 1500 }).catch(() => false),
         new Promise((r) => setTimeout(r, 1500)),
       ]).then(finish, finish);
     } else {
@@ -643,71 +758,171 @@
     }
   };
 
+  // -------------------------------------------------------------------------
+  // Main boot / restore flow
+  // -------------------------------------------------------------------------
+
+  async function loadKernelMod(wantSmp) {
+    if (wantSmp) {
+      const raw = __host_read_file(cfg.kernelWasmPath);
+      const patched = await smpKernelFromBundle(raw);
+      return __host_get_or_compile_kernel_wasm(cfg.kernelWasmPath, true, patched);
+    }
+    return __host_get_or_compile_kernel_wasm(cfg.kernelWasmPath, false);
+  }
+
   async function main() {
     const t0 = performance.now();
-    __host_log(`[unkernel-v8] Loading kernel wasm: ${cfg.kernelWasmPath}`);
-    const mod = typeof __host_get_or_compile_kernel_wasm === "function"
-      ? __host_get_or_compile_kernel_wasm(cfg.kernelWasmPath)
-      : new WebAssembly.Module(__host_read_file(cfg.kernelWasmPath));
+    const requestedCpus = Math.max(1, Math.min(16, Number(cfg.cpus) || 1));
+    const wantSmp = requestedCpus > 1;
+    __host_log(`[unkernel-v8] Loading kernel wasm (cpus=${requestedCpus}, swap=${cfg.swapMode || "zswap"}): ${cfg.kernelWasmPath}`);
+    const mod = await loadKernelMod(wantSmp);
     __host_log(`[unkernel-v8] Kernel wasm ready in ${(performance.now() - t0).toFixed(1)} ms`);
 
     const disks = [];
     if (cfg.distroDiskPath) {
-      disks.push(openFileDisk(cfg.distroDiskPath, true));
+      const distroId = cfg.distroSha256 ? `sha256:${cfg.distroSha256}` : undefined;
+      disks.push(openFileDisk(cfg.distroDiskPath, true, distroId));
     }
     if (cfg.dataDiskPath) {
       ensureDataDiskInitialized(cfg.dataDiskPath, mod);
-      disks.push(openFileDisk(cfg.dataDiskPath, false));
+      disks.push(openFileDisk(cfg.dataDiskPath, false, `kwdata:${cfg.dataDiskPath}`));
     }
 
-    const netStack = cfg.enableNetwork
+    const buildMounts = () => {
+      const m = {};
+      if (Array.isArray(cfg.hostMounts)) {
+        for (const item of cfg.hostMounts) {
+          if (item && item.guestPath && item.hostPath) {
+            m[item.guestPath] = {
+              fs: createHostFs(item.hostPath, !!item.readOnly),
+              readOnly: !!item.readOnly,
+            };
+          }
+        }
+      }
+      return Object.keys(m).length > 0 ? m : undefined;
+    };
+
+    const commands = {
+      "df-host-info": () => JSON.stringify({
+        platform: cfg.hostPlatform || "mobile",
+        versionName: cfg.versionName || "0.0.0",
+        memoryMiB: activeVm?.memoryMiB ?? cfg.memoryMiB,
+        cpus: activeVm?.stats().cpus ?? requestedCpus,
+        swapMode: cfg.swapMode || "zswap",
+        shm: cfg.enableShm !== false,
+        mounts: (cfg.hostMounts || []).map((m) => ({ guestPath: m.guestPath, readOnly: !!m.readOnly })),
+      }) + "\n",
+      "df-host-stats": () => JSON.stringify(collectStatsPayload() || {}) + "\n",
+      "df-host-ping": (c) => `pong ${c.args.join(" ")}\n`,
+    };
+
+    const swapOpts = {};
+    const swapMode = String(cfg.swapMode || "zswap");
+    if (swapMode === "zswap" && cfg.dataDiskPath) {
+      swapOpts.zswap = cfg.swapSizeMiB || true;
+    } else if (swapMode === "zram" || (swapMode === "zswap" && !cfg.dataDiskPath)) {
+      swapOpts.zram = cfg.swapSizeMiB || true;
+    }
+
+    const platform = {
+      defaultKernel: () => mod,
+      spawnCpu: spawnSecondaryCpu,
+      whyNoCpus: () => undefined,
+    };
+
+    const makeNet = () => cfg.enableNetwork
       ? new NetStack({
           backend: createNativeNetBackend(),
           hostLoopback: true,
           log: (m) => __host_log(`[net] ${m}`),
         })
       : undefined;
-    activeNet = netStack;
 
-    const kernel = new Kernel({
-      module: mod,
-      memoryMiB: cfg.memoryMiB || 512,
-      memoryFallbackMiB: [768, 512, 384],
-      disks,
-      net: netStack,
-      vsock: true,
-      jit: true,
-      write: (bytes) => __host_console_write(bytes),
-      log: (msg) => __host_log(`[kernel] ${msg}`),
-      onVsockInit: (cid, rxMax) => execBridge.onInit(cid, rxMax),
-      onVsockPacket: (pkt) => execBridge.onPacket(pkt),
-      onStage: (stage, detail) => {
-        if (stage === "memory" && detail) {
-          __host_log(`[unkernel-v8] Memory allocated: ${detail.mib} MiB (memory64=${detail.memory64})`);
-        } else if (stage === "start") {
-          __host_log(`[unkernel-v8] Kernel entered at ${(performance.now() - t0).toFixed(1)} ms`);
+    let restoreSnap = undefined;
+    if (cfg.restoreSnapshotPath && __host_file_exists(cfg.restoreSnapshotPath)) {
+      try {
+        const rawSnap = __host_read_file(cfg.restoreSnapshotPath);
+        const decoded = decodeSnapshot(rawSnap);
+        const diskErr = snapshotDiskMismatch(decoded, disks);
+        const cpuErr = snapshotCpuMismatch(decoded, requestedCpus);
+        if (diskErr || cpuErr) {
+          __host_log(`[unkernel-v8] Skipping stale snapshot (${diskErr || cpuErr}); cold booting.`);
+          __host_delete_file(cfg.restoreSnapshotPath);
+        } else {
+          restoreSnap = decoded;
+          __host_log(`[unkernel-v8] Restoring VM from snapshot ${cfg.restoreSnapshotPath}...`);
         }
-      },
-    });
-    activeKernel = kernel;
-    if (kernel.jit && typeof kernel.jit.compile === "function" && typeof kernel.jit.free === "function") {
-      const origCompile = kernel.jit.compile.bind(kernel.jit);
-      const origFree = kernel.jit.free.bind(kernel.jit);
-      kernel.jit.compile = (ptr, len, slot, flags) => {
-        const rc = origCompile(ptr, len, slot, flags);
-        if (rc === 0) liveJitSlots.add(slot);
-        return rc;
-      };
-      kernel.jit.free = (slot) => {
-        liveJitSlots.delete(slot);
-        return origFree(slot);
-      };
+      } catch (err) {
+        __host_log(`[unkernel-v8] Corrupt snapshot ignored (${err?.message ?? err}); cold booting.`);
+        __host_delete_file(cfg.restoreSnapshotPath);
+      }
     }
-    execBridge.attach(kernel);
 
-    const exit = await kernel.boot();
+    const bootWith = async (snap) => createKernelOn(
+      platform,
+      {
+        kernel: mod,
+        memoryMiB: cfg.memoryMiB || 512,
+        memoryFallbackMiB: [768, 512, 384],
+        cpus: requestedCpus,
+        disks,
+        net: makeNet(),
+        vsock: true,
+        shm: cfg.enableShm !== false,
+        jit: true,
+        mounts: buildMounts(),
+        commands,
+        ...swapOpts,
+        ...(snap ? { restore: snap } : {}),
+        log: (msg) => __host_log(`[kernel] ${msg}`),
+        onProgress: (p) => {
+          if (p.stage === "memory") {
+            __host_log(`[unkernel-v8] Memory allocated: ${p.mib} MiB (memory64=${p.memory64})`);
+          } else if (p.stage === "start") {
+            __host_log(`[unkernel-v8] Kernel entered at ${(performance.now() - t0).toFixed(1)} ms`);
+          }
+        },
+      },
+    );
+
+    let vm;
+    try {
+      vm = await bootWith(restoreSnap);
+    } catch (err) {
+      if (restoreSnap) {
+        __host_log(`[unkernel-v8] Snapshot restore failed (${err?.message ?? err}); falling back to cold boot.`);
+        __host_delete_file(cfg.restoreSnapshotPath);
+        restoreSnap = undefined;
+        vm = await bootWith(undefined);
+      } else {
+        throw err;
+      }
+    }
+
+    vm.onOutput((bytes) => __host_console_write(bytes));
+    activeVm = vm;
+    bootInfo = {
+      restored: !!restoreSnap,
+      bootMs: performance.now() - t0,
+      cpusRequested: requestedCpus,
+    };
+    logStatsSummary(bootInfo.restored ? "restored" : "booted");
+
+    // Flush any queued exec or control calls that arrived during kernel startup.
+    for (const req of pendingExecQueue.splice(0)) {
+      void runExecRequest(req.id, req.script);
+    }
+    for (const req of pendingControlQueue.splice(0)) {
+      void handleControlRpc(req.id, req.method, req.paramsJson);
+    }
+
+    statsTimer = setInterval(() => logStatsSummary("periodic"), 60000);
+
+    const exit = await vm.exited;
     __host_log(`[unkernel-v8] Kernel exited: kind=${exit.kind} code=${exit.code} reason=${exit.reason}`);
-    teardownKernel();
+    await shutdownVm();
     __host_exit(exit.code || 0);
   }
 

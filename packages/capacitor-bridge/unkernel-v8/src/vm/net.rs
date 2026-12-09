@@ -335,15 +335,15 @@ fn run_io_loop(
                         if st.write_queue.len() >= TCP_DRAIN_WATERMARK {
                             st.was_high_water = true;
                         }
-                        if !st.connecting {
-                            if let Err(err_msg) = flush_tcp_writes(id, st, &ev_q, &vm_wake) {
-                                let fd = st.fd;
-                                tcps.remove(&id);
-                                unsafe {
-                                    libc::close(fd);
-                                }
-                                push_event(&ev_q, &vm_wake, NetEvent::TcpClose(id, Some(err_msg)));
+                        if !st.connecting
+                            && let Err(err_msg) = flush_tcp_writes(id, st, &ev_q, &vm_wake)
+                        {
+                            let fd = st.fd;
+                            tcps.remove(&id);
+                            unsafe {
+                                libc::close(fd);
                             }
+                            push_event(&ev_q, &vm_wake, NetEvent::TcpClose(id, Some(err_msg)));
                         }
                     }
                 }
@@ -699,16 +699,16 @@ fn handle_tcp_revents(
         return;
     }
 
-    if revents & libc::POLLOUT != 0 {
-        if let Err(err_msg) = flush_tcp_writes(id, st, ev_q, vm_wake) {
-            let fd = st.fd;
-            tcps.remove(&id);
-            unsafe {
-                libc::close(fd);
-            }
-            push_event(ev_q, vm_wake, NetEvent::TcpClose(id, Some(err_msg)));
-            return;
+    if revents & libc::POLLOUT != 0
+        && let Err(err_msg) = flush_tcp_writes(id, st, ev_q, vm_wake)
+    {
+        let fd = st.fd;
+        tcps.remove(&id);
+        unsafe {
+            libc::close(fd);
         }
+        push_event(ev_q, vm_wake, NetEvent::TcpClose(id, Some(err_msg)));
+        return;
     }
 
     if revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
@@ -755,17 +755,17 @@ fn handle_tcp_revents(
         }
     }
 
-    if revents & libc::POLLERR != 0 {
-        if let Some(st) = tcps.remove(&id) {
-            unsafe {
-                libc::close(st.fd);
-            }
-            push_event(
-                ev_q,
-                vm_wake,
-                NetEvent::TcpClose(id, Some("socket error".into())),
-            );
+    if revents & libc::POLLERR != 0
+        && let Some(st) = tcps.remove(&id)
+    {
+        unsafe {
+            libc::close(st.fd);
         }
+        push_event(
+            ev_q,
+            vm_wake,
+            NetEvent::TcpClose(id, Some("socket error".into())),
+        );
     }
 }
 

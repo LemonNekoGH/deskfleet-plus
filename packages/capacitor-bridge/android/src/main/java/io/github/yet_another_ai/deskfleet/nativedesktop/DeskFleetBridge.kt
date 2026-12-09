@@ -3,7 +3,9 @@ package io.github.yet_another_ai.deskfleet.nativedesktop
 import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.ComponentCallbacks2
 import android.content.Intent
+import android.content.res.Configuration
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.ConnectivityManager
@@ -52,6 +54,7 @@ class DeskFleetBridge : Plugin() {
     private var stopWirelessAdbListener: (() -> Unit)? = null
     private var stopDaemonLogListener: (() -> Unit)? = null
     private var stopDaemonStateListener: (() -> Unit)? = null
+    private var memoryCallbacks: ComponentCallbacks2? = null
     private val portsExecutor = Executors.newCachedThreadPool()
 
     override fun load() {
@@ -78,6 +81,21 @@ class DeskFleetBridge : Plugin() {
         stopDaemonStateListener = host.addStateListener { stateJson ->
             notifyListeners("localDaemonState", JSObject(stateJson))
         }
+        memoryCallbacks?.let { context.applicationContext.unregisterComponentCallbacks(it) }
+        val cb = object : ComponentCallbacks2 {
+            override fun onTrimMemory(level: Int) {
+                if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL || level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE) {
+                    host.onMemoryWarning()
+                }
+            }
+            override fun onConfigurationChanged(newConfig: Configuration) {}
+            @Deprecated("Deprecated in Java")
+            override fun onLowMemory() {
+                host.onMemoryWarning()
+            }
+        }
+        memoryCallbacks = cb
+        context.applicationContext.registerComponentCallbacks(cb)
         host.autoStartIfEnabled()
     }
 
@@ -161,6 +179,34 @@ class DeskFleetBridge : Plugin() {
         Thread {
             runCatching { JSObject(daemon().setEnabled(enabled)) }
                 .fold(call::resolve) { call.reject(it.message ?: "Failed to update local daemon enabled state") }
+        }.start()
+    }
+
+    @PluginMethod
+    fun localDaemonSetBackgroundMode(call: PluginCall) {
+        val mode = call.getString("mode")?.takeIf { it.isNotBlank() }
+            ?: return call.reject("Missing background mode")
+        Thread {
+            runCatching { JSObject(daemon().setBackgroundMode(mode)) }
+                .fold(call::resolve) { call.reject(it.message ?: "Failed to update background mode") }
+        }.start()
+    }
+
+    @PluginMethod
+    fun localDaemonRuntimeStats(call: PluginCall) {
+        val log = call.getBoolean("log") ?: true
+        Thread {
+            runCatching { JSObject(daemon().runtimeStats(log)) }
+                .fold(call::resolve) { call.reject(it.message ?: "Failed to query runtime stats") }
+        }.start()
+    }
+
+    @PluginMethod
+    fun localDaemonSaveSnapshot(call: PluginCall) {
+        val stop = call.getBoolean("stop") ?: false
+        Thread {
+            runCatching { JSObject(daemon().saveSnapshot(stop)) }
+                .fold(call::resolve) { call.reject(it.message ?: "Failed to save VM snapshot") }
         }.start()
     }
 
@@ -634,11 +680,21 @@ class DeskFleetBridge : Plugin() {
 
     override fun handleOnPause() {
         Handler(Looper.getMainLooper()).post { speechInput?.pause() }
+        daemon().onBackground()
         super.handleOnPause()
+    }
+
+    override fun handleOnResume() {
+        super.handleOnResume()
+        daemon().onForeground()
     }
 
     override fun handleOnDestroy() {
         liveBridges.remove(this)
+        memoryCallbacks?.let {
+            runCatching { context.applicationContext.unregisterComponentCallbacks(it) }
+        }
+        memoryCallbacks = null
         stopWirelessAdbListener?.invoke()
         stopWirelessAdbListener = null
         stopDaemonLogListener?.invoke()

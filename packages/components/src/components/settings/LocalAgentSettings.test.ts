@@ -3,6 +3,7 @@ import { flushPromises, mount, type VueWrapper } from "@vue/test-utils"
 import { afterEach, beforeEach, expect, test, vi } from "vitest"
 import type { LocalAgentState } from "@deskfleet/client/local-agent"
 import { i18n } from "../../i18n/index.ts"
+import UiSelect from "../common/UiSelect.vue"
 import LocalAgentSettings from "./LocalAgentSettings.vue"
 
 let wrapper: VueWrapper | undefined
@@ -259,4 +260,24 @@ test("X11 access failures keep the Agent running and never suggest Portal consen
   changed({ ...running, linuxDesktopBackend: "x11", screenCapturePermission: { status: "not-required" }, accessibilityPermission: { status: "not-required" } })
   await flushPromises()
   expect(view.find("[data-desktop-permissions]").exists()).toBe(false)
+})
+
+test("renders mobile background mode selector when supported and persists mode changes", async () => {
+  const setBackgroundMode = vi.fn().mockResolvedValue({ ...running, backgroundMode: "suspend_on_background" })
+  const originalSetter = platformClient.settings.setBackgroundMode
+  platformClient.settings.setBackgroundMode = setBackgroundMode
+  vi.mocked(platformClient.settings.get).mockResolvedValue({ ...running, backgroundMode: "keep_online" })
+  try {
+    const view = render()
+    await flushPromises()
+    const select = view.findComponent(UiSelect)
+    expect(select.exists()).toBe(true)
+    expect(select.props("modelValue")).toBe("keep_online")
+    select.vm.$emit("update:modelValue", "suspend_on_background")
+    await flushPromises()
+    expect(setBackgroundMode).toHaveBeenCalledExactlyOnceWith("suspend_on_background")
+    expect(select.props("modelValue")).toBe("suspend_on_background")
+  } finally {
+    platformClient.settings.setBackgroundMode = originalSetter
+  }
 })

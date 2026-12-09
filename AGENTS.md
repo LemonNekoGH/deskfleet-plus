@@ -19,14 +19,18 @@ changing mobile daemon runtimes, mobile CI/release workflows, or syncing upstrea
     streaming setup logs, CLI-backed host settings (`deskfleet-daemon settings`), and
     Wireless ADB APIs to `apps/web` and `packages/components`.
   - **Shared embedded Linux runtime (`unkernel-v8`)**: `packages/capacitor-bridge/unkernel-v8/`
-    (excluded from root `Cargo.toml`) owns the unified Rust V8 + `pithings/unkernel` runtime,
-    resumable SHA-256 asset downloads via `yet-another-ai/takanawa`, `AF_VSOCK` `kwtty` exec
-    channel, host-loopback socket stack (`10.0.2.2 -> 127.0.0.1`), sparse `ext4` data disk,
-    lifecycle state machine, and daemon orchestration commands. Both Android (`libdeskfleet_unkernel_v8.so`
-    via JNI) and iOS (`UnkernelV8Runtime.xcframework` via C FFI) embed the MIT `unkernel` JS SDK
-    at build time (`scripts/unkernel-v8-common.ts` + `build.rs`), download `unkernel.wasm`
-    (Linux 7.3.4) and `debian.erofs` (`aarch64` userland) on-device with SHA-256 verification
-    (100% zero GPL/LGPL in APK and IPA), and fetch upstream's native `deskfleet-linux-arm64.tar.gz`
+    (excluded from root `Cargo.toml`) owns the unified Rust V8 + `pithings/unkernel` v0.3.0
+    runtime, resumable SHA-256 asset downloads via `yet-another-ai/takanawa`, high-level
+    `VsockHost` (`vm.exec` / `vm.connect` / `vm.fetch`), multi-core SMP isolates (`smp.rs` +
+    `KWBLK_F_ANY_CPU`), guest `zswap` swap, VM snapshots with Android/iOS background modes
+    (`keep_online` vs `suspend_on_background`), sandboxed 9p host mounts (`/mnt/host`), Host
+    Commands (`df-host-*`), `kwshm` shared memory, runtime/JIT stats logging, host-loopback
+    socket stack (`10.0.2.2 -> 127.0.0.1`), sparse `ext4` data disk, lifecycle state machine, and
+    daemon orchestration commands. Both Android (`libdeskfleet_unkernel_v8.so` via JNI) and iOS
+    (`UnkernelV8Runtime.xcframework` via C FFI) embed the MIT `unkernel` JS SDK at build time
+    (`scripts/unkernel-v8-common.ts` + `build.rs`), download `unkernel.wasm` (Linux 7.3.8) and
+    `debian.erofs` (Debian 13.7 `aarch64` userland) on-device with SHA-256 verification (100%
+    zero GPL/LGPL in APK and IPA), and fetch upstream's native `deskfleet-linux-arm64.tar.gz`
     daemon inside the guest.
   - **Android**: `packages/capacitor-bridge/android/` (`UnkernelDaemonHost.kt`,
     `UnkernelV8Native.kt`, `LocalDaemonService.kt`, `WirelessAdbManager.kt`,
