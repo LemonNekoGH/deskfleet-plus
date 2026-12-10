@@ -10,7 +10,7 @@ class AppDelegate: NSObject, UIApplicationDelegate {
         #if DEBUG
         DeskFleetBridge.runDebugUnkernelBenchmarkIfRequested()
         #endif
-        true
+        return true
     }
 
     func application(
