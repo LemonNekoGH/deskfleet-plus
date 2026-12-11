@@ -18,6 +18,11 @@ function fixture({ autoAnswerApplied = true, autoInputReady = true, autoVideoRea
   let receive!: (event: ViewerEvent) => void
   const listeners = new Set<(event: CentralEvent) => void>()
   const emit = (event: CentralEvent) => { for (const listener of [...listeners]) listener(event) }
+  const hostClosed = (state: "closed" | "failed") => {
+    const event = { kind: "stateChanged", state } as const
+    emit({ type: "peerEvent", peerId: "peer", event })
+    emit({ type: "peerRevoked", peerId: "peer", reason: "peer_closed" })
+  }
   const unsubscribe = vi.fn()
   let grants = 0
   let requestedControl = control
@@ -31,7 +36,7 @@ function fixture({ autoAnswerApplied = true, autoInputReady = true, autoVideoRea
   }
   const child = { send: vi.fn((command: ViewerCommand) => {
     if (command.type === "start") requestedControl = command.control
-    if (command.type === "setControl" && autoConfigured) queueMicrotask(() => receive({ type: "controlConfigured", control: command.control }))
+    if (command.type === "configure" && autoConfigured) queueMicrotask(() => receive({ type: "configured", control: command.control, audio: command.audio }))
     if (command.type === "stop" && autoStopped) queueMicrotask(() => receive({ type: "stopped" }))
     if (command.type === "answer") queueMicrotask(() => {
       if (autoAnswerApplied) receive({ type: "answerApplied" })
@@ -48,7 +53,7 @@ function fixture({ autoAnswerApplied = true, autoInputReady = true, autoVideoRea
     return session
   }
   return { central, child, spawn, failed, ended, unsubscribe, open,
-    receive: (event: ViewerEvent) => receive(event), emit: (event: CentralEvent) => emit(event) }
+    receive: (event: ViewerEvent) => receive(event), emit: (event: CentralEvent) => emit(event), hostClosed }
 }
 
 test("native signaling buffers early ICE and starts H264 capture only after answer and connection", async () => {
@@ -74,7 +79,7 @@ test("native signaling buffers early ICE and starts H264 capture only after answ
   await session.ready
   expect(f.child.send.mock.calls.filter(([command]) => ["answer", "candidate"].includes(command.type))).toEqual([[{ type: "answer", sdp: "answer" }], [{ type: "candidate", candidate: remote }]])
   expect(f.central.candidatePeer).toHaveBeenCalledWith("peer", local)
-  expect(f.central.startPeer).toHaveBeenCalledWith("peer", { displayId: 7, control: true })
+  expect(f.central.startPeer).toHaveBeenCalledWith("peer", { displayId: 7, control: true, audio: true })
   f.receive({ type: "connected" })
   expect(f.central.startPeer).toHaveBeenCalledOnce()
   f.receive({ type: "closed" })
@@ -261,6 +266,28 @@ test("missing input readiness times out and releases the capture and grant", asy
   await vi.waitFor(() => expect(f.central.closePeer).toHaveBeenCalledOnce())
 })
 
+test.each(["inputReady", "configured"] as const)("%s stops the input deadline while the first decoded frame is pending", async acknowledgement => {
+  vi.useFakeTimers()
+  const f = fixture({ autoInputReady: false, autoVideoReady: false, autoConfigured: false })
+  const session = f.open()
+  await vi.waitFor(() => expect(f.child.send).toHaveBeenCalledWith(expect.objectContaining({ type: "start" })))
+  f.receive({ type: "offer", sdp: "offer" })
+  f.receive({ type: "connected" })
+  await vi.waitFor(() => expect(f.central.startPeer).toHaveBeenCalledOnce())
+  if (acknowledgement === "configured") {
+    f.receive({ type: "setControl", control: false })
+    expect(f.child.send).toHaveBeenCalledWith({ type: "configure", control: false, audio: true })
+    f.receive({ type: "configured", control: false, audio: true })
+  } else {
+    f.receive({ type: "inputReady" })
+  }
+  await vi.advanceTimersByTimeAsync(10_001)
+  expect(f.central.closePeer).not.toHaveBeenCalled()
+  f.receive({ type: "videoReady" })
+  await session.ready
+  expect(f.central.createPeer).toHaveBeenCalledOnce()
+})
+
 test("view-only startup does not wait for an input channel", async () => {
   const f = fixture({ control: false })
   const session = f.open()
@@ -268,7 +295,7 @@ test("view-only startup does not wait for an input channel", async () => {
   f.receive({ type: "offer", sdp: "offer" })
   f.receive({ type: "connected" })
   await session.ready
-  expect(f.central.startPeer).toHaveBeenCalledWith("peer", { displayId: 7 })
+  expect(f.central.startPeer).toHaveBeenCalledWith("peer", { displayId: 7, audio: true })
 })
 
 test.each(["success", "encoder failure"])("slow connection setup leaves time for capture %s", async outcome => {
@@ -421,7 +448,7 @@ test("capture alone cannot mark an undecodable stream ready", async () => {
   await session.ready
 })
 
-test.each(["closed", "failed", "native"])("%s before the start RPC rejects preserves encoder fallback", async source => {
+test.each(["closed", "failed", "native"] as const)("%s before the start RPC rejects preserves encoder fallback", async source => {
   const f = fixture({ viewerCodecs: ["av1", "h265", "h264"] })
   const starting = deferred<void>()
   f.central.startPeer.mockReturnValueOnce(starting.promise)
@@ -431,7 +458,7 @@ test.each(["closed", "failed", "native"])("%s before the start RPC rejects prese
   await vi.waitFor(() => expect(f.central.startPeer).toHaveBeenCalledOnce())
   if (source === "native") {
     f.receive({ type: "error", error: "desktop input channel closed" })
-  } else f.emit({ type: "peerEvent", peerId: "peer", event: { kind: "stateChanged", state: source } as never })
+  } else f.hostClosed(source)
   expect(f.child.close).not.toHaveBeenCalled()
   expect(f.failed).not.toHaveBeenCalled()
   starting.reject(Object.assign(new Error("AV1 encoder unavailable"), { reason: "encoder" }))
@@ -440,6 +467,30 @@ test.each(["closed", "failed", "native"])("%s before the start RPC rejects prese
   await session.ready
   expect(f.failed).not.toHaveBeenCalled()
   expect(f.central.closePeer).toHaveBeenCalledOnce()
+  expect(f.central.startPeer).toHaveBeenLastCalledWith("peer-2", { displayId: 7, control: true, audio: true })
+})
+
+test.each(["failed", "closed"] as const)("reports remote WebRTC state %s before requesting capture", async state => {
+  const f = fixture()
+  const session = f.open()
+  await vi.waitFor(() => expect(f.child.send).toHaveBeenCalledWith(expect.objectContaining({ type: "start" })))
+  f.receive({ type: "offer", sdp: "offer" })
+  await vi.waitFor(() => expect(f.child.send).toHaveBeenCalledWith({ type: "answer", sdp: "answer" }))
+  const event = { kind: "stateChanged", state } as const
+  f.emit({ type: "peerEvent", peerId: "peer", event })
+  await expect(session.ready).rejects.toThrow(`WebRTC connection ${state} before desktop capture was requested`)
+  expect(f.central.startPeer).not.toHaveBeenCalled()
+})
+
+test("reports a remote failure while awaiting the first decoded frame", async () => {
+  const f = fixture({ autoVideoReady: false })
+  const session = f.open()
+  await vi.waitFor(() => expect(f.child.send).toHaveBeenCalledWith(expect.objectContaining({ type: "start" })))
+  f.receive({ type: "offer", sdp: "offer" }); f.receive({ type: "connected" })
+  await vi.waitFor(() => expect(f.central.startPeer).toHaveBeenCalledOnce())
+  const event = { kind: "stateChanged", state: "failed" } as const
+  f.emit({ type: "peerEvent", peerId: "peer", event })
+  await expect(session.ready).rejects.toThrow("WebRTC connection failed while waiting for the first decoded frame")
 })
 
 test.each(["success", "denied"])("a pending peer closure with RPC %s stays terminal", async outcome => {
@@ -450,25 +501,49 @@ test.each(["success", "denied"])("a pending peer closure with RPC %s stays termi
   await vi.waitFor(() => expect(f.spawn).toHaveBeenCalledOnce())
   f.receive({ type: "offer", sdp: "offer" }); f.receive({ type: "connected" })
   await vi.waitFor(() => expect(f.central.startPeer).toHaveBeenCalledOnce())
-  f.emit({ type: "peerEvent", peerId: "peer", event: { kind: "stateChanged", state: "closed" } as never })
+  f.hostClosed("closed")
+  f.receive({ type: "candidate", candidate: { candidate: "late", sdpMid: "0" } })
+  expect(f.central.candidatePeer).not.toHaveBeenCalled()
   if (outcome === "success") starting.resolve()
   else starting.reject(new Error("Access denied"))
-  await expect(session.ready).rejects.toThrow(outcome === "success" ? "connection closed" : "Access denied")
+  await expect(session.ready).rejects.toThrow(outcome === "success" ? "connection closed while starting desktop capture" : "Access denied")
   expect(f.spawn).toHaveBeenCalledOnce()
   expect(f.child.close).not.toHaveBeenCalled()
 })
 
-test("revocation during capture startup does not wait for the start RPC", async () => {
-  const f = fixture({ viewerCodecs: ["av1", "h265", "h264"] })
+test.each(["encoder", "decoder"] as const)("%s diagnostics after host closure still select the next codec", async reason => {
+  const f = fixture({ viewerCodecs: ["av1", "h265"] })
+  const starting = deferred<void>()
+  f.central.startPeer.mockReturnValueOnce(starting.promise)
+  const session = f.open()
+  await vi.waitFor(() => expect(f.spawn).toHaveBeenCalledOnce())
+  f.receive({ type: "offer", sdp: "av1" }); f.receive({ type: "connected" })
+  await vi.waitFor(() => expect(f.central.startPeer).toHaveBeenCalledOnce())
+  f.hostClosed("failed")
+  const event = { kind: "error", error: "AV1 failed", reason } as const
+  if (reason === "encoder") f.emit({ type: "peerEvent", peerId: "peer", event })
+  else f.receive({ type: "error", error: "AV1 failed", reason })
+  await vi.waitFor(() => expect(f.child.send).toHaveBeenCalledWith(expect.objectContaining({ codec: "h265" })))
+  starting.resolve()
+  f.receive({ type: "offer", sdp: "h265" }); f.receive({ type: "connected" })
+  await session.ready
+  expect(f.central.startPeer).toHaveBeenLastCalledWith("peer-2", { displayId: 7, control: true, audio: true })
+})
+
+test.each(["Access revoked", "expired", "peer_closed"])("%s during capture startup takes effect immediately", async reason => {
+  vi.useFakeTimers()
+  const f = fixture({ viewerCodecs: ["av1", "h265", "h264"], grantLifetimeMs: 10_000 })
   const starting = deferred<void>()
   f.central.startPeer.mockReturnValueOnce(starting.promise)
   const session = f.open()
   await vi.waitFor(() => expect(f.spawn).toHaveBeenCalledOnce())
   f.receive({ type: "offer", sdp: "offer" }); f.receive({ type: "connected" })
   await vi.waitFor(() => expect(f.central.startPeer).toHaveBeenCalledOnce())
-  f.emit({ type: "peerEvent", peerId: "peer", event: { kind: "stateChanged", state: "closed" } as never })
-  f.emit({ type: "peerRevoked", peerId: "peer", reason: "Access revoked" } as CentralEvent)
-  await expect(session.ready).rejects.toThrow("Access revoked")
+  if (reason === "peer_closed") f.receive({ type: "error", error: "local transport closed" })
+  else f.hostClosed("closed")
+  if (reason === "expired") await vi.advanceTimersByTimeAsync(10_000)
+  else f.emit({ type: "peerRevoked", peerId: "peer", reason })
+  await expect(session.ready).rejects.toThrow(reason)
   expect(f.child.close).not.toHaveBeenCalled()
   starting.reject(Object.assign(new Error("late encoder failure"), { reason: "encoder" }))
   await Promise.resolve()
@@ -516,7 +591,7 @@ test.each(["local", "remote"])("%s expired grace stays terminal when capture sta
   expect(f.child.close).not.toHaveBeenCalled()
 })
 
-test("the startup deadline still closes a disconnected peer when capture startup never settles", async () => {
+test.each(["disconnected", "failed"] as const)("the startup deadline closes a %s peer when capture startup never settles", async state => {
   vi.useFakeTimers()
   const f = fixture({ viewerCodecs: ["av1", "h265", "h264"] })
   const starting = deferred<void>()
@@ -525,11 +600,12 @@ test("the startup deadline still closes a disconnected peer when capture startup
   await vi.waitFor(() => expect(f.spawn).toHaveBeenCalledOnce())
   f.receive({ type: "offer", sdp: "offer" }); f.receive({ type: "connected" })
   await vi.waitFor(() => expect(f.central.startPeer).toHaveBeenCalledOnce())
-  f.receive({ type: "disconnected" })
+  if (state === "disconnected") f.receive({ type: "disconnected" })
+  else f.hostClosed(state)
   await vi.advanceTimersByTimeAsync(PEER_DISCONNECT_GRACE_MS)
-  expect(f.child.close).not.toHaveBeenCalled()
+  expect(f.failed).not.toHaveBeenCalled()
   await vi.advanceTimersByTimeAsync(DESKTOP_START_TIMEOUT_MS - PEER_DISCONNECT_GRACE_MS)
-  await expect(session.ready).rejects.toThrow("timed out")
+  await expect(session.ready).rejects.toThrow(state === "failed" ? "WebRTC connection failed while starting desktop capture" : "timed out")
   expect(f.child.close).not.toHaveBeenCalled()
   await vi.waitFor(() => expect(f.central.closePeer).toHaveBeenCalledOnce())
   starting.reject(Object.assign(new Error("late encoder error"), { reason: "encoder" }))
@@ -537,7 +613,7 @@ test("the startup deadline still closes a disconnected peer when capture startup
   expect(f.spawn).toHaveBeenCalledOnce()
 })
 
-test.each(["local", "remote", "native"])("user close after deferred %s failure cancels startup and fences a late encoder rejection", async source => {
+test.each(["local", "remote", "native", "peer_closed"])("user close after deferred %s failure cancels startup and fences a late encoder rejection", async source => {
   vi.useFakeTimers()
   const f = fixture({ viewerCodecs: ["av1", "h265", "h264"] })
   const starting = deferred<void>()
@@ -548,7 +624,8 @@ test.each(["local", "remote", "native"])("user close after deferred %s failure c
   await vi.waitFor(() => expect(f.central.startPeer).toHaveBeenCalledOnce())
   if (source === "local") f.receive({ type: "disconnected" })
   else if (source === "remote") f.emit({ type: "peerEvent", peerId: "peer", event: { kind: "stateChanged", state: "disconnected" } as never })
-  else f.receive({ type: "error", error: "desktop input channel closed" })
+  else if (source === "native") f.receive({ type: "error", error: "desktop input channel closed" })
+  else f.hostClosed("closed")
   await vi.advanceTimersByTimeAsync(PEER_DISCONNECT_GRACE_MS)
   expect(f.child.close).not.toHaveBeenCalled()
   f.receive({ type: "closeRequested" })
@@ -587,7 +664,7 @@ test("display switching retains the window and waits for stopped plus remote gra
   expect(f.central.createPeer).toHaveBeenCalledOnce()
   f.receive({ type: "stopped" })
   await connect(f, 2)
-  expect(f.central.startPeer).toHaveBeenLastCalledWith("peer-2", { displayId: 8, control: true })
+  expect(f.central.startPeer).toHaveBeenLastCalledWith("peer-2", { displayId: 8, control: true, audio: true })
   expect(f.spawn).toHaveBeenCalledOnce()
   expect(f.child.close).not.toHaveBeenCalled()
   expect(f.central.machines).toHaveBeenNthCalledWith(2, "team")
@@ -600,11 +677,11 @@ test("control changes update the live peer without restarting capture", async ()
   await connect(f)
   await session.ready
   f.receive({ type: "setControl", control: false })
-  await vi.waitFor(() => expect(f.child.send).toHaveBeenCalledWith({ type: "setControl", control: false }))
+  await vi.waitFor(() => expect(f.child.send).toHaveBeenCalledWith({ type: "configure", control: false, audio: true }))
   expect(f.child.send).toHaveBeenLastCalledWith(expect.objectContaining({ type: "ui", state: expect.objectContaining({ status: "connected", control: false, inputReady: false }) }))
   f.receive({ type: "setControl", control: true })
   await vi.waitFor(() => expect(f.child.send).toHaveBeenLastCalledWith(expect.objectContaining({ type: "ui", state: expect.objectContaining({ status: "connected", control: true, inputReady: true }) })))
-  expect(f.central.startPeer).toHaveBeenCalledExactlyOnceWith("peer", { displayId: 7, control: true })
+  expect(f.central.startPeer).toHaveBeenCalledExactlyOnceWith("peer", { displayId: 7, control: true, audio: true })
   expect(f.central.createPeer).toHaveBeenCalledOnce()
   expect(f.central.closePeer).not.toHaveBeenCalled()
   expect(f.child.send).not.toHaveBeenCalledWith({ type: "stop" })
@@ -662,20 +739,41 @@ test.each([["linux", true], ["darwin", true], ["win32", true], ["win32", false]]
   expect(f.central.offerPeer).toHaveBeenCalledWith("peer", "offer-1", { codec: "h264", audio: true })
 })
 
-test("a view-only window can mute playback and retain its preference across a display change", async () => {
+test("a view-only window can mute playback, sync audio to the host, and retain its preference across a display change", async () => {
   const f = fixture({ control: false })
   const session = f.open()
   await connect(f)
   await session.ready
+  expect(f.central.startPeer).toHaveBeenLastCalledWith("peer", { displayId: 7, audio: true })
   f.receive({ type: "setAudioMuted", muted: true })
-  expect(f.child.send).toHaveBeenLastCalledWith({
+  expect(f.child.send).toHaveBeenCalledWith({
     type: "ui", state: expect.objectContaining({ audioAvailable: true, audioMuted: true, control: false }),
   })
+  expect(f.child.send).toHaveBeenCalledWith({ type: "configure", control: false, audio: false })
   expect(f.central.createPeer).toHaveBeenCalledOnce()
   f.receive({ type: "selectDisplay", displayId: 8 })
   await vi.waitFor(() => expect(f.child.send).toHaveBeenCalledWith(expect.objectContaining({
     type: "start", width: 2560, audio: true, audioMuted: true,
   })))
+  f.receive({ type: "offer", sdp: "offer-2" })
+  f.receive({ type: "connected" })
+  await vi.waitFor(() => expect(f.central.startPeer).toHaveBeenLastCalledWith("peer-2", { displayId: 8, audio: false }))
+})
+
+test("rapid mute toggles serialize host configure requests and unmuting resumes audio without touching control", async () => {
+  const f = fixture({ autoConfigured: false })
+  const session = f.open()
+  await connect(f)
+  await session.ready
+  f.receive({ type: "setAudioMuted", muted: true })
+  f.receive({ type: "setAudioMuted", muted: false })
+  expect(f.child.send.mock.calls.filter(([command]) => command.type === "configure")).toEqual([
+    [{ type: "configure", control: true, audio: false }],
+  ])
+  f.receive({ type: "configured", control: true, audio: false })
+  expect(f.child.send).toHaveBeenLastCalledWith({ type: "configure", control: true, audio: true })
+  f.receive({ type: "configured", control: true, audio: true })
+  expect(f.central.closePeer).not.toHaveBeenCalled()
 })
 
 test("initial authorization failure is shown in the opened window and retry can recover", async () => {
@@ -701,10 +799,10 @@ test("control edits during capture startup wait for the start RPC then configure
   f.receive({ type: "offer", sdp: "offer" }); f.receive({ type: "connected" })
   await vi.waitFor(() => expect(f.central.startPeer).toHaveBeenCalledOnce())
   f.receive({ type: "setControl", control: false })
-  expect(f.child.send).not.toHaveBeenCalledWith({ type: "setControl", control: false })
+  expect(f.child.send).not.toHaveBeenCalledWith({ type: "configure", control: false, audio: true })
   started.resolve()
   await session.ready
-  await vi.waitFor(() => expect(f.child.send).toHaveBeenCalledWith({ type: "setControl", control: false }))
+  await vi.waitFor(() => expect(f.child.send).toHaveBeenCalledWith({ type: "configure", control: false, audio: true }))
   expect(f.child.send).toHaveBeenLastCalledWith(expect.objectContaining({ type: "ui", state: expect.objectContaining({ status: "connected", control: false, inputReady: false }) }))
   expect(f.central.closePeer).not.toHaveBeenCalled()
   expect(f.central.createPeer).toHaveBeenCalledOnce()
@@ -738,10 +836,10 @@ test("view-only control enable waits for an acknowledgement and keeps video on r
   await connect(f)
   await session.ready
   f.receive({ type: "setControl", control: true })
-  expect(f.child.send).toHaveBeenLastCalledWith({ type: "setControl", control: true })
+  expect(f.child.send).toHaveBeenLastCalledWith({ type: "configure", control: true, audio: true })
   const states = () => f.child.send.mock.calls.flatMap(([command]) => command.type === "ui" ? [command.state] : [])
   expect(states().at(-1)).toMatchObject({ status: "connected", control: true, inputReady: false })
-  f.receive({ type: "controlConfigured", control: false, error: "Control is not authorized" })
+  f.receive({ type: "configured", control: false, audio: true, error: "Control is not authorized" })
   expect(states().at(-1)).toMatchObject({ status: "connected", control: true, inputReady: false, settingsError: "Control is not authorized" })
   expect(f.failed).not.toHaveBeenCalled()
   expect(f.central.closePeer).not.toHaveBeenCalled()
@@ -755,12 +853,12 @@ test("rapid control edits serialize acknowledgements and do not replay stale rea
   await session.ready
   f.receive({ type: "setControl", control: false })
   f.receive({ type: "setControl", control: true })
-  expect(f.child.send.mock.calls.filter(([command]) => command.type === "setControl")).toEqual([[{ type: "setControl", control: false }]])
-  f.receive({ type: "controlConfigured", control: false })
-  expect(f.child.send).toHaveBeenLastCalledWith({ type: "setControl", control: true })
+  expect(f.child.send.mock.calls.filter(([command]) => command.type === "configure")).toEqual([[{ type: "configure", control: false, audio: true }]])
+  f.receive({ type: "configured", control: false, audio: true })
+  expect(f.child.send).toHaveBeenLastCalledWith({ type: "configure", control: true, audio: true })
   f.receive({ type: "inputReady" })
   expect(f.child.send).toHaveBeenLastCalledWith(expect.objectContaining({ type: "ui", state: expect.objectContaining({ control: true, inputReady: false }) }))
-  f.receive({ type: "controlConfigured", control: true })
+  f.receive({ type: "configured", control: true, audio: true })
   expect(f.child.send).toHaveBeenLastCalledWith(expect.objectContaining({ type: "ui", state: expect.objectContaining({ status: "connected", control: true, inputReady: true }) }))
   expect(f.central.closePeer).not.toHaveBeenCalled()
 })
@@ -777,7 +875,7 @@ test("an incompatible display keeps the current stream and settings error surviv
   f.receive({ type: "selectDisplay", displayId: 8 })
   expect(f.child.send).toHaveBeenLastCalledWith(expect.objectContaining({ type: "ui", state: expect.objectContaining({ status: "connected", displayId: 7, settingsError: expect.stringContaining("No common") }) }))
   f.receive({ type: "setControl", control: false })
-  f.receive({ type: "controlConfigured", control: false })
+  f.receive({ type: "configured", control: false, audio: true })
   expect(f.child.send).toHaveBeenLastCalledWith(expect.objectContaining({ type: "ui", state: expect.objectContaining({ status: "connected", displayId: 7, settingsError: expect.stringContaining("No common") }) }))
   expect(f.central.createPeer).toHaveBeenCalledOnce()
   expect(f.central.closePeer).not.toHaveBeenCalled()
@@ -846,7 +944,7 @@ test("a pinned standard codec skips upgrades, keeps an incompatible display swit
   expect(state()).toMatchObject({ status: "connected", codecPreference: "auto", codec: "av1" })
 })
 
-test.each(["viewer", "senderEvent", "startRpc"] as const)("native viewer rearms the probe after a congestion downgrade from %s", async source => {
+test.each(["viewer", "viewerError", "senderEvent", "startRpc"] as const)("native viewer rearms the probe after a congestion downgrade from %s", async source => {
   vi.useFakeTimers()
   const f = fixture({ viewerCodecs: ["av1", "h264", "pyrowave"] })
   f.central.rpc.mockResolvedValue({
@@ -885,6 +983,7 @@ test.each(["viewer", "senderEvent", "startRpc"] as const)("native viewer rearms 
 
   // Congestion / path leaves LAN -> downgrade back to AV1 with cooldown.
   if (source === "viewer") f.receive({ type: "codecDowngrade", reason: "low_bandwidth" })
+  if (source === "viewerError") f.receive({ type: "error", ...congestion })
   if (source === "senderEvent") f.emit({ type: "peerEvent", peerId: "peer-2", event: { kind: "error", ...congestion } })
   await vi.waitFor(() => expect(startCommands().length).toBe(3))
   expect(startCommands().at(-1)).toMatchObject({ type: "start", codec: "av1" })

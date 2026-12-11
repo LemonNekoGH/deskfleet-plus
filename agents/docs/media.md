@@ -37,8 +37,10 @@ interceptors handle reports and retransmission. PLI/FIR requests and connection
 establishment request encoder keyframes.
 
 Native peers can exchange host candidates while STUN and TURN hostnames
-resolve. Each lookup has a five-second deadline. ICE allows 25 binding
-requests per pair at the default 200 ms check interval and can nominate a
+resolve. Each lookup has a five-second deadline. During the 30-second initial
+ICE connection window, native peers check candidate pairs at the default 200 ms
+interval. The 300-request budget per pair covers the scheduled checks and leaves
+room for extra checks triggered by trickled candidates. ICE can nominate a
 working peer-reflexive endpoint after 100 ms. The driver also wakes for
 signaled UDP and mDNS candidates and keeps the UDP socket available after an
 unreachable-path or oversized-datagram error.
@@ -626,13 +628,14 @@ registration owns a pool; different backends or Teams never share it. Sessions
 in the same registration can reuse a display stream because desktop capture
 belongs to the Machine, not to an AgentSession.
 
-Raw frames stay in Rust. Encoded packet buffers are shared across subscribers,
-with bounded delivery and an independent async sender for each peer. A slow or
-failed sender cannot block the other viewers. New viewers and silent viewers that
-fall behind request a keyframe and wait for it before sending video. A lagging
-audio-enabled viewer ends its own stream, since skipping packets would break
-its audio/video timing. Each peer retains its own WebRTC transport, grant, input
-authorization, and shutdown. `stopDesktop()`
+Raw frames stay in Rust. Encoded packet buffers are shared across subscribers
+over separate bounded video and audio broadcasts, with independent async senders
+for each peer. A slow or failed sender cannot block the other viewers. Viewers
+whose video falls behind discard stale dependent deltas, request a keyframe, and
+resume once it arrives without interrupting audio. Independent Opus audio frames
+carry absolute timestamps, so lagging audio skips to the live edge while
+preserving RTP timing without triggering video keyframes. Each peer retains its
+own WebRTC transport, grant, input authorization, and shutdown. `stopDesktop()`
 and `close()` detach that subscriber; the last subscriber releases capture and
 encoding. Capture failures reach every attached peer with their original encoder
 fallback classification. `startDesktop()` waits for that subscriber's first
@@ -691,19 +694,23 @@ jumping to the ceiling. Driver status is logged before this fallback; encode
 and initialization failures remain fatal. Linux NVIDIA properties use
 1024-bit kilobits; VA properties use 1000-bit kilobits.
 
-Each media-track write completes when its final RTP packet leaves the pacer,
-so the pacer holds at most one original sample per track. A large IDR cannot be
-truncated by the upstream default 4096-packet limit. The shared capture-to-delivery
-broadcast holds eight packets. When every subscriber's pacer backlog exceeds
+Each video-track write completes when its final RTP packet leaves the pacer,
+so the pacer holds at most one original video sample at a time. A large IDR
+cannot be truncated by the upstream default 4096-packet limit. Audio RTP
+bypasses the video pacing queue and backlog accounting (still flowing through
+TWCC and SRTP) so large keyframes never head-of-line block audio. The shared
+capture-to-delivery video broadcast stays shallow (eight frames), while audio
+uses its own bounded broadcast (16 packets) so audio cannot evict video or stall
+behind video pacing. When every subscriber's pacer backlog exceeds
 150 ms by age or expected send time, the worker pauses raw video submission while
 draining encoder/audio output. One slow subscriber cannot pause capture for a
 healthy viewer. Keyframe requests remain pending through that pause, and the next
 capture uses current desktop pixels. ScreenCaptureKit callbacks replace a single
 raw-frame slot, matching the latest-frame behavior of the Linux capture paths.
-A silent subscriber that overruns the broadcast discards its pending dependent
-frames and resumes at a new keyframe; an audio-enabled subscriber ends its stream
-to preserve audio/video timing. Retransmissions cannot enlarge an already
-congested pacing queue.
+A subscriber that overruns the video broadcast discards its pending dependent
+frames and resumes at a new keyframe while audio keeps flowing; a subscriber
+that overruns the audio broadcast jumps to the live edge using absolute capture
+timestamps. Retransmissions cannot enlarge an already congested pacing queue.
 RTCP bypasses pacing, and TWCC/send history still record actual release times.
 Capture timestamp gaps are preserved in RTP across skipped raw frames.
 Sends taking at least 150 ms emit a debug diagnostic with media kind, encoded
@@ -882,7 +889,11 @@ the current peer, while pause only gates local input.
 The Ctrl+Alt+Del action appears when the target Windows machine advertises
 secure-attention support. A view-only session keeps input disabled until control
 is enabled through an acknowledged, authorized settings change. The Config panel
-can mute playback in a view-only or control session. Mute belongs to the window
+can mute audio in a view-only or control session: matching the embedded browser
+viewer, muting both silences local playback immediately and sends a live
+`configure` update (and initial `start` audio state on reconnect or display
+change) so the host suppresses audio RTP delivery on that peer without
+renegotiating SDP or interrupting input. Mute belongs to the window
 and persists across reconnects and display changes. Toolbar interactions are
 handled locally before remote input; entering the controls, pausing control,
 losing window focus, or closing the
@@ -976,14 +987,17 @@ the control pipe explicitly and the same codec is used in the daemon offer.
 Startup also waits for the first successfully decoded frame. Only an encoder
 or decoder startup failure tries the next common codec, using a new peer and
 grant inside the same native process after the previous peers have closed.
+When the host reports a terminal WebRTC state, the native viewer shows the
+reported state (`failed` or `closed`) and the stage the viewer had reached.
 Authorization, signaling, input, and transport failures do not trigger codec
 fallback. Unavailable codec extensions or hardware never imply support.
-While the capture-start RPC is pending, a peer closure, expired local or remote
-disconnect grace, or resulting native transport error waits for that RPC's result:
-encoder startup may close the peer before returning its classified failure.
-A successful RPC still surfaces any
-pending transport failure. Revocation, expiry, and explicit window closure
-remain immediate, and the existing startup deadline bounds the wait.
+Encoder startup may close the peer before the capture-start RPC returns its
+classified failure. While the RPC is pending, the viewer defers a peer closure,
+an expired disconnect grace period, or a resulting native transport error. The
+server's `peer_closed` cleanup for a reported terminal state follows the same
+rule. A successful RPC surfaces the deferred failure. Access revocation, expiry,
+and explicit window closure remain immediate, and the startup deadline bounds
+the wait.
 The native window emits `closeRequested` before shutting down its transport.
 Electron treats this user action as immediate cancellation even after a deferred
 transport failure; the final process `closed` notification remains separate.
@@ -994,14 +1008,16 @@ native and browser viewers upload up to six local candidates concurrently.
 Queued IPv4 UDP host candidates go first, followed by other host candidates,
 reflexive candidates, and relays. An end-of-candidates marker waits for preceding
 uploads. Remote candidates remain ordered behind the answer on the native
-viewer pipe. Control input is sent only after the remote `deskfleet-input`
-channel returns `ready`; an error or channel closure ends the session. Opening
-a control window waits for capture startup, the first decoded frame, and this readiness acknowledgement,
-with a 10-second input readiness deadline after capture starts. View-only windows
-do not create or wait for an input channel. A transient `disconnected` state on
-either peer has the shared 30-second recovery grace; recovery keeps the same
-capture, while sustained loss releases the peer and grant and leaves the native
-window available to reconnect.
+viewer pipe. The viewer sends control input after the remote `deskfleet-input`
+channel returns `ready`. An error or channel closure ends the session. Opening a
+control window waits for capture startup, the first decoded frame, and input
+readiness. Input has a 10-second deadline after capture starts. An input
+acknowledgement clears that deadline even if the first decoded frame is still
+pending. The media startup deadline continues until the viewer is ready.
+View-only windows do not create or wait for an input channel. Either peer can
+recover from a transient `disconnected` state within the shared 30-second grace
+period and keep the same capture. Sustained loss releases the peer and grant and
+leaves the native window available to reconnect.
 
 The window-to-session input queue holds at most 256 events and coalesces only
 adjacent pointer moves or clipboard updates, preserving key/button/wheel ordering. On overflow, it
