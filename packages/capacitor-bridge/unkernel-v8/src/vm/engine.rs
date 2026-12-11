@@ -1,4 +1,6 @@
 // Copyright (c) DeskFleet contributors. Licensed under the Apache License, Version 2.0.
+// Primary CPU 0 V8 Isolate engine for unkernel + V8 JIT, native BSD sockets, 9p host FS,
+// bidirectional host control RPC (stats, snapshot, shm, connect), and multi-Isolate SMP.
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,13 +9,19 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::disk;
+use super::host_fs;
 use super::net::{NetCommand, NetEvent, NetRuntime};
+use super::smp::{self, CpuMessageEvent, SmpRuntime};
 use super::VmShared;
 use crate::VmConfigOwned;
 
-#[cfg(target_vendor = "apple")]
+#[cfg(target_os = "ios")]
 unsafe extern "C" {
     fn v8_txm_jit_detach();
+}
+
+#[cfg(target_vendor = "apple")]
+unsafe extern "C" {
     fn arc4random_buf(buf: *mut libc::c_void, nbytes: libc::size_t);
 }
 
@@ -101,6 +109,7 @@ struct EngineCtx {
     cfg: VmConfigOwned,
     shared: Arc<VmShared>,
     net: Option<NetRuntime>,
+    smp: SmpRuntime,
     timers: BTreeMap<(Instant, u64), u64>,
     timer_when: HashMap<u64, Instant>,
     done: bool,
@@ -158,7 +167,7 @@ fn fn_console_write(
     });
 }
 
-fn fn_random_fill(
+pub(crate) fn fn_random_fill_shared(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue,
@@ -197,13 +206,7 @@ fn fn_random_fill(
     }
     #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
     {
-        let mut state: u64 = 0x9e37_79b9_7f4a_7c15
-            ^ CTX.with(|c| {
-                c.borrow()
-                    .as_ref()
-                    .map(|e| e.start.elapsed().as_nanos() as u64)
-                    .unwrap_or(1)
-            });
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15 ^ (len as u64);
         for b in slice.iter_mut() {
             state ^= state << 13;
             state ^= state >> 7;
@@ -238,10 +241,10 @@ fn fn_clear_timer(
 ) {
     let id = args.get(0).number_value(scope).unwrap_or(0.0) as u64;
     CTX.with(|c| {
-        if let Some(env) = c.borrow_mut().as_mut() {
-            if let Some(old) = env.timer_when.remove(&id) {
-                env.timers.remove(&(old, id));
-            }
+        if let Some(env) = c.borrow_mut().as_mut()
+            && let Some(old) = env.timer_when.remove(&id)
+        {
+            env.timers.remove(&(old, id));
         }
     });
 }
@@ -262,26 +265,28 @@ fn fn_get_config(
     mut rv: v8::ReturnValue,
 ) {
     let cfg = CTX.with(|c| c.borrow().as_ref().unwrap().cfg.clone());
-    let obj = v8::Object::new(scope);
-    let set_str = |scope: &mut v8::PinScope, k: &str, v: &str| {
-        let kk = v8::String::new(scope, k).unwrap();
-        let vv = v8::String::new(scope, v).unwrap();
-        obj.set(scope, kk.into(), vv.into());
-    };
-    set_str(scope, "kernelWasmPath", &cfg.kernel_wasm_path);
-    if let Some(ref p) = cfg.distro_disk_path {
-        set_str(scope, "distroDiskPath", p);
+    let json_val = serde_json::json!({
+        "kernelWasmPath": cfg.kernel_wasm_path,
+        "distroDiskPath": cfg.distro_disk_path,
+        "distroSha256": cfg.distro_sha256,
+        "dataDiskPath": cfg.data_disk_path,
+        "restoreSnapshotPath": cfg.restore_snapshot_path,
+        "memoryMiB": cfg.memory_mib,
+        "cpus": cfg.cpus,
+        "swapMode": cfg.swap_mode.as_str(),
+        "swapSizeMiB": cfg.swap_size_mib,
+        "enableNetwork": cfg.enable_network,
+        "enableShm": cfg.enable_shm,
+        "hostMounts": cfg.host_mounts,
+        "hostPlatform": cfg.host_platform,
+        "versionName": cfg.version_name,
+        "disableJitTail": cfg.disable_jit_tail,
+    })
+    .to_string();
+    let s = v8::String::new(scope, &json_val).unwrap();
+    if let Some(parsed) = v8::json::parse(scope, s) {
+        rv.set(parsed);
     }
-    if let Some(ref p) = cfg.data_disk_path {
-        set_str(scope, "dataDiskPath", p);
-    }
-    let k_mem = v8::String::new(scope, "memoryMiB").unwrap();
-    let v_mem = v8::Integer::new_from_unsigned(scope, cfg.memory_mib);
-    obj.set(scope, k_mem.into(), v_mem.into());
-    let k_net = v8::String::new(scope, "enableNetwork").unwrap();
-    let v_net = v8::Boolean::new(scope, cfg.enable_network);
-    obj.set(scope, k_net.into(), v_net.into());
-    rv.set(obj.into());
 }
 
 fn fn_channel_reply(
@@ -301,14 +306,73 @@ fn fn_channel_reply(
     });
 }
 
+fn fn_control_reply(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let id = args.get(0).number_value(scope).unwrap_or(0.0) as u64;
+    let ok = args.get(1).boolean_value(scope);
+    let payload = args.get(2).to_rust_string_lossy(scope);
+    let res = if ok { Ok(payload) } else { Err(payload) };
+    CTX.with(|c| {
+        if let Some(env) = c.borrow().as_ref() {
+            env.shared.push_control_reply(id, res);
+        }
+    });
+}
+
+// --- SMP CPU worker bindings ---
+
+fn fn_spawn_cpu(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let init_val = args.get(0);
+    let transfer = match smp::serialize_for_worker(scope, init_val) {
+        Ok(t) => t,
+        Err(e) => {
+            let msg = v8::String::new(scope, &e).unwrap();
+            scope.throw_exception(msg.into());
+            return;
+        }
+    };
+    let res = CTX.with(|c| {
+        let mut guard = c.borrow_mut();
+        let env = guard.as_mut().ok_or_else(|| "engine context missing".to_string())?;
+        env.smp.spawn_cpu(transfer, env.cfg.disable_jit_tail)
+    });
+    match res {
+        Ok(id) => rv.set(v8::Integer::new_from_unsigned(scope, id).into()),
+        Err(e) => {
+            let msg = v8::String::new(scope, &e).unwrap();
+            scope.throw_exception(msg.into());
+        }
+    }
+}
+
+fn fn_terminate_cpu(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    CTX.with(|c| {
+        if let Some(env) = c.borrow_mut().as_mut() {
+            env.smp.terminate_cpu(id);
+        }
+    });
+}
+
 // --- Network command bindings ---
 
 fn send_net_cmd(cmd: NetCommand) {
     CTX.with(|c| {
-        if let Some(env) = c.borrow().as_ref() {
-            if let Some(net) = env.net.as_ref() {
-                net.send(cmd);
-            }
+        if let Some(env) = c.borrow().as_ref()
+            && let Some(net) = env.net.as_ref()
+        {
+            net.send(cmd);
         }
     });
 }
@@ -323,96 +387,52 @@ fn view_to_vec(val: v8::Local<v8::Value>) -> Vec<u8> {
     }
 }
 
-fn fn_net_tcp_connect(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue,
-) {
+fn fn_net_tcp_connect(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let host = args.get(1).to_rust_string_lossy(scope);
     let port = args.get(2).uint32_value(scope).unwrap_or(0) as u16;
     send_net_cmd(NetCommand::TcpConnect { id, host, port });
 }
-
-fn fn_net_tcp_write(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue,
-) {
+fn fn_net_tcp_write(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
-    let data = view_to_vec(args.get(1));
-    send_net_cmd(NetCommand::TcpWrite { id, data });
+    send_net_cmd(NetCommand::TcpWrite { id, data: view_to_vec(args.get(1)) });
+}
+fn fn_net_tcp_end(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+    send_net_cmd(NetCommand::TcpEnd { id: args.get(0).uint32_value(scope).unwrap_or(0) });
+}
+fn fn_net_tcp_destroy(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+    send_net_cmd(NetCommand::TcpDestroy { id: args.get(0).uint32_value(scope).unwrap_or(0) });
+}
+fn fn_net_tcp_pause(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+    send_net_cmd(NetCommand::TcpPause {
+        id: args.get(0).uint32_value(scope).unwrap_or(0),
+        paused: args.get(1).boolean_value(scope),
+    });
+}
+fn fn_net_udp_open(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+    send_net_cmd(NetCommand::UdpOpen {
+        id: args.get(0).uint32_value(scope).unwrap_or(0),
+        host: args.get(1).to_rust_string_lossy(scope),
+        port: args.get(2).uint32_value(scope).unwrap_or(0) as u16,
+    });
+}
+fn fn_net_udp_send(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+    send_net_cmd(NetCommand::UdpSend {
+        id: args.get(0).uint32_value(scope).unwrap_or(0),
+        data: view_to_vec(args.get(1)),
+    });
+}
+fn fn_net_udp_close(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+    send_net_cmd(NetCommand::UdpClose { id: args.get(0).uint32_value(scope).unwrap_or(0) });
+}
+fn fn_net_dns_lookup(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: v8::ReturnValue) {
+    send_net_cmd(NetCommand::DnsLookup {
+        id: args.get(0).uint32_value(scope).unwrap_or(0),
+        name: args.get(1).to_rust_string_lossy(scope),
+    });
 }
 
-fn fn_net_tcp_end(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue,
-) {
-    let id = args.get(0).uint32_value(scope).unwrap_or(0);
-    send_net_cmd(NetCommand::TcpEnd { id });
-}
-
-fn fn_net_tcp_destroy(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue,
-) {
-    let id = args.get(0).uint32_value(scope).unwrap_or(0);
-    send_net_cmd(NetCommand::TcpDestroy { id });
-}
-
-fn fn_net_tcp_pause(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue,
-) {
-    let id = args.get(0).uint32_value(scope).unwrap_or(0);
-    let paused = args.get(1).boolean_value(scope);
-    send_net_cmd(NetCommand::TcpPause { id, paused });
-}
-
-fn fn_net_udp_open(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue,
-) {
-    let id = args.get(0).uint32_value(scope).unwrap_or(0);
-    let host = args.get(1).to_rust_string_lossy(scope);
-    let port = args.get(2).uint32_value(scope).unwrap_or(0) as u16;
-    send_net_cmd(NetCommand::UdpOpen { id, host, port });
-}
-
-fn fn_net_udp_send(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue,
-) {
-    let id = args.get(0).uint32_value(scope).unwrap_or(0);
-    let data = view_to_vec(args.get(1));
-    send_net_cmd(NetCommand::UdpSend { id, data });
-}
-
-fn fn_net_udp_close(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue,
-) {
-    let id = args.get(0).uint32_value(scope).unwrap_or(0);
-    send_net_cmd(NetCommand::UdpClose { id });
-}
-
-fn fn_net_dns_lookup(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue,
-) {
-    let id = args.get(0).uint32_value(scope).unwrap_or(0);
-    let name = args.get(1).to_rust_string_lossy(scope);
-    send_net_cmd(NetCommand::DnsLookup { id, name });
-}
-
-fn run_script(scope: &mut v8::PinScope, name: &str, code: &str) -> Result<(), String> {
+pub(crate) fn run_script_pub(scope: &mut v8::PinScope, name: &str, code: &str) -> Result<(), String> {
     let tc = std::pin::pin!(v8::TryCatch::new(scope));
     let tc = tc.init();
     let src = v8::String::new(&tc, code).ok_or_else(|| format!("{name}: string alloc failed"))?;
@@ -469,24 +489,24 @@ fn dispatch_net_event(
         NetEvent::TcpConnect(id) => {
             let k = v8::String::new(&tc, "tcp_connect").unwrap();
             let v_id = v8::Integer::new_from_unsigned(&tc, id);
-            let _ = cb.call(&mut tc, undef, &[k.into(), v_id.into()]);
+            let _ = cb.call(&tc, undef, &[k.into(), v_id.into()]);
         }
         NetEvent::TcpData(id, data) => {
             let k = v8::String::new(&tc, "tcp_data").unwrap();
             let v_id = v8::Integer::new_from_unsigned(&tc, id);
             let u8a = bytes_to_u8array(&mut tc, data);
-            let _ = cb.call(&mut tc, undef, &[k.into(), v_id.into(), u8a.into()]);
+            let _ = cb.call(&tc, undef, &[k.into(), v_id.into(), u8a.into()]);
         }
         NetEvent::TcpEnd(id) => {
             let k = v8::String::new(&tc, "tcp_end").unwrap();
             let v_id = v8::Integer::new_from_unsigned(&tc, id);
-            let _ = cb.call(&mut tc, undef, &[k.into(), v_id.into()]);
+            let _ = cb.call(&tc, undef, &[k.into(), v_id.into()]);
         }
         NetEvent::TcpDrain(id, buffered) => {
             let k = v8::String::new(&tc, "tcp_drain").unwrap();
             let v_id = v8::Integer::new_from_unsigned(&tc, id);
             let v_buf = v8::Number::new(&tc, buffered as f64);
-            let _ = cb.call(&mut tc, undef, &[k.into(), v_id.into(), v_buf.into()]);
+            let _ = cb.call(&tc, undef, &[k.into(), v_id.into(), v_buf.into()]);
         }
         NetEvent::TcpClose(id, err) => {
             let k = v8::String::new(&tc, "tcp_close").unwrap();
@@ -495,13 +515,13 @@ fn dispatch_net_event(
                 Some(s) => v8::String::new(&tc, &s).unwrap().into(),
                 None => v8::null(&tc).into(),
             };
-            let _ = cb.call(&mut tc, undef, &[k.into(), v_id.into(), v_err]);
+            let _ = cb.call(&tc, undef, &[k.into(), v_id.into(), v_err]);
         }
         NetEvent::UdpMessage(id, data) => {
             let k = v8::String::new(&tc, "udp_message").unwrap();
             let v_id = v8::Integer::new_from_unsigned(&tc, id);
             let u8a = bytes_to_u8array(&mut tc, data);
-            let _ = cb.call(&mut tc, undef, &[k.into(), v_id.into(), u8a.into()]);
+            let _ = cb.call(&tc, undef, &[k.into(), v_id.into(), u8a.into()]);
         }
         NetEvent::UdpClose(id, err) => {
             let k = v8::String::new(&tc, "udp_close").unwrap();
@@ -513,7 +533,7 @@ fn dispatch_net_event(
                 ),
                 None => (v8::null(&tc).into(), v8::null(&tc).into()),
             };
-            let _ = cb.call(&mut tc, undef, &[k.into(), v_id.into(), v_code, v_msg]);
+            let _ = cb.call(&tc, undef, &[k.into(), v_id.into(), v_code, v_msg]);
         }
         NetEvent::DnsOk(id, ips) => {
             let k = v8::String::new(&tc, "dns_ok").unwrap();
@@ -523,7 +543,7 @@ fn dispatch_net_event(
                 let s = v8::String::new(&tc, ip).unwrap();
                 arr.set_index(&tc, i as u32, s.into());
             }
-            let _ = cb.call(&mut tc, undef, &[k.into(), v_id.into(), arr.into()]);
+            let _ = cb.call(&tc, undef, &[k.into(), v_id.into(), arr.into()]);
         }
         NetEvent::DnsErr(id, code, msg) => {
             let k = v8::String::new(&tc, "dns_err").unwrap();
@@ -531,12 +551,30 @@ fn dispatch_net_event(
             let v_code = v8::String::new(&tc, &code).unwrap();
             let v_msg = v8::String::new(&tc, &msg).unwrap();
             let _ = cb.call(
-                &mut tc,
+                &tc,
                 undef,
                 &[k.into(), v_id.into(), v_code.into(), v_msg.into()],
             );
         }
     }
+    tc.perform_microtask_checkpoint();
+}
+
+fn dispatch_cpu_event(
+    scope: &mut v8::PinScope,
+    cb: v8::Local<v8::Function>,
+    undef: v8::Local<v8::Value>,
+    ev: CpuMessageEvent,
+) {
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let mut tc = tc.init();
+    let v_id = v8::Integer::new_from_unsigned(&tc, ev.worker_id);
+    let v_json = v8::String::new(&tc, &ev.json).unwrap();
+    let v_bytes: v8::Local<v8::Value> = match ev.bytes {
+        Some(b) => bytes_to_u8array(&mut tc, b).into(),
+        None => v8::undefined(&tc).into(),
+    };
+    let _ = cb.call(&tc, undef, &[v_id.into(), v_json.into(), v_bytes]);
     tc.perform_microtask_checkpoint();
 }
 
@@ -584,15 +622,23 @@ fn vm_worker_loop(rx: mpsc::Receiver<VmSessionRequest>) {
                     p
                 })
                 .clone();
+            // On iOS 26+ TXM, every V8 Isolate must allocate and bless its CodeRange BEFORE
+            // `v8_txm_jit_detach()`. Pre-warm 3 compact secondary SMP Isolates (32 MiB each) FIRST,
+            // then create CPU 0's 192 MiB Isolate LAST so `g_txm_code_range_allocator` points to
+            // CPU 0's 192 MiB CodeRange (shared by all Wasm modules), then detach once.
+            #[cfg(target_os = "ios")]
+            if req.cfg.detach_jit_after_init {
+                smp::prewarm_workers(3, platform.clone(), true);
+            }
             let isolate = v8::Isolate::new(v8::CreateParams::default());
             ISOLATE_INITIALIZED.store(true, Ordering::Release);
-            #[cfg(target_vendor = "apple")]
+            #[cfg(target_os = "ios")]
             if req.cfg.detach_jit_after_init {
                 unsafe {
                     v8_txm_jit_detach();
                 }
             }
-            #[cfg(not(target_vendor = "apple"))]
+            #[cfg(not(target_os = "ios"))]
             let _ = req.cfg.detach_jit_after_init;
             state = Some((platform, isolate));
         }
@@ -610,20 +656,24 @@ fn run_vm_session(
     shared: Arc<VmShared>,
     ready_tx: SyncSender<Result<(), String>>,
 ) {
-    let wake_shared = Arc::clone(&shared);
+    let wake_shared_net = Arc::clone(&shared);
+    let wake_shared_smp = Arc::clone(&shared);
     let net = if cfg.enable_network {
-        Some(NetRuntime::start(Arc::new(move || wake_shared.wake_vm())))
+        Some(NetRuntime::start(Arc::new(move || wake_shared_net.wake_vm())))
     } else {
         None
     };
+    let smp_rt = SmpRuntime::new(platform.clone(), Arc::new(move || wake_shared_smp.wake_vm()));
 
     disk::reset_and_close_all();
+    host_fs::reset_all();
     CTX.with(|c| {
         *c.borrow_mut() = Some(EngineCtx {
             start: Instant::now(),
             cfg: cfg.clone(),
             shared: Arc::clone(&shared),
             net,
+            smp: smp_rt,
             timers: BTreeMap::new(),
             timer_when: HashMap::new(),
             done: false,
@@ -634,7 +684,7 @@ fn run_vm_session(
     let init_and_loop = (|| -> Result<(), String> {
         let scope = std::pin::pin!(v8::HandleScope::new(isolate));
         let mut scope = scope.init();
-        let context = v8::Context::new(&mut scope, Default::default());
+        let context = v8::Context::new(&scope, Default::default());
         let scope = &mut v8::ContextScope::new(&mut scope, context);
         let global = context.global(scope);
 
@@ -648,24 +698,50 @@ fn run_vm_session(
         bind!("__host_now_ms", fn_now_ms);
         bind!("__host_log", fn_log);
         bind!("__host_console_write", fn_console_write);
-        bind!("__host_random_fill", fn_random_fill);
+        bind!("__host_random_fill", fn_random_fill_shared);
+        bind!("__host_sha256", disk::fn_sha256);
         bind!("__host_set_timer", fn_set_timer);
         bind!("__host_clear_timer", fn_clear_timer);
         bind!("__host_exit", fn_exit);
         bind!("__host_get_config", fn_get_config);
         bind!("__host_channel_reply", fn_channel_reply);
+        bind!("__host_control_reply", fn_control_reply);
 
         bind!("__host_get_or_compile_kernel_wasm", disk::fn_get_or_compile_kernel_wasm);
         bind!("__host_read_file", disk::fn_read_file);
+        bind!("__host_write_file_atomic", disk::fn_write_file_atomic);
+        bind!("__host_delete_file", disk::fn_delete_file);
         bind!("__host_file_exists", disk::fn_file_exists);
         bind!("__host_gunzip", disk::fn_gunzip);
         bind!("__host_disk_create_sparse", disk::fn_disk_create_sparse);
         bind!("__host_disk_open", disk::fn_disk_open);
         bind!("__host_disk_close", disk::fn_disk_close);
+        bind!("__host_disk_get_gen", disk::fn_disk_get_gen);
+        bind!("__host_disk_seal", disk::fn_disk_seal);
         bind!("__host_disk_pread_into", disk::fn_disk_pread_into);
         bind!("__host_disk_pwrite", disk::fn_disk_pwrite);
         bind!("__host_disk_flush", disk::fn_disk_flush);
         bind!("__host_disk_discard", disk::fn_disk_discard);
+
+        bind!("__host_fs_register", host_fs::fn_fs_register);
+        bind!("__host_fs_getattr", host_fs::fn_fs_getattr);
+        bind!("__host_fs_readdir", host_fs::fn_fs_readdir);
+        bind!("__host_fs_open", host_fs::fn_fs_open);
+        bind!("__host_fs_create", host_fs::fn_fs_create);
+        bind!("__host_fs_read", host_fs::fn_fs_read);
+        bind!("__host_fs_write", host_fs::fn_fs_write);
+        bind!("__host_fs_fgetattr", host_fs::fn_fs_fgetattr);
+        bind!("__host_fs_fsetattr", host_fs::fn_fs_fsetattr);
+        bind!("__host_fs_fsync", host_fs::fn_fs_fsync);
+        bind!("__host_fs_close", host_fs::fn_fs_close);
+        bind!("__host_fs_mkdir", host_fs::fn_fs_mkdir);
+        bind!("__host_fs_remove", host_fs::fn_fs_remove);
+        bind!("__host_fs_rename", host_fs::fn_fs_rename);
+        bind!("__host_fs_setattr", host_fs::fn_fs_setattr);
+        bind!("__host_fs_statfs", host_fs::fn_fs_statfs);
+
+        bind!("__host_spawn_cpu", fn_spawn_cpu);
+        bind!("__host_terminate_cpu", fn_terminate_cpu);
 
         bind!("__host_net_tcp_connect", fn_net_tcp_connect);
         bind!("__host_net_tcp_write", fn_net_tcp_write);
@@ -677,9 +753,15 @@ fn run_vm_session(
         bind!("__host_net_udp_close", fn_net_udp_close);
         bind!("__host_net_dns_lookup", fn_net_dns_lookup);
 
-        run_script(scope, "polyfill.js", POLYFILL_JS)?;
-        run_script(scope, "unkernel-core.js", UNKERNEL_CORE_JS)?;
-        run_script(scope, "guest-boot.js", GUEST_BOOT_JS)?;
+        if cfg.disable_jit_tail {
+            let k = v8::String::new(scope, "KW_JIT_TAIL").unwrap();
+            let v = v8::String::new(scope, "0").unwrap();
+            global.set(scope, k.into(), v.into());
+        }
+
+        run_script_pub(scope, "polyfill.js", POLYFILL_JS)?;
+        run_script_pub(scope, "unkernel-core.js", UNKERNEL_CORE_JS)?;
+        run_script_pub(scope, "guest-boot.js", GUEST_BOOT_JS)?;
 
         fn get_global_fn<'s>(
             scope: &mut v8::PinScope<'s, '_>,
@@ -695,11 +777,12 @@ fn run_vm_session(
         }
         let fire_timer_fn = get_global_fn(scope, global, "__fire_timer")?;
         let on_channel_fn = get_global_fn(scope, global, "__on_channel_data")?;
+        let on_control_fn = get_global_fn(scope, global, "__on_host_control")?;
         let on_net_fn = get_global_fn(scope, global, "__on_net_event")?;
+        let on_cpu_fn = get_global_fn(scope, global, "__on_cpu_message")?;
         let on_stop_fn = get_global_fn(scope, global, "__on_host_stop")?;
         let undef: v8::Local<v8::Value> = v8::undefined(scope).into();
 
-        // Notify unkernel_v8_start() that V8 TXM CodeRange + detach + boot script succeeded.
         shared.mark_running();
         let _ = ready_tx.send(Ok(()));
 
@@ -720,7 +803,7 @@ fn run_vm_session(
                         stop_sent_at = Some(Instant::now());
                         let tc = std::pin::pin!(v8::TryCatch::new(scope));
                         let mut tc = tc.init();
-                        let _ = on_stop_fn.call(&mut tc, undef, &[]);
+                        let _ = on_stop_fn.call(&tc, undef, &[]);
                         tc.perform_microtask_checkpoint();
                     }
                     Some(t) if t.elapsed() >= Duration::from_secs(3) => {
@@ -730,19 +813,52 @@ fn run_vm_session(
                 }
             }
 
-            // 2. Deliver host -> guest exec channel bytes.
             let mut did_work = false;
+
+            // 2. Deliver host -> guest exec channel bytes.
             let host_bytes = shared.drain_host_to_guest();
             if !host_bytes.is_empty() {
                 did_work = true;
                 let u8a = bytes_to_u8array(scope, host_bytes);
                 let tc = std::pin::pin!(v8::TryCatch::new(scope));
                 let mut tc = tc.init();
-                let _ = on_channel_fn.call(&mut tc, undef, &[u8a.into()]);
+                let _ = on_channel_fn.call(&tc, undef, &[u8a.into()]);
                 tc.perform_microtask_checkpoint();
             }
 
-            // 3. Deliver pending TCP/UDP/DNS events.
+            // 3. Deliver host control RPC requests (stats, snapshot, shm, connect, mounts).
+            let ctrl_reqs = shared.drain_control_requests();
+            if !ctrl_reqs.is_empty() {
+                did_work = true;
+                for req in ctrl_reqs {
+                    let v_id = v8::Number::new(scope, req.id as f64);
+                    let v_method = v8::String::new(scope, &req.method).unwrap();
+                    let v_params = v8::String::new(scope, &req.params_json).unwrap();
+                    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+                    let mut tc = tc.init();
+                    let _ = on_control_fn.call(&tc, undef, &[v_id.into(), v_method.into(), v_params.into()]);
+                    tc.perform_microtask_checkpoint();
+                }
+            }
+
+            // 4. Deliver secondary SMP CPU messages.
+            let cpu_events = CTX.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .map(|e| e.smp.drain_events())
+                    .unwrap_or_default()
+            });
+            if !cpu_events.is_empty() {
+                did_work = true;
+                for ev in cpu_events {
+                    dispatch_cpu_event(scope, on_cpu_fn, undef, ev);
+                    if CTX.with(|c| c.borrow().as_ref().map(|e| e.done).unwrap_or(true)) {
+                        break;
+                    }
+                }
+            }
+
+            // 5. Deliver pending TCP/UDP/DNS events.
             let net_events = CTX.with(|c| {
                 c.borrow()
                     .as_ref()
@@ -760,7 +876,7 @@ fn run_vm_session(
                 }
             }
 
-            // 4. Fire due timers.
+            // 6. Fire due timers.
             let now = Instant::now();
             let due: Vec<u64> = CTX.with(|c| {
                 let mut guard = c.borrow_mut();
@@ -783,13 +899,13 @@ fn run_vm_session(
                     let arg = v8::Number::new(scope, id as f64);
                     let tc = std::pin::pin!(v8::TryCatch::new(scope));
                     let mut tc = tc.init();
-                    if fire_timer_fn.call(&mut tc, undef, &[arg.into()]).is_none() {
-                        if let Some(ex) = tc.exception() {
-                            eprintln!(
-                                "[unkernel-v8] timer exception: {}",
-                                ex.to_rust_string_lossy(&mut tc)
-                            );
-                        }
+                    if fire_timer_fn.call(&tc, undef, &[arg.into()]).is_none()
+                        && let Some(ex) = tc.exception()
+                    {
+                        eprintln!(
+                            "[unkernel-v8] timer exception: {}",
+                            ex.to_rust_string_lossy(&tc)
+                        );
                     }
                     tc.perform_microtask_checkpoint();
                     if CTX.with(|c| c.borrow().as_ref().map(|e| e.done).unwrap_or(true)) {
@@ -805,7 +921,7 @@ fn run_vm_session(
                 continue;
             }
 
-            // 5. Sleep until next timer or immediate wakeup from net/channel/stop.
+            // 7. Sleep until next timer or immediate wakeup from net/channel/control/smp/stop.
             let next_wait = CTX.with(|c| {
                 c.borrow()
                     .as_ref()
@@ -828,16 +944,16 @@ fn run_vm_session(
         let _ = ready_tx.send(Err(err));
     }
 
-    // Tear down net runtime, close disks, and reclaim this session's Wasm memory & JIT code.
-    let net_to_stop = CTX.with(|c| c.borrow_mut().take().and_then(|e| e.net));
-    if let Some(net_rt) = net_to_stop {
-        net_rt.shutdown();
+    // Tear down SMP workers, net runtime, host FS, and disks.
+    let taken = CTX.with(|c| c.borrow_mut().take());
+    if let Some(mut env) = taken {
+        env.smp.shutdown_all();
+        if let Some(net_rt) = env.net {
+            net_rt.shutdown();
+        }
     }
+    host_fs::reset_all();
     disk::reset_and_close_all();
-    // WasmEngine frees dead NativeModules asynchronously: LowMemoryNotification marks
-    // WasmModuleObjects dead and posts ReportLiveCodeTask onto the foreground queue, so
-    // pump_message_loop MUST run AFTER low_memory_notification across multiple rounds to
-    // return all 256 KiB kwemu JIT pages back to the 192 MiB TXM CodeRange before restart.
     for _ in 0..5 {
         isolate.low_memory_notification();
         while v8::Platform::pump_message_loop(platform, isolate, false) {}

@@ -38,14 +38,14 @@ export interface BinaryArtifactSpec {
  */
 export const UNKERNEL_PACKAGE_SPEC: BinaryArtifactSpec = {
   name: "unkernel npm package (MIT JS SDK)",
-  version: "0.2.0-261128-df6d726",
-  filename: "unkernel-0.2.0-261128-df6d726.tgz",
-  url: "https://registry.npmjs.org/unkernel/-/unkernel-0.2.0-261128-df6d726.tgz",
-  sha256: "0ebeec77c56961336cf2714de33e24566aaf940d55ea3b19fa4b08f642c16dfd",
+  version: "0.3.0-261208-e33fa0c",
+  filename: "unkernel-0.3.0-261208-e33fa0c.tgz",
+  url: "https://registry.npmjs.org/unkernel/-/unkernel-0.3.0-261208-e33fa0c.tgz",
+  sha256: "0b150f2c66cba963174b7a90ff82a08b4a1e536b022313e19a893f5f78a24926",
 }
 
 export const UNKERNEL_CORE_MJS_SHA256 =
-  "09bb0ae3503da2f85ccd1df7ea1a29ef27552cbaf4ea5762e4fcdbfd3a8dae3a"
+  "0bc429d2c4170ed77f3eacac3e0dd378ad47b23b6ab28973e69426e4a079ef75"
 
 export const ANDROID_V8_ARCHIVE_FILENAME = `rusty_v8-${RUSTY_V8_VERSION}-android-arm64.tar.gz`
 export const ANDROID_V8_RELEASE_TAG = `android-v8-${RUSTY_V8_VERSION}`

@@ -263,6 +263,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "sha2",
  "takanawa-core",
  "takanawa-http",
  "tokio",

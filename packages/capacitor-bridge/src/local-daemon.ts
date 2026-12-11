@@ -1,6 +1,11 @@
 import type { PluginListenerHandle } from "@capacitor/core"
 import type { CentralApi, LocalEnrollment, LocalMachineStatus } from "@deskfleet/client/central"
-import type { LocalAgentSettingsApi, LocalAgentState, LocalDaemonControlApi } from "@deskfleet/client/local-agent"
+import type {
+  LocalAgentSettingsApi,
+  LocalAgentState,
+  LocalDaemonBackgroundMode,
+  LocalDaemonControlApi,
+} from "@deskfleet/client/local-agent"
 import type { SettingsApi } from "@deskfleet/client/settings"
 import { remoteAgentSettings } from "@deskfleet/protocol/remote-agent-settings"
 import { validateWorktreePreferences } from "@deskfleet/protocol/worktree-preferences"
@@ -26,8 +31,11 @@ export interface LocalDaemonBridgePlugin {
 export interface LocalDaemonLifecycleBridgePlugin {
   localDaemonState(): Promise<LocalAgentState>
   localDaemonSetEnabled(options: { enabled: boolean }): Promise<LocalAgentState>
+  localDaemonSetBackgroundMode?(options: { mode: LocalDaemonBackgroundMode }): Promise<LocalAgentState>
   localDaemonStart(): Promise<LocalAgentState>
   localDaemonLogs?(): Promise<{ output: string }>
+  localDaemonRuntimeStats?(options?: { log?: boolean }): Promise<Record<string, unknown>>
+  localDaemonSaveSnapshot?(options?: { stop?: boolean }): Promise<Record<string, unknown>>
   addListener?(
     eventName: "localDaemonState",
     listenerFunc: (state: LocalAgentState) => void,
@@ -51,9 +59,14 @@ function normalizeLocalAgentState(raw: unknown): LocalAgentState {
       ? status
       : "stopped"
   const error = typeof record.error === "string" && record.error.trim().length > 0 ? record.error : undefined
+  const backgroundMode: LocalDaemonBackgroundMode | undefined =
+    record.backgroundMode === "keep_online" || record.backgroundMode === "suspend_on_background"
+      ? record.backgroundMode
+      : undefined
   return {
     enabled: Boolean(record.enabled),
     status: validStatus,
+    ...(backgroundMode ? { backgroundMode } : {}),
     ...(error ? { error } : {}),
   }
 }
@@ -66,6 +79,12 @@ export function createCapacitorLocalDaemonControl(
       get: async () => normalizeLocalAgentState(await plugin.localDaemonState()),
       setLocalAgentEnabled: async enabled =>
         normalizeLocalAgentState(await plugin.localDaemonSetEnabled({ enabled })),
+      ...(plugin.localDaemonSetBackgroundMode
+        ? {
+            setBackgroundMode: async (mode: LocalDaemonBackgroundMode) =>
+              normalizeLocalAgentState(await plugin.localDaemonSetBackgroundMode!({ mode })),
+          }
+        : {}),
       onChanged(listener) {
         if (!plugin.addListener) return () => {}
         let active = true

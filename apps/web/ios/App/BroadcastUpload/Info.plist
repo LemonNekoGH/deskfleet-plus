@@ -5,9 +5,9 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>DeskFleetAppGroupIdentifier</key>
-	<string>group.moe.remon.deskfleet.plus</string>
+	<string>$(DESKFLEET_APP_GROUP_IDENTIFIER)</string>
 	<key>CFBundleDisplayName</key>
-	<string>DeskFleet Plus</string>
+	<string>$(DESKFLEET_APP_DISPLAY_NAME)</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>

@@ -9,6 +9,36 @@ use serde_json::json;
 
 pub const MAX_LOG_BYTES: usize = 32 * 1024;
 const PREF_FILENAME: &str = "local-daemon-enabled";
+const BG_MODE_FILENAME: &str = "local-daemon-background-mode";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BackgroundMode {
+    /// Keep daemon running in background (foreground service / audio keep-alive)
+    /// and take non-stopping warm snapshots on background entry to survive OS kills.
+    #[default]
+    KeepOnline,
+    /// Save stopping snapshot and suspend VM when entering background; restore on foreground.
+    SuspendOnBackground,
+}
+
+impl BackgroundMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::KeepOnline => "keep_online",
+            Self::SuspendOnBackground => "suspend_on_background",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "keep_online" | "keep-online" | "online" => Some(Self::KeepOnline),
+            "suspend_on_background" | "suspend-on-background" | "suspend" => {
+                Some(Self::SuspendOnBackground)
+            }
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DaemonLifecycleStatus {
@@ -35,6 +65,7 @@ impl DaemonLifecycleStatus {
 pub struct LifecycleSnapshot {
     pub enabled: bool,
     pub status: DaemonLifecycleStatus,
+    pub background_mode: BackgroundMode,
     pub error: Option<String>,
 }
 
@@ -43,6 +74,7 @@ impl LifecycleSnapshot {
         let mut map = serde_json::Map::new();
         map.insert("enabled".into(), json!(self.enabled));
         map.insert("status".into(), json!(self.status.as_str()));
+        map.insert("backgroundMode".into(), json!(self.background_mode.as_str()));
         if let Some(ref err) = self.error
             && !err.is_empty()
         {
@@ -54,6 +86,7 @@ impl LifecycleSnapshot {
 
 struct LifecycleInner {
     enabled_override: Option<bool>,
+    background_mode: BackgroundMode,
     status: DaemonLifecycleStatus,
     error: Option<String>,
     log_buffer: String,
@@ -61,6 +94,7 @@ struct LifecycleInner {
 
 pub struct LocalDaemonLifecycle {
     pref_path: PathBuf,
+    bg_mode_path: PathBuf,
     has_existing_setup: Box<dyn Fn() -> bool + Send + Sync>,
     on_changed: Box<dyn Fn(&LifecycleSnapshot) + Send + Sync>,
     inner: Mutex<LifecycleInner>,
@@ -74,16 +108,20 @@ impl LocalDaemonLifecycle {
         on_changed: Box<dyn Fn(&LifecycleSnapshot) + Send + Sync>,
     ) -> Self {
         let pref_path = vm_dir.join(PREF_FILENAME);
+        let bg_mode_path = vm_dir.join(BG_MODE_FILENAME);
         let persisted = read_pref_file(&pref_path).or(initial_enabled_override);
         if let (None, Some(val)) = (read_pref_file(&pref_path), initial_enabled_override) {
             write_pref_file(&pref_path, val);
         }
+        let background_mode = read_bg_mode_file(&bg_mode_path).unwrap_or_default();
         Self {
             pref_path,
+            bg_mode_path,
             has_existing_setup,
             on_changed,
             inner: Mutex::new(LifecycleInner {
                 enabled_override: persisted,
+                background_mode,
                 status: DaemonLifecycleStatus::Stopped,
                 error: None,
                 log_buffer: String::new(),
@@ -94,6 +132,24 @@ impl LocalDaemonLifecycle {
     pub fn is_enabled(&self) -> bool {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.read_enabled_locked(&guard)
+    }
+
+    pub fn background_mode(&self) -> BackgroundMode {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .background_mode
+    }
+
+    pub fn set_background_mode(&self, mode: BackgroundMode) -> LifecycleSnapshot {
+        write_bg_mode_file(&self.bg_mode_path, mode);
+        let snap = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.background_mode = mode;
+            self.snapshot_locked(&guard)
+        };
+        (self.on_changed)(&snap);
+        snap
     }
 
     pub fn snapshot(&self) -> LifecycleSnapshot {
@@ -173,9 +229,22 @@ impl LocalDaemonLifecycle {
         LifecycleSnapshot {
             enabled: self.read_enabled_locked(guard),
             status: guard.status,
+            background_mode: guard.background_mode,
             error: guard.error.clone(),
         }
     }
+}
+
+fn read_bg_mode_file(path: &PathBuf) -> Option<BackgroundMode> {
+    let raw = fs::read_to_string(path).ok()?;
+    BackgroundMode::parse(&raw)
+}
+
+fn write_bg_mode_file(path: &PathBuf, mode: BackgroundMode) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, format!("{}\n", mode.as_str()));
 }
 
 fn read_pref_file(path: &PathBuf) -> Option<bool> {
@@ -241,13 +310,16 @@ mod tests {
         assert_eq!(events.lock().unwrap().len(), 3);
         assert_eq!(
             lc.snapshot().to_json_string(),
-            r#"{"enabled":true,"error":"boom","status":"error"}"#
+            r#"{"backgroundMode":"keep_online","enabled":true,"error":"boom","status":"error"}"#
         );
+        lc.set_background_mode(BackgroundMode::SuspendOnBackground);
+        assert_eq!(lc.background_mode(), BackgroundMode::SuspendOnBackground);
 
-        // Reload from disk keeps enabled=true.
+        // Reload from disk keeps enabled=true and backgroundMode=suspend_on_background.
         let reloaded =
             LocalDaemonLifecycle::new(dir.clone(), None, Box::new(|| false), Box::new(|_| {}));
         assert!(reloaded.is_enabled());
+        assert_eq!(reloaded.background_mode(), BackgroundMode::SuspendOnBackground);
 
         // UTF-8 multi-byte ring buffer truncation must remain valid UTF-8 and <= MAX_LOG_BYTES.
         let chunk = "中文日志行-1234567890\n".repeat(3000);

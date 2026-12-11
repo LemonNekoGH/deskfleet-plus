@@ -16,10 +16,12 @@ use crate::commands::{
 use crate::downloader::{self, AssetLogger, AssetSpec};
 use crate::exec_channel::{ExecChannel, ExecOutcome, file_size};
 pub use crate::host_bridge::{HostHooks, HostNetworkInfo, JsonHostBridge, ManagerConfig, StagedGuestFile};
-use crate::lifecycle::{DaemonLifecycleStatus, LocalDaemonLifecycle};
-use crate::{VmBackend, VmConfigOwned, VmHandle};
+use crate::lifecycle::{BackgroundMode, DaemonLifecycleStatus, LocalDaemonLifecycle};
+use crate::{HostMountConfig, SwapMode, VmBackend, VmConfigOwned, VmHandle};
 
 const STATUS_CACHE_TTL: Duration = Duration::from_secs(3);
+const SNAPSHOT_FILENAME: &str = "vm.snap";
+const SHARED_DIR_NAME: &str = "shared";
 
 struct VmSlot {
     handle: Option<Arc<dyn VmHandle>>,
@@ -113,6 +115,39 @@ impl UnkernelManager {
                 Ok("{}".into())
             }
             "setEnabled" => Ok(self.set_enabled(params["enabled"].as_bool().unwrap_or(false))),
+            "setBackgroundMode" => {
+                let raw = req_str("mode")?;
+                let mode = BackgroundMode::parse(raw)
+                    .ok_or_else(|| format!("invalid background mode: {raw}"))?;
+                Ok(self.set_background_mode(mode))
+            }
+            "onBackground" => {
+                self.on_app_background_async();
+                Ok(self.state_json())
+            }
+            "onForeground" => {
+                self.on_app_foreground_async();
+                Ok(self.state_json())
+            }
+            "onMemoryWarning" => {
+                self.on_memory_warning_async();
+                Ok(self.state_json())
+            }
+            "saveSnapshot" => {
+                let stop = params["stop"].as_bool().unwrap_or(false);
+                self.save_snapshot_json(stop)
+            }
+            "runtimeStats" => self.runtime_stats_json(params["log"].as_bool().unwrap_or(true)),
+            "runBenchmark" => self.run_benchmark_json(params_json),
+            "guestConnect" => self.call_vm_control("guest_connect_rpc", params_json, Duration::from_secs(30)),
+            "guestFetch" => self.call_vm_control("guest_fetch", params_json, Duration::from_secs(30)),
+            "shmCreate" => self.call_vm_control("shm_create", params_json, Duration::from_secs(15)),
+            "shmOpen" => self.call_vm_control("shm_open", params_json, Duration::from_secs(15)),
+            "shmWrite" => self.call_vm_control("shm_write", params_json, Duration::from_secs(15)),
+            "shmRead" => self.call_vm_control("shm_read", params_json, Duration::from_secs(15)),
+            "shmClose" => self.call_vm_control("shm_close", params_json, Duration::from_secs(15)),
+            "shmBench" => self.call_vm_control("shm_bench", params_json, Duration::from_secs(60)),
+            "mountHost" => self.call_vm_control("mount_host", params_json, Duration::from_secs(30)),
             "start" => Ok(self.start(params["interactive"].as_bool().unwrap_or(false))),
             "stop" => {
                 self.stop();
@@ -197,6 +232,200 @@ impl UnkernelManager {
             return self.lifecycle.snapshot().to_json_string();
         }
         self.stop_locked().to_json_string()
+    }
+
+    pub fn set_background_mode(&self, mode: BackgroundMode) -> String {
+        self.lifecycle.set_background_mode(mode).to_json_string()
+    }
+
+    pub fn on_app_background_async(self: &Arc<Self>) {
+        if !self.is_vm_running() || !self.snapshots_enabled() {
+            return;
+        }
+        let mode = self.lifecycle.background_mode();
+        let me = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("deskfleet-unkernel-bg".into())
+            .spawn(move || {
+                let _guard = me.lifecycle_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !me.is_vm_running() {
+                    return;
+                }
+                match mode {
+                    BackgroundMode::KeepOnline => {
+                        me.emit_info("App entered background (keep_online): taking warm snapshot...");
+                        if let Err(err) = me.save_snapshot_locked(false) {
+                            me.emit_info(&format!("Warm background snapshot skipped: {err}"));
+                        }
+                    }
+                    BackgroundMode::SuspendOnBackground => {
+                        me.emit_step("App entered background (suspend_on_background): snapshotting and suspending VM...");
+                        let _ = me.lifecycle.transition(DaemonLifecycleStatus::Stopping, None);
+                        if let Err(err) = me.save_snapshot_locked(true) {
+                            me.emit_info(&format!("Suspend snapshot failed ({err}); stopping VM cleanly."));
+                        }
+                        me.stop_vm();
+                        let _ = me.lifecycle.transition(DaemonLifecycleStatus::Stopped, None);
+                    }
+                }
+            });
+    }
+
+    pub fn on_app_foreground_async(self: &Arc<Self>) {
+        if !self.lifecycle.is_enabled() || self.is_vm_running() {
+            return;
+        }
+        let me = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("deskfleet-unkernel-fg".into())
+            .spawn(move || {
+                let _guard = me.lifecycle_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if me.lifecycle.is_enabled()
+                    && !me.is_vm_running()
+                    && me.lifecycle.snapshot().status == DaemonLifecycleStatus::Stopped
+                {
+                    let _ = me.ensure_started_locked(false);
+                }
+            });
+    }
+
+    pub fn on_memory_warning_async(self: &Arc<Self>) {
+        if !self.is_vm_running() || !self.snapshots_enabled() {
+            return;
+        }
+        let me = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("deskfleet-unkernel-memwarn".into())
+            .spawn(move || {
+                let _guard = me.lifecycle_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !me.is_vm_running() {
+                    return;
+                }
+                me.emit_step("OS memory pressure warning: saving snapshot and suspending VM...");
+                let _ = me.lifecycle.transition(DaemonLifecycleStatus::Stopping, None);
+                let _ = me.save_snapshot_locked(true);
+                me.stop_vm();
+                let _ = me.lifecycle.transition(DaemonLifecycleStatus::Stopped, None);
+            });
+    }
+
+    pub fn save_snapshot_json(&self, stop: bool) -> Result<String, String> {
+        let _guard = self.lifecycle_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is_vm_running() {
+            return Err("Embedded Linux guest is not running".into());
+        }
+        let res = self.save_snapshot_locked(stop)?;
+        if stop {
+            self.stop_vm();
+            let _ = self.lifecycle.transition(DaemonLifecycleStatus::Stopped, None);
+        }
+        Ok(res)
+    }
+
+    pub fn runtime_stats_json(&self, log: bool) -> Result<String, String> {
+        let params = json!({ "log": log, "tag": "rpc" }).to_string();
+        self.call_vm_control("stats", &params, Duration::from_secs(10))
+    }
+
+    pub fn run_benchmark_json(&self, params_json: &str) -> Result<String, String> {
+        let _guard = self.lifecycle_op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let params: Value = serde_json::from_str(params_json).unwrap_or(Value::Null);
+        let report_path = params["reportPath"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.config.vm_dir.join("benchmark-report.txt"));
+
+        if self.is_vm_running() {
+            self.stop_vm();
+        }
+        self.hooks.before_vm_start(true)?;
+
+        fs::create_dir_all(&self.config.vm_dir)
+            .map_err(|e| format!("create vm dir {}: {e}", self.config.vm_dir.display()))?;
+        let proxy_url = self.hooks.resolve_host_network().primary_proxy_url();
+        let kernel_wasm_path = self.resolve_guest_asset(
+            KERNEL_WASM_ASSET,
+            "ARM64 Linux kernel (unkernel.wasm)",
+            KERNEL_WASM_SHA256,
+            1_000_000,
+            proxy_url.as_deref(),
+        )?;
+        let distro_disk_path = self.resolve_guest_asset(
+            DISTRO_IMAGE_ASSET,
+            "Debian 13 arm64 rootfs (debian.erofs)",
+            DISTRO_IMAGE_SHA256,
+            10_000_000,
+            proxy_url.as_deref(),
+        )?;
+
+        let smp_counts: Vec<u32> = params["smpCounts"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_u64().map(|n| (n as u32).clamp(1, 8)))
+                    .collect()
+            })
+            .filter(|v: &Vec<u32>| !v.is_empty())
+            .unwrap_or_else(|| vec![1, 2, 4]);
+
+        let opts = crate::benchmark::BenchmarkOptions {
+            memory_mib: params["memoryMiB"].as_u64().map(|n| n as u32).unwrap_or(512),
+            code_range_mib: commands::recommended_code_range_mib(self.config.physical_memory_bytes),
+            enable_trap_handler: self.config.enable_trap_handler,
+            detach_jit_after_init: self.config.detach_jit_after_init,
+            host_platform: std::env::consts::OS.to_string(),
+            version_name: self.config.version_name.clone(),
+            smp_counts,
+        };
+
+        let report = crate::benchmark::run_benchmark_suite(
+            &self.config.vm_dir,
+            &kernel_wasm_path,
+            &distro_disk_path,
+            &opts,
+            Some(&report_path),
+            &|line| self.append_and_emit_log(line),
+        )?;
+        Ok(json!({
+            "reportPath": report_path.to_string_lossy(),
+            "report": report,
+        })
+        .to_string())
+    }
+
+    fn call_vm_control(
+        &self,
+        method: &str,
+        params_json: &str,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let vm = self
+            .current_vm()
+            .ok_or_else(|| "Embedded Linux guest is not running".to_string())?;
+        vm.call_control(method, params_json, timeout)
+    }
+
+    fn snapshots_enabled(&self) -> bool {
+        self.config.enable_snapshots.unwrap_or(true)
+    }
+
+    fn snapshot_file_path(&self) -> PathBuf {
+        self.config.vm_dir.join(SNAPSHOT_FILENAME)
+    }
+
+    fn save_snapshot_locked(&self, stop: bool) -> Result<String, String> {
+        let vm = self
+            .current_vm()
+            .ok_or_else(|| "Embedded Linux guest is not running".to_string())?;
+        let snap_path = self.snapshot_file_path();
+        let params = json!({
+            "path": snap_path.to_string_lossy(),
+            "stop": stop,
+            "dropCaches": stop,
+        })
+        .to_string();
+        vm.call_control("snapshot", &params, Duration::from_secs(45))
     }
 
     pub fn start(&self, interactive: bool) -> String {
@@ -450,7 +679,32 @@ impl UnkernelManager {
         self.emit_step("Booting embedded ARM64 Linux guest (unkernel + V8 JIT)...");
         let memory_mib = commands::recommended_memory_mib(self.config.physical_memory_bytes);
         let code_range_mib = commands::recommended_code_range_mib(self.config.physical_memory_bytes);
-        self.emit_info(&format!("Guest RAM: {memory_mib} MiB, V8 CodeRange: {code_range_mib} MiB"));
+        let cpus = self
+            .config
+            .cpus
+            .unwrap_or_else(|| commands::recommended_cpus(self.config.physical_memory_bytes))
+            .clamp(1, 16);
+        let swap_mode = self.config.swap_mode.unwrap_or(SwapMode::Zswap);
+        let enable_shm = self.config.enable_shm.unwrap_or(true);
+        let shared_dir = self.config.vm_dir.join(SHARED_DIR_NAME);
+        let _ = fs::create_dir_all(&shared_dir);
+        let mut host_mounts = self.config.host_mounts.clone();
+        if !host_mounts.iter().any(|m| m.guest_path == "/mnt/host") {
+            host_mounts.push(HostMountConfig {
+                guest_path: "/mnt/host".to_string(),
+                host_path: shared_dir.to_string_lossy().into_owned(),
+                read_only: false,
+            });
+        }
+        let restore_snapshot_path = self
+            .snapshots_enabled()
+            .then(|| self.snapshot_file_path())
+            .filter(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned());
+        self.emit_info(&format!(
+            "Guest RAM: {memory_mib} MiB, CPUs: {cpus}, Swap: {}, SHM: {enable_shm}, V8 CodeRange: {code_range_mib} MiB",
+            swap_mode.as_str()
+        ));
 
         let vm = self
             .backend
@@ -458,12 +712,22 @@ impl UnkernelManager {
                 VmConfigOwned {
                     memory_mib,
                     code_range_mib,
+                    cpus,
+                    swap_mode,
+                    swap_size_mib: self.config.swap_size_mib,
                     enable_trap_handler: self.config.enable_trap_handler,
                     detach_jit_after_init: self.config.detach_jit_after_init,
                     enable_network: true,
+                    enable_shm,
                     kernel_wasm_path: kernel_wasm_path.to_string_lossy().into_owned(),
                     distro_disk_path: Some(distro_disk_path.to_string_lossy().into_owned()),
+                    distro_sha256: Some(DISTRO_IMAGE_SHA256.to_string()),
                     data_disk_path: Some(data_disk_path.to_string_lossy().into_owned()),
+                    restore_snapshot_path,
+                    host_mounts,
+                    host_platform: std::env::consts::OS.to_string(),
+                    version_name: self.config.version_name.clone(),
+                    disable_jit_tail: false,
                 },
                 Some(&console_log_path),
             )

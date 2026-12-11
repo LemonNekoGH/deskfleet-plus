@@ -396,3 +396,38 @@ test("createCapacitorLocalDaemonControl binds state, toggle, start, and live out
   stopState()
   stopLogs()
 })
+
+test("createCapacitorLocalDaemonControl wires backgroundMode state and setBackgroundMode", async () => {
+  const calls: string[] = []
+  let mode: "keep_online" | "suspend_on_background" = "keep_online"
+  const plugin: LocalDaemonLifecycleBridgePlugin = {
+    async localDaemonState() {
+      return { enabled: true, status: "running", backgroundMode: mode }
+    },
+    async localDaemonSetEnabled({ enabled }) {
+      return { enabled, status: enabled ? "running" : "stopped", backgroundMode: mode }
+    },
+    async localDaemonStart() {
+      return { enabled: true, status: "running", backgroundMode: mode }
+    },
+    async localDaemonSetBackgroundMode({ mode: nextMode }) {
+      calls.push(nextMode)
+      mode = nextMode
+      return { enabled: true, status: "running", backgroundMode: mode }
+    },
+  }
+
+  const binding = createCapacitorLocalDaemonControl(plugin)
+  expect(await binding.settings.get()).toEqual({
+    enabled: true,
+    status: "running",
+    backgroundMode: "keep_online",
+  })
+  expect(binding.settings.setBackgroundMode).toBeTypeOf("function")
+  expect(await binding.settings.setBackgroundMode!("suspend_on_background")).toEqual({
+    enabled: true,
+    status: "running",
+    backgroundMode: "suspend_on_background",
+  })
+  expect(calls).toEqual(["suspend_on_background"])
+})

@@ -7,6 +7,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::Deserialize;
 
 use crate::commands::ProxyConfig;
+use crate::{HostMountConfig, SwapMode};
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,6 +58,18 @@ pub struct ManagerConfig {
     pub daemon_release_base_url: Option<String>,
     #[serde(default)]
     pub initial_enabled_override: Option<bool>,
+    #[serde(default)]
+    pub cpus: Option<u32>,
+    #[serde(default)]
+    pub swap_mode: Option<SwapMode>,
+    #[serde(default)]
+    pub swap_size_mib: Option<u32>,
+    #[serde(default)]
+    pub enable_shm: Option<bool>,
+    #[serde(default)]
+    pub enable_snapshots: Option<bool>,
+    #[serde(default)]
+    pub host_mounts: Vec<HostMountConfig>,
 }
 
 fn default_version() -> String { "0.0.0".into() }

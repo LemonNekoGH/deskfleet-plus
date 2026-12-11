@@ -76,6 +76,9 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
         CAPPluginMethod(name: "localDaemonStatus", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "localDaemonState", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "localDaemonSetEnabled", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "localDaemonSetBackgroundMode", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "localDaemonRuntimeStats", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "localDaemonSaveSnapshot", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "localDaemonStart", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "localDaemonLogs", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "localDaemonPrepareEnrollment", returnType: CAPPluginReturnPromise),
@@ -160,6 +163,64 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
         Self.sharedScreenBridge()
     }
 
+    #if DEBUG
+    nonisolated(unsafe) private static var debugBenchmarkManager: UnkernelDaemonManager?
+
+    public static func runDebugUnkernelBenchmarkIfRequested() {
+        let args = ProcessInfo.processInfo.arguments
+        guard args.contains("--unkernel-bench") else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            let reportURL = docs.appendingPathComponent("unkernel-bench-report.txt")
+            let logLine: (String) -> Void = { chunk in
+                fputs(chunk, stderr)
+                fflush(stderr)
+            }
+            let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let versionName = (version?.isEmpty == false) ? version! : "0.0.0"
+            let manager = UnkernelDaemonManager(
+                versionName: versionName,
+                fallbackMachineName: "iPhone-Bench",
+                onLog: logLine
+            )
+            debugBenchmarkManager = manager
+            logLine("[unkernel-bench] Starting on-device benchmark suite...\n")
+            do {
+                let res = try manager.runBenchmark(
+                    params: ["reportPath": reportURL.path],
+                    presenterProvider: {
+                        if Thread.isMainThread {
+                            return UIApplication.shared.connectedScenes
+                                .compactMap { $0 as? UIWindowScene }
+                                .flatMap(\.windows)
+                                .first(where: \.isKeyWindow)?
+                                .rootViewController
+                        }
+                        var vc: UIViewController?
+                        DispatchQueue.main.sync {
+                            vc = UIApplication.shared.connectedScenes
+                                .compactMap { $0 as? UIWindowScene }
+                                .flatMap(\.windows)
+                                .first(where: \.isKeyWindow)?
+                                .rootViewController
+                        }
+                        return vc
+                    }
+                )
+                let path = (res["reportPath"] as? String) ?? reportURL.path
+                logLine("\n=== DESKFLEET_BENCH_DONE path=\(path) ===\n")
+            } catch {
+                let msg = "[unkernel-bench] FAILED: \(error.localizedDescription)\n"
+                logLine(msg)
+                try? msg.write(to: reportURL, atomically: true, encoding: .utf8)
+                logLine("=== DESKFLEET_BENCH_FAILED ===\n")
+            }
+        }
+    }
+    #endif
+
     public override func load() {
         super.load()
         Self.portsQueue.async { [weak self] in
@@ -172,6 +233,11 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
                 self?.notifyListeners("selectionMenuAction", data: selectionMenuEventPayload(action: action, selectedText: selectedText))
             }
         }
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--unkernel-bench") {
+            return
+        }
+        #endif
         DispatchQueue.global(qos: .utility).async { [weak self] in
             self?.daemon().autoStartIfEnabled()
         }
@@ -293,6 +359,61 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
                 return
             }
             call.resolve(coerced)
+        }
+    }
+
+    @objc func localDaemonSetBackgroundMode(_ call: CAPPluginCall) {
+        guard let mode = call.getString("mode")?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !mode.isEmpty else {
+            call.reject("Missing background mode")
+            return
+        }
+        let manager = daemon()
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let state = try manager.setBackgroundMode(mode)
+                guard let coerced = JSTypes.coerceDictionaryToJSObject(state) else {
+                    call.reject("Invalid local daemon state payload")
+                    return
+                }
+                call.resolve(coerced)
+            } catch {
+                call.reject(error.localizedDescription)
+            }
+        }
+    }
+
+    @objc func localDaemonRuntimeStats(_ call: CAPPluginCall) {
+        let log = call.getBool("log") ?? true
+        let manager = daemon()
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let stats = try manager.runtimeStats(log: log)
+                guard let coerced = JSTypes.coerceDictionaryToJSObject(stats) else {
+                    call.reject("Invalid runtime stats payload")
+                    return
+                }
+                call.resolve(coerced)
+            } catch {
+                call.reject(error.localizedDescription)
+            }
+        }
+    }
+
+    @objc func localDaemonSaveSnapshot(_ call: CAPPluginCall) {
+        let stop = call.getBool("stop") ?? false
+        let manager = daemon()
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let snap = try manager.saveSnapshot(stop: stop)
+                guard let coerced = JSTypes.coerceDictionaryToJSObject(snap) else {
+                    call.reject("Invalid snapshot payload")
+                    return
+                }
+                call.resolve(coerced)
+            } catch {
+                call.reject(error.localizedDescription)
+            }
         }
     }
 

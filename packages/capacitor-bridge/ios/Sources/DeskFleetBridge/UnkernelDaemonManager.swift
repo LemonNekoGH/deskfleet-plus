@@ -9,7 +9,7 @@ import UnkernelV8Runtime
 /// Only iOS-specific concerns live here: TXM Pure JIT activation, silent-audio background
 /// keep-alive, Darwin DNS/proxy discovery, and `IosScreenBridgeServer` environment wiring.
 internal final class UnkernelDaemonManager {
-    private static let appGroupId = "group.moe.remon.deskfleet.plus"
+    private static var appGroupId: String { IosScreenShareProtocol.appGroupId }
     private static let legacyEnabledPrefKey = "moe.remon.deskfleet.plus.localDaemonEnabled"
 
     private let onLog: (String) -> Void
@@ -20,6 +20,7 @@ internal final class UnkernelDaemonManager {
     private let presenterLock = NSLock()
     private var activePresenterProvider: (() -> UIViewController?)?
     private var handle: OpaquePointer?
+    private var lifecycleObservers: [NSObjectProtocol] = []
 
     init(
         versionName: String,
@@ -32,13 +33,45 @@ internal final class UnkernelDaemonManager {
         self.onStateChanged = onStateChanged
         self.screenBridgeProvider = screenBridgeProvider
         self.handle = createRustHandle(versionName: versionName, fallbackMachineName: fallbackMachineName)
+        installAppLifecycleObservers()
     }
 
     deinit {
+        for observer in lifecycleObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        lifecycleObservers.removeAll()
         if let handle {
             unkernel_manager_destroy(handle)
             self.handle = nil
         }
+    }
+
+    private func installAppLifecycleObservers() {
+        let center = NotificationCenter.default
+        lifecycleObservers = [
+            center.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.onBackground()
+            },
+            center.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.onForeground()
+            },
+            center.addObserver(
+                forName: UIApplication.didReceiveMemoryWarningNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.onMemoryWarning()
+            },
+        ]
     }
 
     // MARK: - Local daemon lifecycle & bridge operations
@@ -58,6 +91,36 @@ internal final class UnkernelDaemonManager {
     func setLocalDaemonEnabled(_ enabled: Bool, presenterProvider: @escaping () -> UIViewController?) -> [String: Any] {
         withPresenter(presenterProvider) {
             (try? callRust("setEnabled", params: ["enabled": enabled])) ?? ["enabled": enabled, "status": "stopped"]
+        }
+    }
+
+    func setBackgroundMode(_ mode: String) throws -> [String: Any] {
+        try callRust("setBackgroundMode", params: ["mode": mode])
+    }
+
+    func onBackground() {
+        _ = try? callRust("onBackground")
+    }
+
+    func onForeground() {
+        _ = try? callRust("onForeground")
+    }
+
+    func onMemoryWarning() {
+        _ = try? callRust("onMemoryWarning")
+    }
+
+    func saveSnapshot(stop: Bool) throws -> [String: Any] {
+        try callRust("saveSnapshot", params: ["stop": stop])
+    }
+
+    func runtimeStats(log: Bool) throws -> [String: Any] {
+        try callRust("runtimeStats", params: ["log": log])
+    }
+
+    func runBenchmark(params: [String: Any] = [:], presenterProvider: @escaping () -> UIViewController?) throws -> [String: Any] {
+        try withPresenter(presenterProvider) {
+            try callRust("runBenchmark", params: params)
         }
     }
 
@@ -109,10 +172,14 @@ internal final class UnkernelDaemonManager {
     }
 
     internal func pairingFileURL() -> URL {
+        let vmFallback = Self.vmDirectoryURL().appendingPathComponent("pairingFile.plist")
         if let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupId) {
-            return group.appendingPathComponent("pairingFile.plist")
+            let groupFile = group.appendingPathComponent("pairingFile.plist")
+            if FileManager.default.fileExists(atPath: groupFile.path) || !FileManager.default.fileExists(atPath: vmFallback.path) {
+                return groupFile
+            }
         }
-        return Self.vmDirectoryURL().appendingPathComponent("pairingFile.plist")
+        return vmFallback
     }
 
     // MARK: - 3-function Rust JSON FFI bridge

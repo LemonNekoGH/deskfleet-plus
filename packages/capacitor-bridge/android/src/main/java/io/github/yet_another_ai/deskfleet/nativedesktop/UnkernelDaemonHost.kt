@@ -123,6 +123,12 @@ internal class UnkernelDaemonHost internal constructor(
     fun recentLogs(): String = JSONObject(call("recentLogs")).optString("logs", "")
     fun autoStartIfEnabled() { call("autoStart") }
     fun setEnabled(enabled: Boolean): String = call("setEnabled", JSONObject().put("enabled", enabled))
+    fun setBackgroundMode(mode: String): String = call("setBackgroundMode", JSONObject().put("mode", mode))
+    fun onBackground() { runCatching { call("onBackground") } }
+    fun onForeground() { runCatching { call("onForeground") } }
+    fun onMemoryWarning() { runCatching { call("onMemoryWarning") } }
+    fun saveSnapshot(stop: Boolean): String = call("saveSnapshot", JSONObject().put("stop", stop))
+    fun runtimeStats(log: Boolean = true): String = call("runtimeStats", JSONObject().put("log", log))
     fun start(interactive: Boolean): String = call("start", JSONObject().put("interactive", interactive))
     fun stop() { call("stop") }
     fun statusJson(): String = call("status")
