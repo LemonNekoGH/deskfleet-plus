@@ -1,11 +1,12 @@
-import { computed, ref } from "vue"
+import { computed, ref, toValue, watch, type MaybeRefOrGetter } from "vue"
 import { useAsyncState } from "@vueuse/core"
 import type { HostSettingKey, HostSettingsPatch, HostSettingsSnapshot } from "@deskfleet/client/settings"
 import { usePlatformClient } from "./usePlatformClient.ts"
 
-export function useHostSettings(options: { immediate?: boolean } = {}) {
+export function useHostSettings(options: { immediate?: boolean; enabled?: MaybeRefOrGetter<boolean> } = {}) {
   const client = usePlatformClient()
   const immediate = options.immediate ?? client.platform !== "web"
+  const enabled = computed(() => options.enabled === undefined || toValue(options.enabled))
   const choosingKey = ref<HostSettingKey | null>(null)
   const chooseError = ref<string | null>(null)
 
@@ -16,6 +17,13 @@ export function useHostSettings(options: { immediate?: boolean } = {}) {
     null,
     { resetOnExecute: false, immediate },
   )
+
+  // Mobile hosts expose host settings only while the embedded local daemon is running.
+  if (client.platform === "web") {
+    watch(enabled, (available) => {
+      if (available && !snapshot.value && !isLoading.value) void executeImmediate()
+    }, { immediate: true })
+  }
 
   const busy = computed(() => isLoading.value || choosingKey.value !== null)
   const error = computed(() => {

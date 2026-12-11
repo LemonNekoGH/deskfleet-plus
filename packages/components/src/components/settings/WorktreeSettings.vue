@@ -1,20 +1,22 @@
 <script setup lang="ts">
 import { useI18n } from "vue-i18n"
 import { useHostSettings } from "../../composables/useHostSettings.ts"
+import { useLocalDaemonSettings } from "../../composables/useLocalDaemonSettings.ts"
 import { usePlatformClient } from "../../composables/usePlatformClient.ts"
 import UiButton from "../common/UiButton.vue"
 import HostSettingsSection from "./HostSettingsSection.vue"
 import WorktreeRootSettings from "./WorktreeRootSettings.vue"
 
 const client = usePlatformClient()
+const hasLocalDaemonSettings = useLocalDaemonSettings()
 const { t } = useI18n()
-const hostSettings = useHostSettings({ immediate: client.platform !== "web" })
+const hostSettings = useHostSettings({ immediate: client.platform !== "web", enabled: () => hasLocalDaemonSettings.value })
 </script>
 
 <template>
   <h1 class="ui-page-title mb-2">{{ t("worktreeSettings.title") }}</h1>
-  <p class="mb-6 mt-0 text-[13px] leading-relaxed text-ui-text-muted">{{ t(client.platform === "web" ? "worktreeSettings.desktopOnly" : "worktreeSettings.scope") }}</p>
-  <template v-if="client.platform !== 'web'">
+  <p class="mb-6 mt-0 text-[13px] leading-relaxed text-ui-text-muted">{{ t(hasLocalDaemonSettings ? "worktreeSettings.scope" : "worktreeSettings.desktopOnly") }}</p>
+  <template v-if="hasLocalDaemonSettings">
     <section aria-labelledby="worktree-branches-heading" class="mb-8">
       <h2 id="worktree-branches-heading" class="ui-section-title mb-2">{{ t("worktreeSettings.branches") }}</h2>
       <div class="ui-card">

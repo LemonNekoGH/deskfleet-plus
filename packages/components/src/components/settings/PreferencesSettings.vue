@@ -27,7 +27,7 @@ const session = useAccountSession()
 const hasLocalDaemonSettings = useLocalDaemonSettings()
 
 const { t } = useI18n()
-const hostSettings = useHostSettings({ immediate: client.platform !== "web" })
+const hostSettings = useHostSettings({ immediate: client.platform !== "web", enabled: () => hasLocalDaemonSettings.value })
 const runningSendBehavior = useRunningSendBehavior()
 const showWebUpdatesSection = ref(false)
 const telemetryConsent = computed({
@@ -103,7 +103,7 @@ if (client.platform === "web" && client.updates) {
     <section v-if="hasLocalDaemonSettings" class="mb-6" aria-labelledby="remote-agents-heading">
       <h2 id="remote-agents-heading" class="ui-section-title mb-2">{{ t("settings.remoteAgentsTitle") }}</h2>
       <div class="ui-card">
-        <RemoteAgentSettings />
+        <RemoteAgentSettings :state="hostSettings" />
       </div>
     </section>
     <section v-if="showWebUpdatesSection" aria-labelledby="updates-heading">

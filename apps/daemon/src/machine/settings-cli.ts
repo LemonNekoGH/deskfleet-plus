@@ -10,13 +10,13 @@ import {
   type HostSettingsPatch,
 } from "@deskfleet/protocol/host-settings"
 import { daemonControlDirectory } from "../control/discovery.ts"
-import { patchHostSettings, readHostSettings, resetHostSettings } from "./host-settings.ts"
+import { patchHostSettings, readHostSettings, readHostSettingsSnapshot, resetHostSettings } from "./host-settings.ts"
 
 const unknownKey = (key: string) => new Error(`Unknown setting key: ${key}. Run 'deskfleet-daemon settings --help' to list supported keys.`)
 
 function usage(): string {
   const lines = [
-    "Usage: deskfleet-daemon settings [get [key] | set <key> <value> | reset <key>]",
+    "Usage: deskfleet-daemon settings [get [key] [--snapshot] | set <key> <value> | reset <key>]",
     "",
     "Keys (stored in $DESKFLEET_DAEMON_DIRECTORY or ~/.deskfleet; apply immediately):",
   ]
@@ -50,12 +50,21 @@ async function resetSetting(directory: string, key: string): Promise<unknown> {
 
 export async function runSettingsCli(args: string[], dependencies: { directory?: string; log?: (line: string) => void } = {}): Promise<void> {
   const log = dependencies.log ?? console.log
-  const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { help: { type: "boolean", short: "h" } } })
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: { help: { type: "boolean", short: "h" }, snapshot: { type: "boolean" } },
+  })
   if (values.help || positionals[0] === "help") { log(usage()); return }
   const directory = dependencies.directory ?? daemonControlDirectory()
   const [action, ...rest] = positionals
   if (!action || action === "get") {
     if (rest.length > 1) throw new Error("Usage: deskfleet-daemon settings get [key]")
+    if (values.snapshot) {
+      if (rest.length > 0) throw new Error("Usage: deskfleet-daemon settings get --snapshot")
+      log(JSON.stringify(await readHostSettingsSnapshot(directory), null, 2))
+      return
+    }
     log(JSON.stringify(await getSetting(directory, rest[0]), null, 2))
   } else if (action === "set") {
     if (rest.length !== 2) throw new Error("Usage: deskfleet-daemon settings set <key> <value>")

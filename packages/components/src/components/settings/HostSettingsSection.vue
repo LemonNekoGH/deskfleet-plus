@@ -13,6 +13,7 @@ import {
   type HostSettingsSectionKey,
 } from "@deskfleet/protocol/host-settings"
 import { useHostSettings, type HostSettingsState } from "../../composables/useHostSettings.ts"
+import { usePlatformClient } from "../../composables/usePlatformClient.ts"
 import UiButton from "../common/UiButton.vue"
 import UiNumberField from "../common/UiNumberField.vue"
 import UiSelect from "../common/UiSelect.vue"
@@ -34,6 +35,9 @@ const props = withDefaults(defineProps<{
 })
 
 const { t } = useI18n()
+const client = usePlatformClient()
+// Mobile hosts have no native directory picker for guest paths.
+const canChooseDirectory = client.platform !== "web"
 const store = props.state ?? useHostSettings()
 const advanced = ref(false)
 const customShellEditing = reactive<Record<string, boolean>>({})
@@ -292,6 +296,7 @@ function onCustomShellKeydown(def: HostSettingDefinition, event: KeyboardEvent):
             @click="store.reload()"
           >{{ t("settings.retryLoad") }}</UiButton>
           <UiButton
+            v-if="canChooseDirectory"
             type="button"
             :aria-describedby="`${ui(def).labelId} ${ui(def).descriptionId}`"
             :disabled="busy"

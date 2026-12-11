@@ -24,6 +24,14 @@ test("settings CLI gets, sets, and resets remote agent and worktree settings", a
   assert.deepEqual(initial.worktrees, { root: null, ...defaultWorktreePreferences() })
   assert.deepEqual(initial.terminal, { defaultShell: null })
 
+  const snapshot = JSON.parse(await invoke(host, ["get", "--snapshot"])) as {
+    values: typeof initial
+    context: { defaultWorktreeRoot: string; availableShells: unknown[] }
+  }
+  assert.deepEqual(snapshot.values, initial)
+  assert.equal(snapshot.context.defaultWorktreeRoot, host)
+  assert.ok(Array.isArray(snapshot.context.availableShells))
+
   await invoke(host, ["set", "remoteAgents.allowOperate", "true"])
   await invoke(host, ["set", "remoteAgents.allowSuperAgent", "true"])
   assert.equal(JSON.parse(await invoke(host, ["get", "remoteAgents.allowOperate"])), true)
@@ -69,6 +77,7 @@ test("settings CLI validates input and prints help", async context => {
   await assert.rejects(invoke(directory, ["set", "worktrees.cleanup.inactiveDays", "0"]), /between 1 and 3650/u)
   await assert.rejects(invoke(directory, ["set", "worktrees.root", "null"]), /reset worktrees\.root/u)
   await assert.rejects(invoke(directory, ["set", "terminal.defaultShell", "null"]), /reset terminal\.defaultShell/u)
+  await assert.rejects(invoke(directory, ["get", "remoteAgents", "--snapshot"]), /Usage: deskfleet-daemon settings get/u)
   await assert.rejects(invoke(directory, ["set", "remoteAgents.unknown", "true"]), /Unknown setting key/u)
   await assert.rejects(invoke(directory, ["unknown"]), /Unknown settings action/u)
 })
