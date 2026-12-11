@@ -23,7 +23,10 @@ import { createAndroidUpdates } from "@deskfleet/capacitor-bridge/app-updates"
 import { setNativeTelemetrySink } from "@deskfleet/client/google-tag"
 import type { HttpCentralClient } from "@deskfleet/client/http-central"
 import { browserClient } from "@deskfleet/client/browser"
+import { createClientContainer } from "@deskfleet/client/core/container"
 import { configureClient } from "@deskfleet/client/platform"
+import { createStaticPortsClientPlugin } from "@deskfleet/client/plugins/index"
+import type { PluginDefinition } from "@deskfleet/client/sdk/index"
 import { sessionWindowHash } from "@deskfleet/client/session-window"
 import { useFeatureGate } from "@deskfleet/components/services/analytics.ts"
 import { captureCentralRequestError, initializeErrorReporting } from "@deskfleet/components/services/error-reporting.ts"
@@ -77,8 +80,9 @@ if (Capacitor.getPlatform() === "ios") {
   adapter.outlineAudio = createCapacitorOutlineAudioApi()
   adapter.iosScreenShare = createCapacitorIosScreenShareApi()
 }
+const clientPlugins: PluginDefinition[] = []
 if (Capacitor.isNativePlatform() && adapter.central) {
-  adapter.ports = createCapacitorPortsApi(adapter.central)
+  clientPlugins.push(createStaticPortsClientPlugin(createCapacitorPortsApi(adapter.central)))
   adapter.nativeDesktop = createCapacitorNativeDesktopApi(adapter.central)
   adapter.networkDiagnostics = createCapacitorNetworkDiagnosticsApi(
     adapter.central as HttpCentralClient,
@@ -122,7 +126,9 @@ if (Capacitor.getPlatform() === "android") {
   check()
   void CapApp.addListener("resume", check)
 }
-configureClient(adapter)
+const clientContainer = createClientContainer({ api: adapter, plugins: clientPlugins })
+await clientContainer.start()
+configureClient(adapter, clientContainer)
 if (location.pathname.startsWith("/auth/")) {
   const { mountAuthentication } = await import("@deskfleet/components/auth-mount.ts")
   await mountAuthentication(adapter.central as HttpCentralClient)

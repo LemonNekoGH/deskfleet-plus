@@ -5,7 +5,6 @@ import MarkdownImageNode from "./markdown/MarkdownImageNode.vue"
 import MarkdownLinkNode from "./markdown/MarkdownLinkNode.vue"
 import MarkdownMathBlock from "./markdown/MarkdownMathBlock.vue"
 import MarkdownMathInline from "./markdown/MarkdownMathInline.vue"
-import MarkdownMermaidNode from "./markdown/MarkdownMermaidNode.vue"
 
 const CUSTOM_ID = "deskfleet-markdown"
 
@@ -13,7 +12,9 @@ const CUSTOM_ID = "deskfleet-markdown"
 // not when a new message mounts or a folded response is opened.
 setCustomComponents(CUSTOM_ID, {
   code_block: MarkdownCodeBlock,
-  mermaid: MarkdownMermaidNode,
+  // markstream-vue emits a dedicated 'mermaid' AST node for ```mermaid fences;
+  // route it through MarkdownCodeBlock so plugin-registered codeLanguages resolve uniformly.
+  mermaid: MarkdownCodeBlock,
   math_block: MarkdownMathBlock,
   math_inline: MarkdownMathInline,
   image: MarkdownImageNode,
@@ -29,8 +30,7 @@ import { computed, inject, onBeforeUnmount, provide, reactive, ref, useId } from
 import { useI18n } from "vue-i18n"
 import { agentResourceContextKey, type AgentResourceContext } from "../../services/agent-resources.ts"
 import { agentMarkdownParseOptions, createAgentMarkdownParser } from "../../services/agent-markdown.ts"
-import { conversationEntryIdKey, previewKindFromMime } from "../../services/preview.ts"
-import { sessionLoopbackLinkKey } from "../../services/web-preview.ts"
+import { conversationEntryIdKey, previewKindFromMime, sessionConversationLinkKey } from "../../services/preview.ts"
 import { usePreviewActions } from "../../stores/previews.ts"
 import { markdownHostKey, type LoadedImage } from "./markdown/context.ts"
 import AgentResourceViewer from "./AgentResourceViewer.vue"
@@ -45,7 +45,7 @@ const { t } = useI18n()
 const { openResourceFromAction } = usePreviewActions()
 const injectedEntryId = inject(conversationEntryIdKey, computed(() => undefined))
 const context = inject(agentResourceContextKey, computed(() => undefined))
-const openLoopbackLink = inject(sessionLoopbackLinkKey, undefined)
+const openLoopbackLink = inject(sessionConversationLinkKey, undefined)
 const error = ref<string>()
 const resource = ref<FileResourceRequest>()
 const files = computed(() => props.api ?? client.files)
