@@ -18,10 +18,18 @@ const CPU_WORKER_JS: &str = include_str!("../../assets/cpu-worker.js");
 const POLYFILL_JS: &str = include_str!("../../assets/polyfill.js");
 const UNKERNEL_CORE_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/unkernel-core.js"));
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
-/// Compact CodeRange for secondary SMP V8 Isolates (32 MiB on iOS TXM; Wasm code shares CPU 0's
-/// 192 MiB global TXM CodeRange allocator).
+/// Compact CodeRange for secondary SMP V8 Isolates on iOS TXM (V8 enforces a 64 MiB minimum on
+/// arm64; all Wasm code across every CPU shares CPU 0's 192 MiB global TXM CodeRange allocator).
 #[cfg(target_os = "ios")]
-const SECONDARY_CODE_RANGE_BYTES: usize = 32 * 1024 * 1024;
+const SECONDARY_CODE_RANGE_BYTES: usize = 64 * 1024 * 1024;
+
+#[cfg(target_os = "ios")]
+unsafe extern "C" {
+    fn pthread_set_qos_class_self_np(
+        qos_class: libc::c_uint,
+        relative_priority: libc::c_int,
+    ) -> libc::c_int;
+}
 
 pub struct CpuMessageEvent {
     pub worker_id: u32,
@@ -193,6 +201,13 @@ fn spawn_persistent_slot(
         .name(format!("deskfleet-cpu-{}", slot_idx + 1))
         .stack_size(WORKER_STACK_BYTES)
         .spawn(move || {
+            #[cfg(target_os = "ios")]
+            unsafe {
+                // Run secondary guest CPUs at QOS_CLASS_UTILITY so they prefer efficiency cores
+                // and never starve the UI thread or primary CPU 0.
+                const QOS_CLASS_UTILITY: libc::c_uint = 0x11;
+                let _ = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+            }
             #[cfg(target_os = "ios")]
             let params = v8::CreateParams::default()
                 .set_code_range_size_in_bytes(SECONDARY_CODE_RANGE_BYTES);
@@ -538,8 +553,8 @@ fn run_cpu_session(
                     .map(|(&(when, _), _)| when.saturating_duration_since(Instant::now()))
             });
             let sleep_for = next_wait
-                .map(|d| d.min(Duration::from_millis(10)))
-                .unwrap_or(Duration::from_millis(10));
+                .map(|d| d.min(Duration::from_millis(50)))
+                .unwrap_or(Duration::from_millis(50));
             if let Ok(mut flag) = wake_mu.lock() {
                 if *flag {
                     *flag = false;

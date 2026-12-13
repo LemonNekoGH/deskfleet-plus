@@ -100,6 +100,89 @@ index 8a0ee3cf..921346f2 100644
    // kNoAccessWillJitLater is only used on Apple Silicon. Map it to regular
    // kNoAccess on other platforms, so code doesn't have to handle both enum
    // values.
+diff --git a/src/base/platform/ios-txm-jit.h b/src/base/platform/ios-txm-jit.h
+new file mode 100644
+index 00000000..aad1c52b
+--- /dev/null
++++ b/src/base/platform/ios-txm-jit.h
+@@ -0,0 +1,77 @@
++// Copyright (c) DeskFleet contributors. Licensed under the Apache License, Version 2.0.
++#ifndef V8_BASE_PLATFORM_IOS_TXM_JIT_H_
++#define V8_BASE_PLATFORM_IOS_TXM_JIT_H_
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++
++#include "src/base/base-export.h"
++#include "src/base/build_config.h"
++
++namespace v8 {
++namespace base {
++
++#if V8_ENABLE_TXM_DUAL_MAP
++
++struct TxmDualMapEntry {
++  uintptr_t rx_start;
++  uintptr_t rx_end;
++  intptr_t rw_delta;
++};
++
++constexpr int kMaxTxmDualMaps = 16;
++
++V8_BASE_EXPORT extern TxmDualMapEntry g_txm_dual_maps[kMaxTxmDualMaps];
++V8_BASE_EXPORT extern std::atomic<int> g_txm_dual_map_count;
++
++V8_BASE_EXPORT void* TxmAllocateDualMapped(size_t size, size_t alignment);
++V8_BASE_EXPORT bool TxmFreeDualMapped(void* rx_addr, size_t size);
++V8_BASE_EXPORT void TxmDetachDebuggerIfTraced();
++
++inline bool TxmIsInDualMap(uintptr_t addr) {
++  int count = g_txm_dual_map_count.load(std::memory_order_acquire);
++  for (int i = 0; i < count; ++i) {
++    if (addr >= g_txm_dual_maps[i].rx_start &&
++        addr < g_txm_dual_maps[i].rx_end) {
++      return true;
++    }
++  }
++  return false;
++}
++
++inline uintptr_t TxmToWritableAddress(uintptr_t addr) {
++  int count = g_txm_dual_map_count.load(std::memory_order_acquire);
++  for (int i = 0; i < count; ++i) {
++    if (addr >= g_txm_dual_maps[i].rx_start &&
++        addr < g_txm_dual_maps[i].rx_end) {
++      return static_cast<uintptr_t>(static_cast<intptr_t>(addr) +
++                                    g_txm_dual_maps[i].rw_delta);
++    }
++  }
++  return addr;
++}
++
++template <typename T>
++inline T* TxmToWritablePtr(T* ptr) {
++  return reinterpret_cast<T*>(
++      TxmToWritableAddress(reinterpret_cast<uintptr_t>(ptr)));
++}
++
++#else  // !V8_ENABLE_TXM_DUAL_MAP
++
++inline bool TxmIsInDualMap(uintptr_t) { return false; }
++
++inline uintptr_t TxmToWritableAddress(uintptr_t addr) { return addr; }
++
++template <typename T>
++inline T* TxmToWritablePtr(T* ptr) {
++  return ptr;
++}
++
++#endif  // V8_ENABLE_TXM_DUAL_MAP
++
++}  // namespace base
++}  // namespace v8
++
++#endif  // V8_BASE_PLATFORM_IOS_TXM_JIT_H_
 diff --git a/src/base/platform/platform-darwin.cc b/src/base/platform/platform-darwin.cc
 index c97d878f..8960b5a9 100644
 --- a/src/base/platform/platform-darwin.cc
@@ -653,24 +736,34 @@ index 18da04fe..596052be 100644
    FlushInstructionCache(pc, kSize);
  }
 diff --git a/src/heap/code-range.cc b/src/heap/code-range.cc
-index 2035801e..c43ffb8c 100644
+index 2035801e..7d4b8c40 100644
 --- a/src/heap/code-range.cc
 +++ b/src/heap/code-range.cc
-@@ -12,7 +12,9 @@
+@@ -6,13 +6,17 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cstdio>
+ #include <limits>
+ #include <utility>
+ 
  #include "src/base/bits.h"
  #include "src/base/lazy-instance.h"
  #include "src/base/once.h"
 +#include "src/base/platform/ios-txm-jit.h"
++#include "src/base/platform/mutex.h"
  #include "src/codegen/constants-arch.h"
 +#include "src/codegen/flush-instruction-cache.h"
  #include "src/common/globals.h"
  #include "src/flags/flags.h"
  #include "src/heap/heap-inl.h"
-@@ -30,8 +32,19 @@ DEFINE_LAZY_LEAKY_OBJECT_GETTER(CodeRangeAddressHint, GetCodeRangeAddressHint)
+@@ -30,8 +34,21 @@ DEFINE_LAZY_LEAKY_OBJECT_GETTER(CodeRangeAddressHint, GetCodeRangeAddressHint)
  
  void FunctionInStaticBinaryForAddressHint() {}
  
 +#if V8_ENABLE_TXM_DUAL_MAP
++base::LazyMutex g_txm_code_range_mutex = LAZY_MUTEX_INITIALIZER;
++size_t g_txm_code_range_size = 0;
 +std::atomic<base::BoundedPageAllocator*> g_txm_code_range_allocator{nullptr};
 +#endif
 +
@@ -686,7 +779,7 @@ index 2035801e..c43ffb8c 100644
  void RedZones::Initialize(base::BoundedPageAllocator* allocator) {
    allocator_ = allocator;
  }
-@@ -158,6 +171,14 @@ bool CodeRange::InitReservation(v8::PageAllocator* page_allocator,
+@@ -158,6 +175,14 @@ bool CodeRange::InitReservation(v8::PageAllocator* page_allocator,
    if (requested <= kMinimumCodeRangeSize) {
      requested = kMinimumCodeRangeSize;
    }
@@ -701,7 +794,7 @@ index 2035801e..c43ffb8c 100644
  
    const size_t kPageSize = NormalPage::kPageSize;
    const size_t allocate_page_size = page_allocator->AllocatePageSize();
-@@ -184,7 +205,8 @@ bool CodeRange::InitReservation(v8::PageAllocator* page_allocator,
+@@ -184,7 +209,8 @@ bool CodeRange::InitReservation(v8::PageAllocator* page_allocator,
      params.page_freeing_mode = base::PageFreeingMode::kDiscard;
    }
  
@@ -711,7 +804,7 @@ index 2035801e..c43ffb8c 100644
    // iOS:
    // We only get one shot at doing MAP_JIT on iOS. So we need to make it
    // the least restrictive so it succeeds otherwise we will terminate the
-@@ -383,7 +405,7 @@ bool CodeRange::InitReservation(v8::PageAllocator* page_allocator,
+@@ -383,7 +409,7 @@ bool CodeRange::InitReservation(v8::PageAllocator* page_allocator,
  // required for recommit.
  // iOS cannot adjust page permissions for MAP_JIT'd pages, they are set as RWX
  // at the start.
@@ -720,19 +813,69 @@ index 2035801e..c43ffb8c 100644
    if (params.page_initialization_mode ==
        base::PageInitializationMode::kRecommitOnly) {
      void* base = reinterpret_cast<void*>(page_allocator_->begin() +
-@@ -411,6 +433,11 @@ bool CodeRange::InitReservation(v8::PageAllocator* page_allocator,
+@@ -411,6 +437,39 @@ bool CodeRange::InitReservation(v8::PageAllocator* page_allocator,
    }
  #endif  // !defined(V8_OS_WIN)
  
 +#if V8_ENABLE_TXM_DUAL_MAP
-+  g_txm_code_range_allocator.store(page_allocator_.get(),
-+                                   std::memory_order_release);
++  if (page_allocator_) {
++    base::MutexGuard guard(g_txm_code_range_mutex.Pointer());
++    const size_t range_size = page_allocator_->size();
++    if (range_size >= g_txm_code_range_size) {
++      base::BoundedPageAllocator* chosen = page_allocator_.get();
++      constexpr size_t kTxmWasmPoolSize = 144 * MB;
++      constexpr size_t kTxmMinJsHeadroom = 32 * MB;
++      if (range_size >= kTxmWasmPoolSize + kTxmMinJsHeadroom) {
++        void* wasm_pool = page_allocator_->AllocatePages(
++            nullptr, kTxmWasmPoolSize, kPageSize,
++            PageAllocator::kNoAccessWillJitLater);
++        if (wasm_pool != nullptr) {
++          const size_t wasm_page_size = params.page_allocator->AllocatePageSize();
++          txm_wasm_page_allocator_ =
++              std::make_unique<base::BoundedPageAllocator>(
++                  params.page_allocator, reinterpret_cast<Address>(wasm_pool),
++                  kTxmWasmPoolSize, wasm_page_size,
++                  base::PageInitializationMode::kRecommitOnly,
++                  base::PageFreeingMode::kDiscard);
++          chosen = txm_wasm_page_allocator_.get();
++          fprintf(stderr,
++                  "[v8-txm-dual-map] wasm pool=%p size=%zu page=%zu (%zu slots)\n",
++                  wasm_pool, kTxmWasmPoolSize, wasm_page_size,
++                  kTxmWasmPoolSize / wasm_page_size);
++        }
++      }
++      g_txm_code_range_size = range_size;
++      g_txm_code_range_allocator.store(chosen, std::memory_order_release);
++    }
++  }
 +#endif
 +
    return true;
  }
  
-@@ -609,6 +636,11 @@ uint8_t* CodeRange::RemapEmbeddedBuiltins(Isolate* isolate,
+@@ -479,6 +538,21 @@ void CodeRange::Free() {
+   // global CodeRange in the PoolTest.
+   // DCHECK(!immutable_);
+ 
++#if V8_ENABLE_TXM_DUAL_MAP
++  {
++    base::MutexGuard guard(g_txm_code_range_mutex.Pointer());
++    base::BoundedPageAllocator* current =
++        g_txm_code_range_allocator.load(std::memory_order_acquire);
++    if (current != nullptr &&
++        (current == txm_wasm_page_allocator_.get() ||
++         current == page_allocator_.get())) {
++      g_txm_code_range_allocator.store(nullptr, std::memory_order_release);
++      g_txm_code_range_size = 0;
++    }
++  }
++  txm_wasm_page_allocator_.reset();
++#endif
++
+   if (IsReserved()) {
+ #if defined(V8_OS_WIN64)
+     if (win64_unwindinfo::CanRegisterUnwindInfoForNonABICompliantCodeRange()) {
+@@ -609,6 +683,11 @@ uint8_t* CodeRange::RemapEmbeddedBuiltins(Isolate* isolate,
      }
    }
  
@@ -744,7 +887,7 @@ index 2035801e..c43ffb8c 100644
    if (V8_HEAP_USE_PTHREAD_JIT_WRITE_PROTECT ||
        V8_HEAP_USE_BECORE_JIT_WRITE_PROTECT || ThreadIsolation::Enabled()) {
      // iOS code pages are already RWX and don't need to be modified.
-@@ -638,6 +670,7 @@ uint8_t* CodeRange::RemapEmbeddedBuiltins(Isolate* isolate,
+@@ -638,6 +717,7 @@ uint8_t* CodeRange::RemapEmbeddedBuiltins(Isolate* isolate,
                                    "Re-embedded builtins: set permissions");
      }
    }
@@ -753,7 +896,7 @@ index 2035801e..c43ffb8c 100644
                                   std::memory_order_release);
    return embedded_blob_code_copy;
 diff --git a/src/heap/code-range.h b/src/heap/code-range.h
-index b42081b8..bf04a35b 100644
+index b42081b8..edb39db5 100644
 --- a/src/heap/code-range.h
 +++ b/src/heap/code-range.h
 @@ -146,6 +146,10 @@ class CodeRange final : public VirtualMemoryCage {
@@ -767,6 +910,21 @@ index b42081b8..bf04a35b 100644
    V8_EXPORT_PRIVATE void Free();
  
    // Remap and copy the embedded builtins into this CodeRange. This method is
+@@ -177,6 +181,14 @@ class CodeRange final : public VirtualMemoryCage {
+   // Red zones that we should not allocate in.
+   RedZones red_zones_;
+ 
++#if V8_ENABLE_TXM_DUAL_MAP
++  // Sub-allocator carved from the primary 192 MiB TXM CodeRange with OS
++  // commit-page granularity (16 KiB on iOS arm64) instead of NormalPage
++  // (256 KiB), so WasmCodeManager does not waste 16x address space per
++  // dynamic WebAssembly.Module under multi-core unkernel workloads.
++  std::unique_ptr<base::BoundedPageAllocator> txm_wasm_page_allocator_;
++#endif
++
+ #if !defined(V8_OS_WIN) && !defined(V8_OS_IOS) && defined(DEBUG)
+   bool immutable_ = false;
+ #endif
 diff --git a/src/heap/memory-allocator.cc b/src/heap/memory-allocator.cc
 index 8aa85306..cee4dfda 100644
 --- a/src/heap/memory-allocator.cc
@@ -913,7 +1071,7 @@ index 7195f390..501935d5 100644
  }
  
 diff --git a/src/wasm/wasm-code-manager.cc b/src/wasm/wasm-code-manager.cc
-index 16f8ee84..30d56e0a 100644
+index 16f8ee84..a315433c 100644
 --- a/src/wasm/wasm-code-manager.cc
 +++ b/src/wasm/wasm-code-manager.cc
 @@ -64,10 +64,10 @@
@@ -929,7 +1087,7 @@ index 16f8ee84..30d56e0a 100644
  #define TRACE_HEAP(...)                                       \
    do {                                                        \
      if (v8_flags.trace_wasm_native_heap) PrintF(__VA_ARGS__); \
-@@ -2193,9 +2193,8 @@ NativeModule::~NativeModule() {
+@@ -2193,9 +2193,17 @@ NativeModule::~NativeModule() {
  
  namespace {
  v8::PageAllocator* GetPageAllocator() {
@@ -937,23 +1095,26 @@ index 16f8ee84..30d56e0a 100644
 -  // On iOS, MAP_JIT can only be used once per process, and the CodeRange
 -  // already uses it. Therefore, Wasm code must be allocated from the
 +#if defined(V8_OS_IOS) || V8_ENABLE_TXM_DUAL_MAP
++#if V8_ENABLE_TXM_DUAL_MAP
++  // In multi-Isolate TXM SMP mode, route all Wasm code space allocations to
++  // CPU 0's shared 192 MiB TXM CodeRange instead of a compact 64 MiB
++  // secondary Isolate CodeRange.
++  if (base::BoundedPageAllocator* allocator =
++          internal::CodeRange::GetGlobalTxmPageAllocator()) {
++    return allocator;
++  }
++#endif
 +  // On iOS / TXM dual-map, Wasm code must be allocated from the
    // CodeRange's page allocator instead of the platform page allocator.
    if (internal::IsolateGroup* isolate_group =
            internal::IsolateGroup::current()) {
-@@ -2206,26 +2205,29 @@ v8::PageAllocator* GetPageAllocator() {
+@@ -2206,26 +2214,23 @@ v8::PageAllocator* GetPageAllocator() {
        }
      }
    }
 -  // On iOS, the CodeRange must be initialized and provide a valid page
 -  // allocator. Falling through to GetPlatformPageAllocator() would fail
 -  // because MAP_JIT can only be called once per process.
-+#if V8_ENABLE_TXM_DUAL_MAP
-+  if (base::BoundedPageAllocator* allocator =
-+          internal::CodeRange::GetGlobalTxmPageAllocator()) {
-+    return allocator;
-+  }
-+#endif
    UNREACHABLE();
  #else
    return GetPlatformPageAllocator();
@@ -977,7 +1138,7 @@ index 16f8ee84..30d56e0a 100644
  {
    // Check that --wasm-max-code-space-size-mb is not set bigger than the default
    // value. Otherwise we run into DCHECKs or other crashes later.
-@@ -2293,7 +2295,7 @@ void WasmCodeManager::Decommit(base::AddressRegion region) {
+@@ -2293,7 +2298,7 @@ void WasmCodeManager::Decommit(base::AddressRegion region) {
    DCHECK_LE(region.size(), old_committed);
    TRACE_HEAP("Decommitting system pages 0x%" PRIxPTR ":0x%" PRIxPTR "\n",
               region.begin(), region.end());
@@ -986,7 +1147,7 @@ index 16f8ee84..30d56e0a 100644
    // iOS devices do not support toggling the page permissions after a MAP_JIT
    // call. See https://developer.apple.com/forums/thread/672804
    // Use DiscardSystemPages instead, which uses madvise() to release
-@@ -2357,7 +2359,7 @@ VirtualMemory WasmCodeManager::TryAllocate(size_t size) {
+@@ -2357,7 +2362,7 @@ VirtualMemory WasmCodeManager::TryAllocate(size_t size) {
    // required for recommit.
    // iOS cannot adjust page permissions for MAP_JIT'd pages, they are set as RWX
    // at the start.

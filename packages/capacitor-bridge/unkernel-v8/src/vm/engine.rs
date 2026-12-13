@@ -18,6 +18,10 @@ use crate::VmConfigOwned;
 #[cfg(target_os = "ios")]
 unsafe extern "C" {
     fn v8_txm_jit_detach();
+    fn pthread_set_qos_class_self_np(
+        qos_class: libc::c_uint,
+        relative_priority: libc::c_int,
+    ) -> libc::c_int;
 }
 
 #[cfg(target_vendor = "apple")]
@@ -596,6 +600,13 @@ pub fn submit_vm_session(req: VmSessionRequest, stack_bytes: usize) -> Result<()
 }
 
 fn vm_worker_loop(rx: mpsc::Receiver<VmSessionRequest>) {
+    #[cfg(target_os = "ios")]
+    unsafe {
+        // Keep CPU 0 below QOS_CLASS_USER_INTERACTIVE (main UI thread) while still allowing
+        // performance-core bursts during boot and daemon commands.
+        const QOS_CLASS_USER_INITIATED: libc::c_uint = 0x19;
+        let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    }
     let mut state: Option<(v8::SharedRef<v8::Platform>, v8::OwnedIsolate)> = None;
     for req in rx {
         if state.is_none() {
@@ -623,12 +634,16 @@ fn vm_worker_loop(rx: mpsc::Receiver<VmSessionRequest>) {
                 })
                 .clone();
             // On iOS 26+ TXM, every V8 Isolate must allocate and bless its CodeRange BEFORE
-            // `v8_txm_jit_detach()`. Pre-warm 3 compact secondary SMP Isolates (32 MiB each) FIRST,
-            // then create CPU 0's 192 MiB Isolate LAST so `g_txm_code_range_allocator` points to
-            // CPU 0's 192 MiB CodeRange (shared by all Wasm modules), then detach once.
+            // `v8_txm_jit_detach()`. Pre-warm `cpus - 1` secondary SMP Isolates FIRST, then
+            // create CPU 0's 192 MiB Isolate LAST so `g_txm_code_range_allocator` points to
+            // CPU 0's 192 MiB CodeRange (shared by all Wasm modules across every CPU), then
+            // detach once.
             #[cfg(target_os = "ios")]
-            if req.cfg.detach_jit_after_init {
-                smp::prewarm_workers(3, platform.clone(), true);
+            {
+                let secondary = req.cfg.cpus.saturating_sub(1) as usize;
+                if secondary > 0 || req.cfg.detach_jit_after_init {
+                    smp::prewarm_workers(secondary, platform.clone(), req.cfg.detach_jit_after_init);
+                }
             }
             let isolate = v8::Isolate::new(v8::CreateParams::default());
             ISOLATE_INITIALIZED.store(true, Ordering::Release);
