@@ -95,7 +95,7 @@ async fn open_coredevice_rsd_via_remote_pairing_direct(
     let stream = TcpStream::connect((addr, REMOTE_PAIRING_PORT))
         .await
         .map_err(|e| format!("Failed to connect to RemotePairing on {addr}:{REMOTE_PAIRING_PORT}: {e}"))?;
-    let mut rpc = RemotePairingClient::new(RpPairingSocket::new(stream), "DeskFleet Plus");
+    let mut rpc = RemotePairingClient::new(RpPairingSocket::new(stream), "DeskFleet+");
     rpc.connect(&mut rpf, async || String::new())
         .await
         .map_err(|e| format!("Direct RemotePairing pair-verify failed: {e}"))?;
@@ -142,7 +142,7 @@ async fn open_coredevice_rsd_via_remote_pairing_xpc(
         .await
         .map_err(|e| format!("RemoteXPC root recv failed: {e}"))?;
 
-    let mut rpc = RemotePairingClient::new(xpc, "DeskFleet Plus");
+    let mut rpc = RemotePairingClient::new(xpc, "DeskFleet+");
     rpc.connect(&mut rpf, async || String::new())
         .await
         .map_err(|e| format!("RemoteXPC RemotePairing pair-verify failed: {e}"))?;

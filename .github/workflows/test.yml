@@ -91,6 +91,10 @@ jobs:
       - name: Run preflight checks
         run: mise run ci:preflight
 
+      - &failed-job
+        if: failure()
+        uses: ./.github/actions/failed-job
+
   android:
     name: Tests (Android)
     needs: preflight
@@ -120,6 +124,8 @@ jobs:
           DESKFLEET_ANDROID_UNKERNEL_STUB: "1"
         run: mise run android:test
 
+      - *failed-job
+
   ios:
     name: Tests (iOS)
     needs: preflight
@@ -147,3 +153,5 @@ jobs:
         env:
           DESKFLEET_IOS_TARGETS: aarch64-apple-ios-sim
         run: mise run ios:test
+
+      - *failed-job

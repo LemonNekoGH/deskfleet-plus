@@ -852,6 +852,15 @@
     "argumentNumber": "参数 {n}",
     "removeArgument": "删除参数 {n}",
     "url": "服务器 URL",
+    "urlHint": "DeskFleet 会自动探测 Streamable HTTP 或 SSE 协议。",
+    "detectedProtocol": "已探测协议：{protocol}。",
+    "fixedProtocolHint": "使用固定协议：{protocol}。",
+    "transportHttpAuto": "HTTP（自动）",
+    "advanced": "高级选项",
+    "httpProtocol": "HTTP 协议",
+    "httpProtocolHint": "默认保持自动探测即可；仅在服务器需要固定协议时手动指定。",
+    "protocolAuto": "自动探测（推荐）",
+    "protocolSse": "SSE（旧版）",
     "environment": "环境变量",
     "headers": "HTTP 请求头",
     "addEntry": "添加条目",
@@ -1206,13 +1215,15 @@
       "allowSuperAgent": "允许 Super Agent 使用本机",
       "allowSuperAgentDescription": "本机注册的各个团队都可以通过 Super Agent 创建工作区、启动 Agent 会话、向会话发送消息、读取会话历史，以及调用本机配置的 MCP 工具。",
       "allowRead": "允许其它机器上的 Agent 读取本机",
-      "allowReadDescription": "同一团队中的 Agent 可以查看本机的工作区、Agent 会话和对话历史，以及发现 MCP 工具。",
+      "allowReadDescription": "同一团队中的 Agent 可以查看本机的工作区、Agent 会话和对话历史，发现 MCP 工具并下载文件。",
       "allowOperate": "允许其它机器上的 Agent 操作本机",
-      "allowOperateDescription": "同一团队中的 Agent 可以发现并调用本机已配置的 MCP 工具。设置适用于本机注册的所有团队；读取对话由独立开关控制。",
+      "allowOperateDescription": "同一团队中的 Agent 可以发现并调用本机已配置的 MCP 工具，也可以上传和下载文件。此设置适用于本机注册的所有团队。读取对话由独立开关控制。",
       "allowSessions": "允许其它机器上的 Agent 在本机启动会话并发送消息",
       "allowSessionsDescription": "同一团队中的 Agent 可以在本机创建新的 Agent 会话，并向现有会话发送提示词。",
       "allowWorkspaces": "允许其它机器上的 Agent 在本机创建工作区",
       "allowWorkspacesDescription": "同一团队中的 Agent 可以将本机上的现有目录注册为新的工作区。",
+      "allowPortForwarding": "允许其它机器上的 Agent 转发本机端口",
+      "allowPortForwardingDescription": "同一团队中的 Agent 可以将本机回环地址上的任意 TCP 端口转发到各自的机器。部分本地服务无需登录即可访问。",
       "allowLocalCrossWorkspace": "允许工作区会话跨本地工作区委派任务",
       "allowLocalCrossWorkspaceDescription": "本机上的工作区 Agent 会话可以通过 DeskFleet MCP 查看其它本地工作区，并在其中创建会话或发送消息。机器级会话仍保持隔离。"
     },
@@ -1261,7 +1272,7 @@
       "probeCoreDevice": "检测 CoreDevice",
       "openLocalDevVpn": "打开 LocalDevVPN",
       "replayKitLabel": "ReplayKit 屏幕直播",
-      "replayKitDescription": "当 CoreDevice 未启用时，使用 DeskFleet Plus 屏幕直播扩展进行仅观看画面采集。",
+      "replayKitDescription": "当 CoreDevice 未启用时，使用 DeskFleet+ 屏幕直播扩展进行仅观看画面采集。",
       "startBroadcast": "开始屏幕直播",
       "stopBroadcast": "停止屏幕直播"
     },
@@ -1488,8 +1499,17 @@
         "directory": "将这些目录切换到各自最新的默认分支"
       },
       "failed": "无法准备工作区",
+      "timeout": "准备工作区超时，尚未修改文件。如果其他工作区也在准备中，请等它完成后重试。",
+      "lookupTimeout": "查询远程仓库 {remote} 的默认分支时超时。",
+      "fetchTimeout": "从远程仓库 {remote} 获取最新代码时超时。",
+      "timeoutHint": "请检查工作区所在机器的网络连接。如果 Git 或 SSH 正在等待身份验证，请完成验证后重试。",
       "confirmTitle": "丢弃修改并准备开始？",
       "confirmDescription": "切换到最新默认分支前，将丢弃以下未提交的修改。未跟踪的文件会保留。",
+      "cleanupTitle": "删除冲突文件并准备开始？",
+      "cleanupDescription": "为切换到最新默认分支，DeskFleet 将永久删除下列未跟踪文件。如果列表中还有已跟踪文件的修改，这些修改也会被丢弃。其他未跟踪文件会保留。",
+      "untrackedToDelete": "将删除的未跟踪文件",
+      "trackedToDiscard": "将丢弃的已跟踪文件修改",
+      "deleteAndPrepare": "删除文件并准备",
       "sharedDirectory": "此操作会修改工作区的实际目录，也会影响使用这些目录的其他会话。DeskFleet 无法恢复被丢弃的修改。",
       "discard": "丢弃修改并准备"
     },
@@ -2252,7 +2272,8 @@
       "codex": "OpenAI 的编程 Agent。",
       "claude-code": "Anthropic 的编程 Agent。",
       "cursor": "Cursor 的 Agent CLI。",
-      "grok": "xAI 的 Grok CLI。",
+      "grok": "xAI 的旧版 Grok CLI。",
+      "grok-unified": "xAI 的统一 Grok Build CLI。",
       "pi": "Pi 的编程 Agent CLI。",
       "omp": "Oh My Pi 的编程 Agent CLI。",
       "deepseek-harness": "DeepSeek 的 Agent Harness CLI（dsh）。",
@@ -2462,6 +2483,12 @@
     "downloadResource": "下载",
     "preview": "预览",
     "viewSource": "源码",
+    "pdfLoading": "正在加载 PDF…",
+    "pdfUnavailable": "无法显示此 PDF。",
+    "pdfPasswordRequired": "此 PDF 需要密码。请在 PDF 阅读器中打开。",
+    "pdfPreviousPage": "上一页",
+    "pdfNextPage": "下一页",
+    "pdfPage": "第 {page} 页，共 {total} 页",
     "csvEmpty": "此 CSV 文件为空。",
     "csvPreviewLimit": "显示前 {rows} 行和前 {columns} 列。",
     "resourceUnavailable": "此资源暂不可用，请连接所属机器后重试。",
@@ -2478,6 +2505,31 @@
     "showHidden": "显示隐藏项目"
   },
   "welcome": {
+    "tour": {
+      "label": "DeskFleet 功能演示",
+      "pause": "暂停演示",
+      "play": "播放演示",
+      "machines": {
+        "title": "把多台机器连在一起",
+        "detail": "在同一个团队中使用 Mac、Linux 服务器和 Windows 电脑。"
+      },
+      "agents": {
+        "title": "让多个智能体并行工作",
+        "detail": "每个智能体都有独立的工作树，可以同时开发功能、调整样式和编写测试。"
+      },
+      "review": {
+        "title": "检查代码改动",
+        "detail": "在会话中逐行查看差异，打开终端运行测试。"
+      },
+      "desktop": {
+        "title": "在远程桌面上验收",
+        "detail": "接管 Windows 电脑，切换到刚刚做好的深色模式。"
+      },
+      "task": "添加主题开关",
+      "chart": "调整图表配色",
+      "test": "测试深色模式",
+      "visitors": "访客数"
+    },
     "title": "欢迎使用 DeskFleet",
     "description": "在自己常用的代码仓库中运行第一个智能体任务。先登录，再选择如何使用这台电脑。",
     "telemetryConsent": "帮助改进 DeskFleet（分享使用统计与营销归因）",

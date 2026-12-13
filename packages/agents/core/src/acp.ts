@@ -191,6 +191,23 @@ export async function connectAcpProcess(launch: AgentProcess, client: AgentClien
     close: error => connection.close(error),
   }
   for (const extension of client.inferenceOnly ? [] : extensions) {
+    for (const [method, announce] of Object.entries(extension.subagentAnnouncements ?? {})) {
+      clientApp = clientApp.onNotification(method, (params: unknown) => params, ({ params }) => {
+        const child = announce(params)
+        if (!child) return
+        try {
+          sessionScope.associate(child.parentSessionId, {
+            sessionId: child.childSessionId,
+            ...(child.cwd === undefined ? {} : { cwd: child.cwd }),
+          })
+          client.onSubagentSession?.(child.childSessionId)
+        } catch (error) {
+          // A stray announcement must not close the connection; the child's own
+          // updates still fail session scope if the association did not happen.
+          console.error(`${method}: could not associate an announced subagent`, error)
+        }
+      })
+    }
     if (extension.notifications) {
       for (const [method, handler] of Object.entries(extension.notifications)) {
         clientApp = clientApp.onNotification(method, (params: unknown) => params, async ({ params }) => {
@@ -284,7 +301,7 @@ export async function connectAcpProcess(launch: AgentProcess, client: AgentClien
   try {
     const initialization = await connection.agent.request(acp.methods.agent.initialize, {
       protocolVersion: acp.PROTOCOL_VERSION,
-      clientInfo: { name: "deskfleet", title: "DeskFleet", version: "0.31.0" },
+      clientInfo: { name: "deskfleet", title: "DeskFleet", version: "0.32.0" },
       clientCapabilities: {
         ...(client.inferenceOnly ? { _meta: options.clientCapabilities?._meta } : options.clientCapabilities),
         session: {

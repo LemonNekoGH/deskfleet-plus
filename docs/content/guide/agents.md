@@ -4,7 +4,7 @@ DeskFleet lets your team run existing CLI coding agents on enrolled machines, co
 
 ## Configure your preferred agents
 
-DeskFleet connects to **Codex CLI**, **Claude Code**, **Cursor CLI**, **Grok CLI**, **Oh My Pi**, **CodeBuddy Code**, **DeepSeek Harness**, and any other [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) executable. Configure them on each machine that will execute tasks under **Settings → Agents**.
+DeskFleet connects to **Codex CLI**, **Claude Code**, **Cursor CLI**, **Grok CLI**, **Grok Build CLI (Unified)**, **Oh My Pi**, **CodeBuddy Code**, **DeepSeek Harness**, and any other [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) executable. Configure them on each machine that will execute tasks under **Settings → Agents**.
 
 ### Installation and status checks
 
@@ -23,6 +23,12 @@ If a built-in CLI is missing, click **Install** to run its official installer on
 - **Test connection**: Verifies the current executable and credentials without starting a new login flow. If a check fails, click **Details** to inspect the full CLI output.
 
 Each new session selects one configured provider. Available models, reasoning controls, in-flight steering, and session resumption depend on that provider's ACP capabilities.
+
+For **Grok (Unified)**, **Log in** runs the official `grok login --device-auth`
+flow. Open the printed Cursor sign-in URL and finish the prompts there. Grok
+Build 2.x does not accept non-interactive ACP authentication, so DeskFleet uses
+the CLI's cached sign-in; until you complete this login, session tests report
+that authentication is required.
 
 For **CodeBuddy Code**, choose its built-in template and use **Install** for the
 official standalone CLI; Node.js/npm is not required. Use **Log in** or set
@@ -98,6 +104,25 @@ Alongside the conversation, DeskFleet gives you direct WebRTC access to the mach
 DeskFleet automatically injects the built-in `@deskfleet/mcp` stdio server into every managed ACP session with a revocable, workspace-scoped credential. Through these MCP tools, an agent can inspect workspace context, list providers, read session history across machines, and manage scheduled tasks—every call is authorized against the delegating user's current team access.
 
 You can also configure additional **stdio**, **HTTP**, or **SSE** MCP servers for a machine under **Settings → MCP Servers**. Their commands, environment variables, and headers are stored locally on that machine outside synchronized history.
+
+### Hand off files and services between agents
+
+An agent on a team machine can upload or download a file or folder with
+`deskfleet_remote_file_upload` and `deskfleet_remote_file_download`.
+A coordinator can also call `deskfleet_remote_file_copy` to copy output from
+a build machine to a test machine. The source needs read or operate access
+and the destination needs operate access. Give the next agent the returned
+`destinationPath`, which includes any rename. File chunks pass through the
+coordinator and the DeskFleet server.
+
+To test a service on a different machine, enable **Allow Agents on other
+machines to forward ports on this computer** on the service host. This
+allows access to any loopback TCP service on that machine. The agent calls
+`deskfleet_remote_port_forward` with the machine ID and target port. It can
+then connect to `127.0.0.1` at the returned local port on its own machine.
+List forwards with `deskfleet_remote_port_forwards` and close one by ID
+with `deskfleet_remote_port_forward_stop`. Each forward requires a live
+login and ends with the agent's MCP connection or after at most one hour.
 
 ### Scheduled tasks
 

@@ -11,7 +11,7 @@ package_manager = "pnpm"
 apm = "0.35.0"
 java = "temurin-21.0.13+9.0.LTS"
 rust = { version = "1.100.1", profile = "minimal", components = ["clippy", "rustfmt"], targets = ["aarch64-linux-android"] }
-node = "24.23.0"
+node = "24.24.0"
 bun = "1.4.5"
 pnpm = "12.28.0"
 "npm:@informalsystems/quint" = "0.33.1"
@@ -73,7 +73,7 @@ description = "Run persistence, API, and TURN collection tests against TEST_DATA
 run = "cargo test -p deskfleet-control-store -p deskfleet-server --locked -- --ignored --skip cloud_agent::tests::image::"
 
 [tasks."backend:smoke"]
-description = "Verify owned login, two authenticated daemons, WebRTC, and synchronized history against PostgreSQL"
+description = "Verify login, three-daemon MCP handoff, WebRTC, and synchronized history against PostgreSQL"
 depends = ["native:debug", "backend:build"]
 run = "node scripts/smoke-backend.ts"
 

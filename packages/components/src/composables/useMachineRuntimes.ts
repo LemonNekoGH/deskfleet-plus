@@ -3,7 +3,7 @@ import { createWorkspaceAgentClient } from "../services/workspace-agent-client.t
 import { createPinia, disposePinia } from "pinia"
 import { computed, createApp, h, inject, nextTick, onScopeDispose, ref, shallowReactive, vaporInteropPlugin, watch, type Component, type InjectionKey } from "vue"
 import type { Machine } from "@deskfleet/client/central"
-import type { DeskfleetDesktopApi } from "@deskfleet/client/desktop-api"
+import type { DeskfleetDesktopApi, HostApi } from "@deskfleet/client/desktop-api"
 import { remoteMachineClient } from "@deskfleet/client/remote"
 import { accountSessionKey, type AccountSession } from "./useAccountSession.ts"
 import { platformClientKey } from "./usePlatformClient.ts"
@@ -13,6 +13,7 @@ import { createSidebarFolders, type SidebarFolders } from "./useSidebarFolders.t
 import { createSidebarOrder, type SidebarOrder } from "./useSidebarOrder.ts"
 import { createSidebarPanel, panelForRouteName, type SidebarPanelState } from "./useSidebarPanel.ts"
 import { createWorkspaceAgentSummary, workspaceAgentSummaryKey, type WorkspaceAgentSummaryStore } from "./useWorkspaceAgentSummary.ts"
+import { getActiveUiShell, provideUiShell } from "../core/container.ts"
 import { i18n } from "../i18n/index.ts"
 import { router } from "../router/index.ts"
 import { appearanceStoreKey, type useAppearanceStore } from "../stores/appearance.ts"
@@ -48,12 +49,13 @@ export const useMachineRuntimes = () => inject(machineRuntimesKey, undefined)
 
 /** Opened machines own their stores and peers until they leave the account's Team. */
 export function createMachineRuntimes(
-  host: DeskfleetDesktopApi,
+  host: HostApi,
   session: AccountSession,
   appearance: ReturnType<typeof useAppearanceStore>,
   outlineAudio: ReturnType<typeof useOutlineAudioStore>,
   batteries: MachineBatteriesStore,
 ): MachineRuntimes {
+  const uiShell = getActiveUiShell()
   const canUseWorkspaceAgent = host.platform !== "web" || host.remoteWorkspaceAgent === true
   const opened = shallowReactive(new Map<string, MachineRuntime>())
   const sidebarFilter = createSidebarFilter()
@@ -187,6 +189,7 @@ export function createMachineRuntimes(
             .provide(workspaceAgentSummaryKey, workspaceAgentSummary)
             .provide(machineBatteriesKey, batteries)
             .use(state).use(router).use(i18n)
+          if (uiShell) provideUiShell(app, uiShell)
           app.config.idPrefix = `machine-${machine.id}-${++viewId}`
           installErrorReporting(app)
           if (vaporInteropPlugin) app.use(vaporInteropPlugin)

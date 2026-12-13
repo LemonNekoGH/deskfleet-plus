@@ -143,7 +143,7 @@ class LocalDaemonService : Service() {
         val spec = buildNotificationSpec(wirelessAdbState)
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(applicationInfo.icon.takeIf { it != 0 } ?: android.R.drawable.ic_media_play)
-            .setContentTitle("DeskFleet Plus")
+            .setContentTitle("DeskFleet+")
             .setSubText("Local daemon running")
             .setContentText(spec.contentText)
             .setStyle(NotificationCompat.BigTextStyle().bigText(spec.contentText))

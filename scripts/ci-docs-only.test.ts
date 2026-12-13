@@ -109,6 +109,7 @@ test("packaging, Nix server, Super Agent, and mobile detectors route to their ow
     "apps/server/src/cloud_agent/client.rs",
     "scripts/package-linux-release.ts",
     "scripts/check-linux-release.ts",
+    "scripts/ci-apt-install.sh",
     "packaging/aur/PKGBUILD.in",
     "packaging/linux/deb-control.in",
     ".github/workflows/build.yml",
@@ -288,11 +289,11 @@ test("classifies draft PRs, granular packaging/mobile paths, and main pushes", c
   }, cwd), baseFlags)
 
   // iOS-only change runs iOS tests/build without triggering Linux desktop packaging, Nix server, or Android
-  save("apps/web/ios/App/Info.plist", "<plist/>\n")
+  save("apps/web/ios/App/App/Info.plist", "<plist/>\n")
   const iosSha = snapshot()
   assert.deepEqual(classifyChanges("pull_request", "refs/pull/1/merge", {
     pull_request: { base: { sha: frontendSha }, head: { sha: iosSha } }
-  }, cwd), { ...baseFlags, runIos: true, allPlatforms: true })
+  }, cwd), { ...baseFlags, runIos: true })
 
   // Desktop electron-builder change triggers desktop packaging without Nix server, Super Agent, or mobile builds
   save("apps/desktop/electron-builder.yml", "appId: test\n")
@@ -346,7 +347,6 @@ test("classifies draft PRs, granular packaging/mobile paths, and main pushes", c
   }, cwd, { mainBaseSha: frontendSha, requireMainBaseSha: true }), {
     ...baseFlags,
     runIos: true,
-    allPlatforms: true,
   })
   // Missing or unresolved mainBaseSha when required fails closed to full validation
   assert.deepEqual(classifyChanges("push", "refs/heads/main", {
@@ -362,6 +362,21 @@ test("classifies draft PRs, granular packaging/mobile paths, and main pushes", c
     allPlatforms: true,
     runBackend: true,
   })
+})
+
+test("native mobile sources retain their platform checks without desktop fan-out", () => {
+  for (const path of [
+    "apps/web/ios/App/App/RootViewController.swift",
+    "apps/web/ios/App/BroadcastUpload/Info.plist",
+    "apps/web/android/app/src/main/java/io/deskfleet/MainActivity.kt",
+    "apps/web/android/app/src/main/res/values/strings.xml",
+  ]) {
+    assert.equal(isPlatformPath(path), false, path)
+    assert.equal(isIosPath(path), path.startsWith("apps/web/ios/"))
+    assert.equal(isAndroidPath(path), path.startsWith("apps/web/android/"))
+  }
+  assert.equal(isPlatformPath("apps/web/ios/App/CapApp-SPM/Package.swift"), true)
+  assert.equal(isPlatformPath("apps/web/android/app/src/main/rust/lib.rs"), true)
 })
 
 test("platform and backend detectors cover shared actions and build-env paths", () => {
@@ -539,9 +554,10 @@ test("failed classification keeps the full mobile Test matrix", () => {
   )
 })
 
-test("actual Gate accepts only successful required jobs and explicitly allowed skips", { skip: process.platform === "win32" }, () => {
+test("actual Gate accepts only successful required jobs and explicitly allowed skips", () => {
   const script = workflowScript("gate")
-  const expected = (state: NodeJS.ProcessEnv) => spawnSync("bash", ["-c", script], {
+  const bash = process.platform === "win32" ? join(process.env.ProgramFiles ?? "C:\\Program Files", "Git/bin/bash.exe") : "bash"
+  const expected = (state: NodeJS.ProcessEnv) => spawnSync(bash, ["-c", script], {
     env: {
       ...process.env,
       CHANGES_RESULT: "success",

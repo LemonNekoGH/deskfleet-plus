@@ -23,6 +23,7 @@ import { readDefaultShell, readRemoteAgentSettings } from "./host-settings.ts"
 import { SessionResultDelivery } from "../mcp/results.ts"
 import { RemoteMcp } from "../mcp/remote.ts"
 import { ScheduledTasks } from "../schedules/scheduled-tasks.ts"
+import { probeMcpHttpProtocol } from "@deskfleet/mcp/client"
 import { McpServers } from "../mcp/servers.ts"
 import type { AgentProvider } from "../acp/connection.ts"
 import { DaemonCatalog } from "./catalog.ts"
@@ -46,7 +47,6 @@ interface MachineOptions {
   auvPath?: string
   workspaceDirectory?: string
   terminals?: TerminalSessions
-  allowLocalControlForTests?: boolean
   openCatalog?: Parameters<DaemonCatalog["init"]>[0]
   peerUpdates?: (current: ProviderUpdates) => Iterable<ProviderUpdates>
   centralTransport?: CentralTransport
@@ -56,7 +56,7 @@ async function openMachine(directory: string, hostDirectory: string, options: Ma
   await mkdir(directory, { recursive: true, mode: 0o700 })
   const catalog = new DaemonCatalog(directory, hostDirectory, options.workspaceDirectory)
   const providers = new AgentProviders(directory, options.agentProvider, options.auvPath ? dirname(options.auvPath) : undefined)
-  const mcpServers = new McpServers(directory, options.auvPath)
+  const mcpServers = new McpServers(directory, options.auvPath, probeMcpHttpProtocol)
   const terminals = options.terminals ?? new TerminalSessions({ directory: join(directory, "terminals"), defaultShell: () => readDefaultShell(hostDirectory) })
   const setup = new ProviderSetup(terminals, { directory })
   let agents: AgentSessions | undefined
@@ -106,10 +106,11 @@ async function openMachine(directory: string, hostDirectory: string, options: Ma
       return central.authorizeDelegation(actor)
     }
     mcp = new AgentMcp({
-      servers: () => mcpServers.resolve(),
+      servers: signal => mcpServers.resolveAsync(signal),
       isSaWorkerSession: (sessionId, creationOperationId) => frontDesk?.isSaWorkerSession(sessionId, creationOperationId) === true,
       authorize: async actor => { await authorize(actor) },
-      dispatch: (method, params, actor, scope) => dispatchMcp(
+      ports: (actor, scope) => central!.sessionPorts(actor, scope.sessionId),
+      dispatch: (method, params, actor, scope, context) => dispatchMcp(
         operations, method, params, actor, scope,
         request => central!.remoteMcp(request),
         async () => (await readRemoteAgentSettings(hostDirectory)).allowLocalCrossWorkspace,
@@ -142,6 +143,7 @@ async function openMachine(directory: string, hostDirectory: string, options: Ma
             return frontDesk.reportFromWorker(sessionId, report, who)
           },
         },
+        context,
       ),
     })
     await mcp.init()
@@ -293,7 +295,7 @@ export class MachineRuntime {
 
   /** The caller owns discovery before opening catalogs or migrating the registration index. */
   async init(): Promise<void> {
-    const saved = await loadMachineRegistrations(this.#directory, this.#options.allowLocalControlForTests === true)
+    const saved = await loadMachineRegistrations(this.#directory)
     this.#identityToken = saved.identityToken
     try {
       for (const registration of saved.registrations) {

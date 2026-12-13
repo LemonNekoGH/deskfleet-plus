@@ -160,8 +160,9 @@ initiating turn and client connection have ended.
 
 In desktop **Preferences → This computer**, **Allow Super Agent to use this
 computer** grants all hosted machine tools with one switch. Agents running on
-other machines have four independent switches for reading this computer,
-operating it, starting and messaging Sessions, and creating Workspaces.
+other machines have separate switches for reading this computer, operating it,
+forwarding loopback TCP ports, starting and messaging Sessions, and creating
+Workspaces.
 All switches default to off.
 
 Headless operators can configure these switches with
@@ -190,7 +191,7 @@ or credential.
 
 | Tool | Permission for Agents on other machines | Result |
 | --- | --- | --- |
-| `deskfleet_remote_machines` | Read, operate, session, or workspace | Other online machines in the same Team and their current permissions |
+| `deskfleet_remote_machines` | Read, operate, port forwarding, session, or workspace | Other online machines in the same Team and their current permissions |
 | `deskfleet_remote_machine` | Read, session, or workspace | Catalog, Workspaces, directories, and public provider identities |
 | `deskfleet_remote_provider_configuration` | Read or session | Available models, reasoning efforts, modes, and provider configuration options (optionally scoped to a Workspace or partial configuration) |
 | `deskfleet_remote_sessions` | Read | Sessions, optionally filtered by Workspace |
@@ -205,6 +206,52 @@ or credential.
 | `deskfleet_remote_files` | Read or operate | Directory listing (including home directory and filesystem roots) or file/directory stat |
 | `deskfleet_remote_file_upload` | Operate | Upload a local file or directory to a destination directory on the target machine |
 | `deskfleet_remote_file_download` | Read or operate | Download a remote file or directory into a local destination directory |
+| `deskfleet_remote_file_copy` | Read or operate on the source and operate on the destination | Copy a file or directory between two other machines |
+| `deskfleet_remote_port_forward` | Port forwarding | Bind a local TCP listener and connect it to a remote loopback service |
+| `deskfleet_remote_port_forwards` | Issuing lease | List this Agent's active forwards |
+| `deskfleet_remote_port_forward_stop` | Issuing lease | Release the specified listener and connections |
+
+### Handing results to another Agent
+
+For a build on Machine B and a test run on Machine C, the coordinator on
+Machine A calls `deskfleet_remote_file_copy` with the two IDs returned by
+`deskfleet_remote_machines`. Use absolute paths in each host's filesystem.
+
+```json
+{
+  "sourceMachineId": "2",
+  "sourcePath": "/build/output",
+  "destinationMachineId": "3",
+  "destinationDirectory": "/tests/incoming",
+  "conflict": "rename"
+}
+```
+
+On success, pass the returned `destinationPath` to the receiving Session in its
+next prompt. The receiving host chooses the final path, including any rename.
+The default `ask` reports a conflict. Use `skip` to leave an existing item alone
+(check `skipped`), or `replace` to overwrite it. If A is one endpoint, use
+`deskfleet_remote_file_upload` or `deskfleet_remote_file_download` with a single
+`machineId`. All three operations use the [file transfer manager](files.md).
+The daemon streams file chunks through the authenticated backend management
+route. A remote copy passes through A in memory. The MCP result contains
+metadata, so the Agent can hand off a path without including bytes in its prompt.
+The local MCP gateway allows 15 minutes per transfer. Before the daemon
+sends `commit`, closing the lease or disconnecting the caller cancels the
+transfer and initiates cleanup. Once commit starts, the daemon waits for
+the receiver's published path, skip decision or error. If the caller
+disconnected before receiving that result, inspect the destination before
+retrying.
+
+For a live service on B, the Agent that needs the connection calls
+`deskfleet_remote_port_forward` with B's `machineId` and `targetPort`. Use
+`127.0.0.1` and the returned `localPort` on the caller's machine, then pass the
+returned `id` to `deskfleet_remote_port_forward_stop`. See
+[TCP forwarding](ports.md) for the independent host permission and lifetime.
+File transfers and TCP listeners require a machine-hosted Agent. Hosted
+coordinators can delegate these steps to a worker.
+
+### Remote tool activity
 
 Chat displays remote MCP calls as cards with the target's name from the current
 Team directory (or its Machine ID when unavailable), the tool/action, and returned
@@ -215,7 +262,11 @@ image; screenshots appear when an image-returning tool such as
 remote operation or reads screenshot paths from the source Agent's machine.
 
 Tool discovery and execution create a request-owned MCP connection on the target
-using its saved stdio, Streamable HTTP, or SSE settings. Stdio starts in the host
+using its saved stdio or HTTP settings. For HTTP servers in automatic protocol
+mode, the target probes Streamable HTTP first and falls back to legacy SSE on
+non-auth 4xx/501 protocol errors (or tries its cached SSE detection first and
+falls back to Streamable HTTP if the server upgraded), persisting the detected
+protocol without bumping the settings revision. Stdio starts in the host
 directory. Launch environment and HTTP headers stay on that target. Every tool
 call requires operate permission, regardless of the server's `readOnlyHint`.
 Consent and server configuration are rechecked after initialization; closing the
@@ -246,10 +297,13 @@ user-configured servers. The built-in `deskfleet` server is not displayed there;
 it remains automatically injected and cannot be replaced by a user-defined
 server. Configured servers have their own enabled state and transport
 configuration; they apply the next time a Session starts or resumes.
-Stdio entries configure command, arguments and environment. HTTP/SSE entries
-configure URL and headers and require the selected ACP agent to advertise the
-corresponding transport capability. An unsupported enabled transport produces
-an explicit startup error rather than disappearing silently.
+Stdio entries configure command, arguments and environment. HTTP entries
+configure URL, headers, and an optional advanced protocol override (defaulting
+to automatic Streamable HTTP / SSE probing on save or lazily before session
+start, with legacy persisted `sse` entries migrated in place). HTTP servers
+require the selected ACP agent to advertise the corresponding resolved
+transport capability (`http` or `sse`). An unsupported enabled transport
+produces an explicit startup error rather than disappearing silently.
 
 Additional server launch settings and secrets stay in the owning machine's
 private configuration, outside synchronized catalogs and conversation history.

@@ -200,6 +200,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - &failed-job
+        if: failure()
+        uses: ./.github/actions/failed-job
+
   ios:
     if: ${{ inputs.signed_ios || inputs.production_release || inputs.run_ios }}
     name: Build (ios-arm64)
@@ -361,3 +365,5 @@ jobs:
             apps/web/ios/App/output/release.json
           if-no-files-found: error
           retention-days: 14
+
+      - *failed-job

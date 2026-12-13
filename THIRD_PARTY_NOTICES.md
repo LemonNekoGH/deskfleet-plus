@@ -1,6 +1,6 @@
-# Third-Party Notices (DeskFleet Plus)
+# Third-Party Notices (DeskFleet+)
 
-`DeskFleet Plus` is licensed under the Apache License, Version 2.0 (see [`LICENSE`](LICENSE)).
+`DeskFleet+` is licensed under the Apache License, Version 2.0 (see [`LICENSE`](LICENSE)).
 
 Neither the distributed Android APK/AAB nor the distributed iOS IPA bundles any GPL-2.0 or LGPL-3.0 binaries (no `proot`, `libtalloc`, `libandroid-shmem`, Linux kernel, or Debian root filesystem). On first setup, both mobile apps download the pinned guest kernel (`unkernel.wasm`) and read-only Debian 13 `aarch64` userland (`debian.erofs`) directly from upstream `pithings/unkernel` GitHub Releases into the app sandbox with SHA-256 verification, and fetch upstream's standalone `deskfleet-linux-arm64.tar.gz` daemon archive inside the guest.
 

@@ -44,11 +44,11 @@ function androidCredentialStep(context: TestContext) {
 }
 
 test("fork keeps mobile-only workflows and blocks upstream desktop packaging resurrection", () => {
-  for (const deleted of ["nix.yml", "nix-server.yml", "aur.yml", "aur-publish.yml", "linux-packages.yml"]) {
+  for (const deleted of ["nix.yml", "nix-server.yml", "aur.yml", "aur-publish.yml", "linux-packages.yml", "test-platform.yml"]) {
     assert.equal(
       existsSync(join(repoRoot, ".github/workflows", deleted)),
       false,
-      `Pruned upstream workflow .github/workflows/${deleted} must not be restored on DeskFleet Plus`,
+      `Pruned upstream workflow .github/workflows/${deleted} must not be restored on DeskFleet+`,
     )
   }
   assert.deepEqual(workflowJobs(workflowYaml("ci")), ["changes", "test", "build", "gate", "prune_caches"])
@@ -62,8 +62,8 @@ test("fork keeps mobile-only workflows and blocks upstream desktop packaging res
     /VITE_DESKFLEET_SERVER_URL:\s*\$\{\{\s*vars\.VITE_DESKFLEET_SERVER_URL \|\| 'https:\/\/deskfleet\.yetanother\.ai'\s*\}\}/,
   )
   const readme = readFileSync(join(repoRoot, "README.md"), "utf8")
-  assert.match(readme, /DeskFleet Plus/, "README.md must stay DeskFleet Plus focused and not be overwritten by upstream")
-  assert.match(readme, /moe\.remon\.deskfleet\.plus/, "README.md must document the DeskFleet Plus package ID")
+  assert.match(readme, /DeskFleet\+/, "README.md must stay DeskFleet+ focused and not be overwritten by upstream")
+  assert.match(readme, /moe\.remon\.deskfleet\.plus/, "README.md must document the DeskFleet+ package ID")
 })
 
 test("production Android build rejects an unset or empty API origin before decoding credentials", context => {

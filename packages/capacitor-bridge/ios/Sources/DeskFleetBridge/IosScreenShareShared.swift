@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 /// Pure Foundation protocol, framing, and Annex-B conversion helpers shared between
-/// the main DeskFleet Plus app (`DeskFleetBridge`) and the ReplayKit `BroadcastUpload`
+/// the main DeskFleet+ app (`DeskFleetBridge`) and the ReplayKit `BroadcastUpload`
 /// extension (and unit-tested on macOS without UIKit/ReplayKit).
 internal enum IosScreenShareProtocol {
     static var appGroupId: String {

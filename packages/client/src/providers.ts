@@ -4,6 +4,7 @@ import type {
   AgentProviderInput,
   AgentProviderSettings,
   ProviderSnapshot,
+  ProviderMethods,
   ProviderTemplateUpdates,
   ProviderTestResult,
   ProviderProbeResult,
@@ -42,4 +43,19 @@ export interface ProvidersApi {
   install(provider: AgentProviderInput): Promise<TerminalSummary>
   login(provider: AgentProviderInput): Promise<TerminalSummary>
   onChanged(listener: () => void): () => void
+}
+
+/** The transport owns read policy and subscriptions. Both adapters encode writes identically. */
+export function providerActions(call: <M extends keyof ProviderMethods>(method: M, params: ProviderMethods[M]["params"]) => Promise<ProviderMethods[M]["result"]>): Omit<ProvidersApi, "list" | "display" | "onChanged"> {
+  return {
+    create: provider => call("providerCreate", { provider }),
+    update: (providerId, changes) => call("providerUpdate", { providerId, changes }),
+    remove: async providerId => { await call("providerRemove", { providerId }) },
+    test: provider => call("providerTest", { provider }),
+    probe: provider => call("providerProbe", { provider }),
+    discoverWorkspaces: providerId => call("providerDiscoverWorkspaces", { providerId }),
+    discoverMcpServers: providerId => call("providerDiscoverMcpServers", { providerId }),
+    install: provider => call("providerInstall", { provider }),
+    login: provider => call("providerLogin", { provider }),
+  }
 }

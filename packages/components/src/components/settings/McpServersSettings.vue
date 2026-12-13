@@ -7,18 +7,20 @@ import { computed, onBeforeUnmount, ref, toRaw, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { mcpServersClient, type McpServerConfig, type McpServerInput } from "@deskfleet/client/mcp-servers"
 import { useAccountSession } from "../../composables/useAccountSession.ts"
+import { useOptionalMachineClient } from "../../composables/usePlatformClient.ts"
 import { useFleetStore } from "../../stores/fleet.ts"
 import MachineTabs from "../account/MachineTabs.vue"
 import ConfirmDialog from "../common/ConfirmDialog.vue"
 import McpServerDialog from "./McpServerDialog.vue"
 import ProviderMcpImportDialog from "./ProviderMcpImportDialog.vue"
+import { formatMcpTransport } from "./mcp-transport.ts"
 
 const { t } = useI18n()
 const developerMode = useLocalStorage("deskfleet.developer-mode", false)
 const account = useAccountSession()
-const fleet = useFleetStore()
-const api = account && mcpServersClient(account.central, account.teamId.value!, fleet.targetId)
-const online = computed(() => !!api && (account?.machine.value?.online ?? fleet.localDesktopTarget.online))
+const fleet = useOptionalMachineClient() ? useFleetStore() : undefined
+const api = account && fleet && mcpServersClient(account.central, account.teamId.value!, fleet.targetId)
+const online = computed(() => !!api && (account?.machine.value?.online ?? fleet?.localDesktopTarget.online))
 const servers = ref<McpServerConfig[]>([])
 const loaded = ref(false)
 const loading = ref(false)
@@ -67,9 +69,12 @@ async function save(input: McpServerInput): Promise<void> {
   })
 }
 async function toggle(server: McpServerConfig): Promise<void> {
-  const { id, builtIn: _builtIn, ...input } = toRaw(server)
+  const raw = toRaw(server)
+  const input: McpServerInput = raw.transport === "stdio"
+    ? { name: raw.name, enabled: !raw.enabled, transport: "stdio", command: raw.command, args: raw.args, env: raw.env }
+    : { name: raw.name, enabled: !raw.enabled, transport: "http", url: raw.url, headers: raw.headers, ...(raw.protocol ? { protocol: raw.protocol } : {}) }
   try { await mutate(async () => {
-    const updated = await api!.update(id, { ...input, enabled: !server.enabled })
+    const updated = await api!.update(raw.id, input)
     if (!disposed) replace(updated)
   }) } catch (reason) { if (!disposed) error.value = reason instanceof Error ? reason.message : String(reason) }
 }
@@ -97,7 +102,7 @@ onBeforeUnmount(() => { disposed = true; revision++; window.removeEventListener(
     </div>
   </div>
   <MachineTabs :label="t('mcpServers.machines')" :disabled="busy" class="mb-5" />
-  <p v-if="!online" role="status" class="m-0 mb-4 text-sm text-ui-text-muted">{{ t(api ? 'mcpServers.offline' : 'schedules.signIn') }}</p>
+  <p v-if="!online" role="status" class="m-0 mb-4 text-sm text-ui-text-muted">{{ t(account ? 'mcpServers.offline' : 'schedules.signIn') }}</p>
   <div v-if="error" class="mb-4 flex items-center justify-between gap-3"><p role="alert" class="m-0 text-sm text-ui-danger">{{ error }}</p><UiButton type="button" :disabled="!online || loading || busy" @click="refresh">{{ t('folderPicker.retry') }}</UiButton></div>
   <p v-if="loading && !loaded" role="status" class="m-0 py-5 text-sm text-ui-text-muted">{{ t('mcpServers.loading') }}</p>
   <template v-if="loaded">
@@ -111,7 +116,7 @@ onBeforeUnmount(() => { disposed = true; revision++; window.removeEventListener(
             <span class="truncate text-sm font-medium">{{ server.name }}</span>
             <span v-if="server.builtIn" class="ui-badge shrink-0">{{ t('mcpServers.builtIn') }}</span>
           </div>
-          <span class="text-xs text-ui-text-muted">{{ server.transport === 'http' ? 'Streamable HTTP' : server.transport }}</span>
+          <span class="text-xs text-ui-text-muted">{{ formatMcpTransport(server, t) }}</span>
         </div>
         <UiSwitch
           data-mcp-toggle
@@ -126,7 +131,7 @@ onBeforeUnmount(() => { disposed = true; revision++; window.removeEventListener(
     </ul>
     <p class="m-0 mt-4 text-xs leading-5 text-ui-text-muted">{{ t('mcpServers.appliesNext') }}</p>
   </template>
-  <ProviderMcpImportDialog v-if="importing" :machine-name="account?.machine.value?.name ?? fleet.localDesktopTarget.name" @busy="importPending = $event" @imported="refresh" @close="importing = false" />
+  <ProviderMcpImportDialog v-if="importing && fleet" :machine-name="account?.machine.value?.name ?? fleet.localDesktopTarget.name" @busy="importPending = $event" @imported="refresh" @close="importing = false" />
   <McpServerDialog v-if="editor" :initial="editor.initial" :disabled="!online" :save="save" @close="editor = undefined" />
   <ConfirmDialog v-if="removing" :title="t('mcpServers.removeTitle', { name: removing.name })" :description="t('mcpServers.removeHint')" :confirm-label="t('mcpServers.remove')" :confirm="remove" @close="removing = undefined" />
 </template>

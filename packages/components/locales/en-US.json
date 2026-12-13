@@ -852,6 +852,15 @@
     "argumentNumber": "Argument {n}",
     "removeArgument": "Remove argument {n}",
     "url": "Server URL",
+    "urlHint": "DeskFleet detects Streamable HTTP or SSE automatically.",
+    "detectedProtocol": "Detected protocol: {protocol}.",
+    "fixedProtocolHint": "Using fixed protocol: {protocol}.",
+    "transportHttpAuto": "HTTP (Auto)",
+    "advanced": "Advanced",
+    "httpProtocol": "HTTP protocol",
+    "httpProtocolHint": "Leave on Automatic unless this server requires a fixed protocol.",
+    "protocolAuto": "Automatic (recommended)",
+    "protocolSse": "SSE (legacy)",
     "environment": "Environment variables",
     "headers": "HTTP headers",
     "addEntry": "Add entry",
@@ -1206,13 +1215,15 @@
       "allowSuperAgent": "Allow Super Agent to use this computer",
       "allowSuperAgentDescription": "Super Agent in each Team registered on this computer can create Workspaces, start and message Agent sessions, read their history and run configured MCP tools.",
       "allowRead": "Allow Agents on other machines to read this computer",
-      "allowReadDescription": "Agents in the same team can view this computer's Workspaces, Agent sessions and conversation history, and discover its MCP tools.",
+      "allowReadDescription": "Agents in the same team can view this computer's Workspaces, Agent sessions and conversation history, discover its MCP tools and download files.",
       "allowOperate": "Allow Agents on other machines to operate this computer",
-      "allowOperateDescription": "Agents in the same team can discover and run this computer's configured MCP tools. Applies to all teams registered on this computer; reading conversations is controlled separately.",
+      "allowOperateDescription": "Agents in the same team can discover and run configured MCP tools and upload or download files. This applies to all teams registered on this computer. Reading conversations is controlled separately.",
       "allowSessions": "Allow Agents on other machines to start and message sessions on this computer",
       "allowSessionsDescription": "Agents in the same team can create new Agent sessions on this computer and send prompts to existing sessions.",
       "allowWorkspaces": "Allow Agents on other machines to create workspaces on this computer",
       "allowWorkspacesDescription": "Agents in the same team can register existing directories on this computer as new Workspaces.",
+      "allowPortForwarding": "Allow Agents on other machines to forward ports on this computer",
+      "allowPortForwardingDescription": "Agents in the same team can forward any TCP port on this computer's loopback interface to their own machine. This can expose local services that require no sign-in.",
       "allowLocalCrossWorkspace": "Allow Workspace sessions to delegate across local Workspaces",
       "allowLocalCrossWorkspaceDescription": "Workspace Agent sessions on this computer can inspect sibling local Workspaces and start or message sessions in them through DeskFleet MCP. Machine-scoped sessions remain isolated."
     },
@@ -1261,7 +1272,7 @@
       "probeCoreDevice": "Check CoreDevice",
       "openLocalDevVpn": "Open LocalDevVPN",
       "replayKitLabel": "ReplayKit Screen Broadcast",
-      "replayKitDescription": "Fallback view-only screen capture using the DeskFleet Plus Broadcast extension when CoreDevice is not active.",
+      "replayKitDescription": "Fallback view-only screen capture using the DeskFleet+ Broadcast extension when CoreDevice is not active.",
       "startBroadcast": "Start broadcast",
       "stopBroadcast": "Stop broadcast"
     },
@@ -1488,8 +1499,17 @@
         "directory": "Switch these directories to their latest default branches"
       },
       "failed": "Could not prepare the workspace",
+      "timeout": "Workspace preparation timed out before any files were changed. If another preparation is running, wait for it to finish and try again.",
+      "lookupTimeout": "Git timed out looking up the default branch on {remote}.",
+      "fetchTimeout": "Git timed out fetching the latest code from {remote}.",
+      "timeoutHint": "On the machine hosting the workspace, check the network connection and respond to any Git or SSH authentication prompts. Then try again.",
       "confirmTitle": "Discard changes and prepare?",
       "confirmDescription": "These uncommitted changes will be discarded before switching to the latest default branches. Untracked files will be kept.",
+      "cleanupTitle": "Delete conflicting files and prepare?",
+      "cleanupDescription": "To switch to the latest default branches, DeskFleet will permanently delete the listed untracked files and discard any tracked changes shown below. Other untracked files will be kept.",
+      "untrackedToDelete": "Untracked files to delete",
+      "trackedToDiscard": "Tracked changes to discard",
+      "deleteAndPrepare": "Delete files and prepare",
       "sharedDirectory": "This changes the actual workspace directories, including those used by other sessions. Discarded changes cannot be restored by DeskFleet.",
       "discard": "Discard changes and prepare"
     },
@@ -2253,6 +2273,7 @@
       "claude-code": "Anthropic's coding agent.",
       "cursor": "Cursor's agent CLI.",
       "grok": "xAI's Grok CLI.",
+      "grok-unified": "xAI's unified Grok Build CLI.",
       "pi": "Pi's coding agent CLI.",
       "omp": "Oh My Pi's coding agent CLI.",
       "deepseek-harness": "DeepSeek's agent harness CLI (dsh).",
@@ -2462,6 +2483,12 @@
     "downloadResource": "Download",
     "preview": "Preview",
     "viewSource": "Source",
+    "pdfLoading": "Loading PDF…",
+    "pdfUnavailable": "This PDF could not be displayed.",
+    "pdfPasswordRequired": "This PDF requires a password. Open it in a PDF reader to continue.",
+    "pdfPreviousPage": "Previous page",
+    "pdfNextPage": "Next page",
+    "pdfPage": "Page {page} of {total}",
     "csvEmpty": "This CSV file is empty.",
     "csvPreviewLimit": "Showing the first {rows} rows and {columns} columns.",
     "resourceUnavailable": "This resource is unavailable. Connect to its machine and try again.",
@@ -2478,6 +2505,31 @@
     "showHidden": "Show hidden items"
   },
   "welcome": {
+    "tour": {
+      "label": "DeskFleet feature tour",
+      "pause": "Pause tour",
+      "play": "Play tour",
+      "machines": {
+        "title": "Connect your machines",
+        "detail": "Bring your Mac, Linux server and Windows PC into one team."
+      },
+      "agents": {
+        "title": "Run agents in parallel",
+        "detail": "Give each agent a separate worktree to build, style and test the same feature."
+      },
+      "review": {
+        "title": "Review the changes",
+        "detail": "Inspect the diff and run tests in the session’s terminal."
+      },
+      "desktop": {
+        "title": "Try it on the remote desktop",
+        "detail": "Take control of the Windows PC and see the new dark mode in action."
+      },
+      "task": "Add a theme switch",
+      "chart": "Style the chart",
+      "test": "Test dark mode",
+      "visitors": "Visitors"
+    },
     "title": "Welcome to DeskFleet",
     "description": "Run your first agent task in a repository you already use. Start by signing in and choosing how to use this computer.",
     "telemetryConsent": "Help improve DeskFleet with usage and attribution analytics",
