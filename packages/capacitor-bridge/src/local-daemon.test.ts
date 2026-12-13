@@ -1,6 +1,13 @@
 import { expect, test } from "vitest"
 import type { CentralApi, LocalEnrollment, LocalMachineStatus } from "@deskfleet/client/central"
-import type { RemoteAgentSettings, WorktreePreferences } from "@deskfleet/client/settings"
+import {
+  applyHostSettingsPatch,
+  defaultHostSettings,
+  HOST_SETTING_BY_KEY,
+  parseHostSettingCliValue,
+  type HostSettingKey,
+  type HostSettingsPatch,
+} from "@deskfleet/protocol/host-settings"
 import {
   attachLocalEnrollment,
   createCapacitorLocalDaemonControl,
@@ -39,33 +46,6 @@ function createEnrollment(overrides: Partial<LocalEnrollment> = {}): LocalEnroll
     identity: { originId: "origin-1", machineId: "local-1" },
     machineName: "Pixel 9 Pro",
     ...overrides,
-  }
-}
-
-function defaultRemoteAgents(): Required<RemoteAgentSettings> {
-  return {
-    allowRead: false,
-    allowOperate: false,
-    allowSessions: false,
-    allowWorkspaces: false,
-    allowSuperAgent: false,
-    allowLocalCrossWorkspace: false,
-  }
-}
-
-function defaultWorktrees(): WorktreePreferences {
-  return {
-    branchNaming: "semantic",
-    cleanup: {
-      archived: true,
-      merged: true,
-      inactive: true,
-      inactiveDays: 5,
-      settled: true,
-      settledDays: 6,
-      unchanged: true,
-      keepLocalChanges: "uncommitted",
-    },
   }
 }
 
@@ -266,33 +246,31 @@ test("onLocalEnrollmentOutput streams native logs and milestones without leaking
   expect(removed).toBe(2)
 })
 
-test("createLocalDaemonHostSettings probes, coalesces concurrent probes, and writes sections in one bridge call", async () => {
-  let remoteState = { ...defaultRemoteAgents(), allowRead: true }
-  let worktreeState = defaultWorktrees()
+test("createLocalDaemonHostSettings probes, coalesces concurrent probes, and patches settings through the CLI", async () => {
+  let settings = defaultHostSettings()
   const bridgeCalls: string[][] = []
+  const context = {
+    defaultWorktreeRoot: "/home/deskfleet/.deskfleet",
+    systemDefaultShell: "/bin/sh",
+    availableShells: [{ path: "/bin/sh", label: "sh (/bin/sh)" }],
+  }
 
   const plugin: LocalDaemonSettingsBridgePlugin = {
     async localDaemonSettings({ args }) {
       bridgeCalls.push(args)
-      const [action, section, payload] = args
-      if (action === "get") {
-        if (section === "remoteAgents") return { ...remoteState }
-        if (section === "worktrees") return { root: null, ...structuredClone(worktreeState) }
-        return {
-          remoteAgents: { ...remoteState },
-          worktrees: { root: null, ...structuredClone(worktreeState) },
-        }
+      const [action, key, raw] = args
+      if (action === "get" && key === "--snapshot") {
+        return { values: structuredClone(settings), context }
       }
-      if (action === "put" && section && payload !== undefined) {
-        const parsed = JSON.parse(payload) as Record<string, unknown>
-        if (section === "remoteAgents") {
-          remoteState = parsed as typeof remoteState
-          return { ...remoteState }
-        }
-        if (section === "worktrees") {
-          worktreeState = structuredClone(parsed) as unknown as WorktreePreferences
-          return structuredClone(worktreeState) as unknown as Record<string, unknown>
-        }
+      if (action === "set" && key !== undefined && raw !== undefined) {
+        const patch = { [key]: parseHostSettingCliValue(key as HostSettingKey, raw) } as HostSettingsPatch
+        settings = applyHostSettingsPatch(settings, patch)
+        return {}
+      }
+      if (action === "reset" && key !== undefined) {
+        const patch = { [key]: HOST_SETTING_BY_KEY[key as HostSettingKey].defaultValue } as HostSettingsPatch
+        settings = applyHostSettingsPatch(settings, patch)
+        return {}
       }
       throw new Error(`Unexpected settings args: ${args.join(" ")}`)
     },
@@ -307,38 +285,34 @@ test("createLocalDaemonHostSettings probes, coalesces concurrent probes, and wri
   ])
   expect(firstProbe).toBe(true)
   expect(secondProbe).toBe(true)
-  expect(bridgeCalls).toEqual([["get"]])
+  expect(bridgeCalls).toEqual([["get", "--snapshot"]])
 
-  // Reads query the requested section directly.
-  expect(await hostSettings.settings.getRemoteAgentSettings()).toEqual(remoteState)
-  expect(await hostSettings.settings.getWorktreePreferences()).toEqual(worktreeState)
-  expect(bridgeCalls).toEqual([["get"], ["get", "remoteAgents"], ["get", "worktrees"]])
+  expect(await hostSettings.settings.getHostSettings()).toMatchObject({ values: settings, context })
 
-  // Saving remote agent settings sends a single atomic `put` without a preliminary `get`.
+  // A nested patch becomes one CLI mutation per leaf and returns the refreshed snapshot.
   bridgeCalls.length = 0
-  const expectedRemote = {
-    ...defaultRemoteAgents(),
-    allowRead: true,
-    allowOperate: true,
-    allowSuperAgent: true,
-  }
-  const updatedRemote = await hostSettings.settings.setRemoteAgentSettings({
-    ...remoteState,
-    allowOperate: true,
-    allowSuperAgent: true,
+  const updated = await hostSettings.settings.patchHostSettings({
+    "remoteAgents.allowOperate": true,
+    "worktrees.branchNaming": "session",
+    "worktrees.cleanup.settledDays": 0,
+    "worktrees.cleanup.unchanged": false,
+    "worktrees.root": null,
   })
-  expect(updatedRemote).toEqual(expectedRemote)
-  expect(bridgeCalls).toEqual([["put", "remoteAgents", JSON.stringify(expectedRemote)]])
-
-  // Saving worktree preferences sends a single atomic `put` even when multiple fields change.
-  bridgeCalls.length = 0
-  const nextWorktrees = structuredClone(worktreeState)
-  nextWorktrees.branchNaming = "session"
-  nextWorktrees.cleanup.archived = false
-  nextWorktrees.cleanup.settledDays = 0
-  const updatedWorktrees = await hostSettings.settings.setWorktreePreferences(nextWorktrees)
-  expect(updatedWorktrees).toEqual(nextWorktrees)
-  expect(bridgeCalls).toEqual([["put", "worktrees", JSON.stringify(nextWorktrees)]])
+  expect(updated.values.remoteAgents.allowOperate).toBe(true)
+  expect(updated.values.worktrees.branchNaming).toBe("session")
+  expect(updated.values.worktrees.cleanup.settledDays).toBe(0)
+  expect(updated.values.worktrees.cleanup.unchanged).toBe(false)
+  expect(updated.values.worktrees.root).toBeNull()
+  expect(bridgeCalls).toHaveLength(6)
+  expect(bridgeCalls).toEqual(expect.arrayContaining([
+    ["get", "--snapshot"],
+    ["set", "remoteAgents.allowOperate", "true"],
+    ["set", "worktrees.branchNaming", "session"],
+    ["set", "worktrees.cleanup.settledDays", "0"],
+    ["set", "worktrees.cleanup.unchanged", "false"],
+    ["reset", "worktrees.root"],
+  ]))
+  expect(bridgeCalls.filter(call => call[0] === "get" && call[1] === "--snapshot")).toHaveLength(1)
 })
 
 test("probeLocalDaemonSettings returns false when local daemon CLI is unavailable", async () => {

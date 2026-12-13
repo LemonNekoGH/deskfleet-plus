@@ -102,11 +102,15 @@ if (import.meta.main) {
       ...iosDeviceCargoEnv(),
       ...(process.env.LIBCLANG_PATH ? {} : { LIBCLANG_PATH: join(rustyV8Dir, "third_party/rust-toolchain/lib") }),
       V8_FROM_SOURCE: "1",
-      EXTRA_GN_ARGS: TXM_V8_EXTRA_GN_ARGS,
+      GN_ARGS: TXM_V8_EXTRA_GN_ARGS,
     },
   )
 
-  const gnOut = join(rustyV8Dir, "target/aarch64-apple-ios/release/gn_out")
+  const gnOutCandidates = [
+    join(rustyV8Dir, "target/aarch64-apple-ios/release/build/gn_out"),
+    join(rustyV8Dir, "target/aarch64-apple-ios/release/gn_out"),
+  ]
+  const gnOut = gnOutCandidates.find((dir) => existsSync(join(dir, "obj/librusty_v8.a"))) ?? gnOutCandidates[0]
   const { archivePath, sha256 } = packageTxmV8Archive({
     libraryPath: join(gnOut, "obj/librusty_v8.a"),
     bindingPath: join(gnOut, "src_binding.rs"),

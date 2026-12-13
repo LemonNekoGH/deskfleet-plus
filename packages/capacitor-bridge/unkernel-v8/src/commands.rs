@@ -59,12 +59,27 @@ pub fn recommended_cpus(physical_memory_bytes: u64) -> u32 {
     let host_cores = std::thread::available_parallelism()
         .map(|n| n.get() as u32)
         .unwrap_or(2);
-    if physical_memory_bytes >= 6 * (1 << 30) && host_cores >= 4 {
-        4
-    } else if host_cores >= 2 {
-        2
-    } else {
-        1
+    #[cfg(target_os = "ios")]
+    {
+        // On iOS TXM, each secondary Isolate reserves at least a 64 MiB dual-mapped CodeRange.
+        // Cap default SMP at 2 cores (64 + 192 = 256 MiB RX) so both CodeRanges stay inside
+        // StikJIT's 9-hex-digit (< 0x10_0000_0000) VA window, keep Jetsam footprint low, and
+        // avoid starving the UI thread on 2P+4E iPhones.
+        if physical_memory_bytes >= 6 * (1 << 30) && host_cores >= 2 {
+            2
+        } else {
+            1
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        if physical_memory_bytes >= 6 * (1 << 30) && host_cores >= 4 {
+            4
+        } else if host_cores >= 2 {
+            2
+        } else {
+            1
+        }
     }
 }
 

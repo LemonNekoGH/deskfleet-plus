@@ -7,8 +7,12 @@ import type {
   LocalDaemonControlApi,
 } from "@deskfleet/client/local-agent"
 import type { SettingsApi } from "@deskfleet/client/settings"
-import { remoteAgentSettings } from "@deskfleet/protocol/remote-agent-settings"
-import { validateWorktreePreferences } from "@deskfleet/protocol/worktree-preferences"
+import {
+  hostSettingsPatchSchema,
+  hostSettingsSnapshotSchema,
+  type HostSettingsPatch,
+  type HostSettingsSnapshot,
+} from "@deskfleet/protocol/host-settings"
 
 export type PreparedEnrollment = LocalEnrollment & { identityToken: string }
 
@@ -126,50 +130,55 @@ export interface LocalDaemonSettingsBridgePlugin {
 
 export interface LocalDaemonHostSettings {
   probeLocalDaemonSettings(): Promise<boolean>
-  settings: Pick<
-    SettingsApi,
-    "getRemoteAgentSettings" | "setRemoteAgentSettings" | "getWorktreePreferences" | "setWorktreePreferences"
-  >
+  settings: Pick<SettingsApi, "getHostSettings" | "patchHostSettings">
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value)
 }
 
+/** Flatten a nested host settings patch into CLI `key=value` pairs. */
+function hostSettingPatchEntries(patch: HostSettingsPatch): [string, string | number | boolean | null][] {
+  const entries: [string, string | number | boolean | null][] = []
+  const walk = (value: unknown, prefix: string): void => {
+    if (isPlainRecord(value)) {
+      for (const [key, child] of Object.entries(value)) walk(child, prefix ? `${prefix}.${key}` : key)
+      return
+    }
+    entries.push([prefix, value as string | number | boolean | null])
+  }
+  walk(patch, "")
+  return entries
+}
+
 /**
- * Exposes local daemon host settings (`remoteAgents`, `worktrees`) across mobile hosts
- * (Android & iOS unified `unkernel + V8` runtime) via a single native bridge call per read or save.
+ * Exposes local daemon host settings (`remoteAgents`, `worktrees`, `terminal`) across mobile
+ * hosts (Android & iOS unified `unkernel + V8` runtime) through the guest settings CLI.
  */
 export function createLocalDaemonHostSettings(
   plugin: LocalDaemonSettingsBridgePlugin,
 ): LocalDaemonHostSettings {
   let inFlightProbe: Promise<boolean> | undefined
 
-  const readSection = async <T>(section: string, parse: (value: unknown) => T): Promise<T> =>
-    parse(await plugin.localDaemonSettings({ args: ["get", section] }))
-
-  const writeSection = async <T extends object>(section: string, next: T, parse: (value: unknown) => T): Promise<T> => {
-    const target = parse(next)
-    return parse(await plugin.localDaemonSettings({ args: ["put", section, JSON.stringify(target)] }))
-  }
+  const readSnapshot = async (): Promise<HostSettingsSnapshot> =>
+    hostSettingsSnapshotSchema.parse(await plugin.localDaemonSettings({ args: ["get", "--snapshot"] }))
 
   return {
     probeLocalDaemonSettings(): Promise<boolean> {
-      return (inFlightProbe ??= plugin
-        .localDaemonSettings({ args: ["get"] })
-        .then(snapshot => {
-          remoteAgentSettings(snapshot.remoteAgents)
-          validateWorktreePreferences(snapshot.worktrees)
-          return true
-        })
+      return (inFlightProbe ??= readSnapshot()
+        .then(() => true)
         .catch(() => false)
         .finally(() => { inFlightProbe = undefined }))
     },
     settings: {
-      getRemoteAgentSettings: () => readSection("remoteAgents", remoteAgentSettings),
-      setRemoteAgentSettings: next => writeSection("remoteAgents", next, remoteAgentSettings),
-      getWorktreePreferences: () => readSection("worktrees", validateWorktreePreferences),
-      setWorktreePreferences: next => writeSection("worktrees", next, validateWorktreePreferences),
+      getHostSettings: readSnapshot,
+      async patchHostSettings(patch): Promise<HostSettingsSnapshot> {
+        for (const [key, value] of hostSettingPatchEntries(hostSettingsPatchSchema.parse(patch))) {
+          if (value === null) await plugin.localDaemonSettings({ args: ["reset", key] })
+          else await plugin.localDaemonSettings({ args: ["set", key, String(value)] })
+        }
+        return readSnapshot()
+      },
     },
   }
 }

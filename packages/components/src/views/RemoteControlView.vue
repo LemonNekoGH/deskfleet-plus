@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Activity, FolderSync, MonitorPlay, Network, SquareTerminal } from "@lucide/vue"
+import { Activity, FolderSync, MonitorPlay, SquareTerminal } from "@lucide/vue"
 import { computed } from "vue"
 import { useI18n } from "vue-i18n"
 import { useRoute } from "vue-router"
@@ -10,6 +10,7 @@ import UiScrollArea from "../components/common/UiScrollArea.vue"
 import { useAccountSession } from "../composables/useAccountSession.ts"
 import { useFileTarget } from "../composables/useFileTarget.ts"
 import { usePlatformClient } from "../composables/usePlatformClient.ts"
+import type { WindowHostContext } from "../sdk/windows.ts"
 import { defineRecoverableAsyncComponent } from "../services/async-component.ts"
 import { useFleetStore } from "../stores/fleet.ts"
 import { useTerminalsStore } from "../stores/terminals.ts"
@@ -20,13 +21,11 @@ const allowReload = () => platformClient.platform === "web"
 const FileTransferPanel = defineRecoverableAsyncComponent(() => import("../components/files/FileTransferPanel.vue"), { allowReload })
 const DesktopView = defineRecoverableAsyncComponent(() => import("./DesktopView.vue"), { allowReload })
 const SystemStatusPanel = defineRecoverableAsyncComponent(() => import("../components/system/SystemStatusPanel.vue"), { allowReload })
-const PortForwardPanel = defineRecoverableAsyncComponent(() => import("../components/ports/PortForwardPanel.vue"), { allowReload })
 
-const tools = [
-  { id: "desktop", label: "remoteControl.desktop", icon: MonitorPlay },
-  { id: "files", label: "files.title", icon: FolderSync },
-  { id: "system", label: "systemStatus.title", icon: Activity },
-  { id: "ports", label: "ports.title", icon: Network },
+const coreTools = [
+  { id: "desktop", labelKey: "remoteControl.desktop", icon: MonitorPlay },
+  { id: "files", labelKey: "files.title", icon: FolderSync },
+  { id: "system", labelKey: "systemStatus.title", icon: Activity },
 ] as const
 
 const props = defineProps<{ machineId: string }>()
@@ -44,30 +43,44 @@ const hasDesktop = computed(() => Boolean(
 const currentTarget = computed(() => props.machineId === fleet.targetId)
 const controlLabel = computed(() => machine.value?.local ? "machine.localControl" : "machine.remoteControl")
 const files = platformClient.files
-const ports = computed(() => platformClient.platform !== "web" && !platformClient.mobile ? platformClient.ports : undefined)
 const target = useFileTarget(() => props.machineId)
-const portsTarget = computed(() => target.value?.kind === "machine"
-  ? { teamId: target.value.teamId, machineId: target.value.machineId } : undefined)
-const storageKey = computed(() => {
-  const scope = target.value?.kind === "machine"
-    ? `${target.value.teamId}:${target.value.machineId}`
-    : props.machineId
-  return `deskfleet.machine-window-layout-v1:${scope}`
+const teamId = computed(() => target.value?.kind === "machine" ? target.value.teamId : undefined)
+const scopeId = computed(() => teamId.value ? `${teamId.value}:${props.machineId}` : props.machineId)
+const storageKey = computed(() => `deskfleet.machine-window-layout-v1:${scopeId.value}`)
+
+const hostContext = computed<WindowHostContext | undefined>(() => {
+  if (!machine.value) return undefined
+  return {
+    surface: "machine",
+    scopeId: scopeId.value,
+    platform: platformClient.platform,
+    mobile: Boolean(platformClient.mobile),
+    machine: {
+      id: props.machineId,
+      name: machine.value.name,
+      local: Boolean(machine.value.local),
+      online: machine.value.online,
+      currentTarget: currentTarget.value,
+      teamId: teamId.value,
+    },
+  }
 })
 
-const availableTools = computed(() => tools.filter(tool => {
-  if (tool.id === "ports") return Boolean(ports.value && !machine.value?.local)
-  return tool.id !== "desktop" || !machine.value?.local
-}))
-
-const windows = computed<WindowItem[]>(() => availableTools.value.map(tool => ({
-  id: tool.id,
-  title: t(tool.label),
-  tooltip: machine.value ? `${t(tool.label)} — ${machine.value.name}` : t(tool.label),
-  icon: tool.icon,
-  lazy: true,
-  renderer: "always",
-})))
+const windows = computed<WindowItem[]>(() =>
+  coreTools
+    .filter(tool => tool.id !== "desktop" || !machine.value?.local)
+    .map(tool => {
+      const title = t(tool.labelKey)
+      return {
+        id: tool.id,
+        title,
+        tooltip: machine.value ? `${title} — ${machine.value.name}` : title,
+        icon: tool.icon,
+        lazy: true,
+        renderer: "always",
+      }
+    }),
+)
 
 const machineTerminals = computed(() => currentTarget.value
   ? terminals.sessions.filter(terminal => terminal.worktreeId === undefined && terminal.kind !== "acp")
@@ -99,8 +112,12 @@ const activeRequest = computed<WindowActiveRequest | undefined>(() => {
     const shellId = requestedShell ?? machineTerminals.value[0]?.id
     return { token, panelId: shellId ? `terminal:${shellId}` : undefined }
   }
-  if (tab && availableTools.value.some(tool => tool.id === tab)) {
-    return { token, panelId: tab }
+  if (tab) {
+    return {
+      token,
+      panelId: tab,
+      fallbackPanelId: requestedShell ? `terminal:${requestedShell}` : undefined,
+    }
   }
   if (requestedShell) return { token, panelId: `terminal:${requestedShell}` }
   return undefined
@@ -114,6 +131,7 @@ const activeRequest = computed<WindowActiveRequest | undefined>(() => {
     :key="machineId"
     :scope-key="machineId"
     :storage-key="storageKey"
+    :host-context="hostContext"
     :windows="windows"
     :default-active-id="defaultActiveId"
     :active-request="activeRequest"
@@ -167,20 +185,6 @@ const activeRequest = computed<WindowActiveRequest | undefined>(() => {
           :active="active"
         />
         <p v-else class="m-auto p-6 text-sm text-ui-text-muted">{{ t('systemStatus.unavailable') }}</p>
-      </UiScrollArea>
-    </template>
-    <template #panel-ports="{ active, activated }">
-      <UiScrollArea v-if="activated && ports && !machine.local" orientation="both" class="h-full min-h-0" content-class="flex min-h-full flex-col p-3">
-        <PortForwardPanel
-          v-if="portsTarget && currentTarget"
-          :key="`${portsTarget.teamId}:${portsTarget.machineId}`"
-          :api="ports"
-          :target="portsTarget"
-          :machine-name="machine.name"
-          :online="machine.online"
-          :active="active"
-        />
-        <p v-else class="m-auto p-6 text-sm text-ui-text-muted">{{ t('ports.unavailable') }}</p>
       </UiScrollArea>
     </template>
   </WindowManager>

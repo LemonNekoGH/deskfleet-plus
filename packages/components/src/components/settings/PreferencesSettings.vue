@@ -9,11 +9,13 @@ import AutoDownloadUpdatesSettings from "./AutoDownloadUpdatesSettings.vue"
 import AndroidWirelessAdbSettings from "./AndroidWirelessAdbSettings.vue"
 import IosScreenShareSettings from "./IosScreenShareSettings.vue"
 import KeepAwakeSettings from "./KeepAwakeSettings.vue"
+import HostSettingsSection from "./HostSettingsSection.vue"
 import LaunchAtStartupSettings from "./LaunchAtStartupSettings.vue"
 import LinuxKeyringSettings from "./LinuxKeyringSettings.vue"
 import LocalAgentSettings from "./LocalAgentSettings.vue"
 import RemoteAgentSettings from "./RemoteAgentSettings.vue"
 import DictationSettings from "./DictationSettings.vue"
+import { useHostSettings } from "../../composables/useHostSettings.ts"
 import { useRunningSendBehavior } from "../../composables/useRunningSendBehavior.ts"
 import { setUserTelemetryConsent, userTelemetryConsent } from "../../services/analytics.ts"
 import UiSelect from "../common/UiSelect.vue"
@@ -25,6 +27,7 @@ const session = useAccountSession()
 const hasLocalDaemonSettings = useLocalDaemonSettings()
 
 const { t } = useI18n()
+const hostSettings = useHostSettings({ immediate: client.platform !== "web", enabled: () => hasLocalDaemonSettings.value })
 const runningSendBehavior = useRunningSendBehavior()
 const showWebUpdatesSection = ref(false)
 const telemetryConsent = computed({
@@ -79,7 +82,8 @@ if (client.platform === "web" && client.updates) {
       <KeepAwakeSettings />
       <AutoDownloadUpdatesSettings />
       <LinuxKeyringSettings />
-      <RemoteAgentSettings />
+      <HostSettingsSection prefix="terminal" :state="hostSettings" :show-feedback="false" />
+      <RemoteAgentSettings :state="hostSettings" />
       <LocalAgentSettings />
     </div>
   </section>
@@ -99,7 +103,7 @@ if (client.platform === "web" && client.updates) {
     <section v-if="hasLocalDaemonSettings" class="mb-6" aria-labelledby="remote-agents-heading">
       <h2 id="remote-agents-heading" class="ui-section-title mb-2">{{ t("settings.remoteAgentsTitle") }}</h2>
       <div class="ui-card">
-        <RemoteAgentSettings />
+        <RemoteAgentSettings :state="hostSettings" />
       </div>
     </section>
     <section v-if="showWebUpdatesSection" aria-labelledby="updates-heading">

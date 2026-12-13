@@ -16,6 +16,7 @@ import { useFleetStore } from "../stores/fleet.ts"
 import { useLayoutStore } from "../stores/layout.ts"
 import { useTerminalsStore } from "../stores/terminals.ts"
 import { deferred, mockDesktopApi, stubWebRtc, TestPeer } from "../test/desktop-media.ts"
+import { createTestUiShell } from "../test/ui-shell.ts"
 import RemoteControlView from "./RemoteControlView.vue"
 
 const LiveTerminalStub = defineComponent({
@@ -31,23 +32,27 @@ const DesktopStub = defineComponent({
 const FilesStub = defineComponent({ name: "FileTransferPanel", props: ["api", "target", "machineName"], template: '<div data-tool="files" />' })
 const SystemStub = defineComponent({ name: "SystemStatusPanel", props: ["machineId", "machineName", "online", "active"], template: '<div data-tool="system" />' })
 const PortsStub = defineComponent({ name: "PortForwardPanel", props: ["api", "target", "machineName", "online", "active"], template: '<div data-tool="ports" />' })
+const WebPreviewStub = defineComponent({
+  name: "SessionWebPreviewPanel",
+  props: ["sessionId", "machineId", "initialUrl"],
+  emits: ["change"],
+  template: '<div data-tool="web-preview" :data-machine-id="machineId ?? \'\'" :data-url="initialUrl ?? \'\'" />',
+})
 const shell: TerminalSummary = { id: "shell", title: "zsh", cwd: "/workspace", cols: 80, rows: 24, status: "running" }
 
 const originalFiles = platformClient.files
 const originalDesktop = platformClient.desktop
 const originalTarget = platformClient.target
-const originalPorts = platformClient.ports
 const originalPlatform = platformClient.platform
 const originalMobile = platformClient.mobile
-const cleanup: (() => void)[] = []
+const cleanup: (() => void | Promise<void>)[] = []
 
-afterEach(() => {
-  for (const stop of cleanup.splice(0)) stop()
+afterEach(async () => {
+  for (const stop of cleanup.splice(0)) await stop()
   window.localStorage.clear()
   platformClient.files = originalFiles
   platformClient.desktop = originalDesktop
   platformClient.target = originalTarget
-  platformClient.ports = originalPorts
   platformClient.platform = originalPlatform
   platformClient.mobile = originalMobile
   vi.unstubAllGlobals()
@@ -82,9 +87,12 @@ async function setup(options: SetupOptions = {}) {
   }
 
   const ports: PortsApi = { list: vi.fn(async () => []), start: vi.fn(async () => { throw new Error("Unexpected forwarding") }), stop: vi.fn(async () => {}) }
-  platformClient.ports = options.ports ? ports : undefined
   platformClient.platform = options.platform ?? originalPlatform
   platformClient.mobile = options.mobile
+  const testShell = await createTestUiShell({
+    api: platformClient,
+    ...(options.ports ? { ports } : {}),
+  })
   const accountMachines = ref([{ id: "local-daemon", teamId: "team-1" }, { id: "other", teamId: "team-1" }])
   const files: FilesApi = {
     list: vi.fn(async () => { throw new Error("Unexpected file listing") }),
@@ -119,18 +127,22 @@ async function setup(options: SetupOptions = {}) {
     attachTo: document.body,
     global: {
       plugins: [pinia, router, i18n],
-      provide: options.ports && options.account !== false ? { [accountSessionKey as symbol]: { machines: accountMachines } } : {},
+      provide: {
+        ...testShell.provide,
+        ...(options.ports && options.account !== false ? { [accountSessionKey as symbol]: { machines: accountMachines } } : {}),
+      },
       stubs: {
         LiveTerminal: LiveTerminalStub,
         DesktopView: options.realDesktop ? false : DesktopStub,
         FileTransferPanel: FilesStub,
         SystemStatusPanel: SystemStub,
         PortForwardPanel: PortsStub,
+        SessionWebPreviewPanel: WebPreviewStub,
         WindowToolbar: true,
       },
     },
   })
-  cleanup.push(() => { wrapper.unmount(); disposePinia(pinia) })
+  cleanup.push(async () => { wrapper.unmount(); disposePinia(pinia); await testShell.dispose() })
   await flushPromises()
   return { wrapper, router, fleet, terminals, files, create, ports, accountMachines, pinia }
 }
@@ -405,7 +417,7 @@ test("persists tiled window splits per Team and Machine while honoring explicit 
   await flushPromises()
   const savedLayout = window.localStorage.getItem(`deskfleet.machine-window-layout-v1:team-1:${first.fleet.targetId}`)
   expect(savedLayout).toBeTruthy()
-  for (const stop of cleanup.splice(0)) stop()
+  for (const stop of cleanup.splice(0)) await stop()
 
   window.localStorage.setItem("deskfleet.machine-window-layout-v1:team-1:local-daemon", savedLayout!)
   const second = await setup({ desktop: true, ports: true })
@@ -414,7 +426,7 @@ test("persists tiled window splits per Team and Machine while honoring explicit 
   expect(secondApi.getPanel("system")!.api.group).not.toBe(secondApi.getPanel("desktop")!.api.group)
 
   // Deep-linking to Port forwarding activates it even with a persisted layout.
-  for (const stop of cleanup.splice(0)) stop()
+  for (const stop of cleanup.splice(0)) await stop()
   window.localStorage.setItem("deskfleet.machine-window-layout-v1:team-1:local-daemon", savedLayout!)
   const third = await setup({ desktop: true, ports: true, query: { tab: "ports" } })
   expect(dockApi(third.wrapper).activePanel?.id).toBe("ports")
@@ -620,4 +632,16 @@ test("compact viewports use MobileWindowManager with top-left machine prefix, la
   expect(dial).toHaveBeenCalledOnce()
   const createdId = dial.mock.calls[0]![0].terminalId
   expect(wrapper.get(`[data-mobile-view="terminal:${createdId}"]`).attributes("aria-hidden")).toBe("false")
+})
+
+test("RemoteControlView allows opening Web Preview windows directly beside machine terminals when portsApiKey is available", async () => {
+  const { wrapper, fleet } = await setup({ ports: true, platform: "linux" })
+  await wrapper.get('[aria-label="Add window"]').trigger("click")
+  await flushPromises()
+  await new DOMWrapper(document.body).get('[data-window-type="web-preview"]').trigger("click")
+  await flushPromises()
+
+  const webPreview = wrapper.get('[data-tool="web-preview"]')
+  expect(webPreview.attributes("data-machine-id")).toBe(fleet.targetId)
+  expect(tabIds(wrapper).some(id => id.startsWith("web-preview:"))).toBe(true)
 })

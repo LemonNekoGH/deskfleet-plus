@@ -16,7 +16,7 @@ import {
   desktopEvents, desktopMediaEvent, filesChangedEvent, filesEvents, filesReadResourceEvent,
   filesUploadAttachmentEvent, filesystemEvents, googleTagEvents, localChannelEvents,
   MAIN_IPC_CHANNEL, MAIN_IPC_ERROR_CHANNEL, muxChannelEvents, nativeDesktopEvents,
-  networkDiagnosticsEvents, onboardingEvents, openNotificationSessionEvent, portsEvents,
+  networkDiagnosticsEvents, onboardingEvents, openNotificationSessionEvent,
   providersChangedEvent, providersEvents, settingsChangedEvent, settingsEvents, speechEvent,
   speechEvents, systemEvents, terminalEvents, terminalSessionEvent, updatesChangedEvent,
   updatesEvents, WINDOW_IPC_CHANNEL, WINDOW_IPC_ERROR_CHANNEL, windowsDesktopServiceChangedEvent,
@@ -124,6 +124,8 @@ function messageChannelsClient(ctx: EventContext<any, any>, events: MessageChann
 
 export interface DesktopRendererClient {
   api: DeskfleetDesktopApi
+  mainEventaContext: EventContext<any, any>
+  windowEventaContext: EventContext<any, any>
   sendGoogleTag(message: GoogleTagMessage): Promise<void>
   errorReportingContext(): Promise<DesktopErrorReportingContext | undefined>
   dispose(): void
@@ -197,7 +199,6 @@ export function createDesktopRendererClient(
     } : {}),
     nativeDesktop: invokeApi(mainCtx, nativeDesktopEvents),
     files,
-    ports: invokeApi(mainCtx, portsEvents),
     localChannels: messageChannelsClient(mainCtx, localChannelEvents),
     muxChannels: messageChannelsClient(mainCtx, muxChannelEvents),
     settings: { ...settingsRaw, onChanged: l => onEvent(mainCtx, settingsChangedEvent, l) },
@@ -213,6 +214,8 @@ export function createDesktopRendererClient(
   const getContext = defineInvoke(mainCtx, centralContextEvent)
   return {
     api,
+    mainEventaContext: mainCtx,
+    windowEventaContext: windowCtx,
     sendGoogleTag: message => sendTag([message]),
     errorReportingContext: () => bridge.includeCentral ? getContext([]).catch(() => undefined) : Promise.resolve(undefined),
     dispose() { mainAdapter?.dispose(); windowAdapter?.dispose() },

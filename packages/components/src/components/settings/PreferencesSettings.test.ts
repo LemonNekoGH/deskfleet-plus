@@ -91,8 +91,8 @@ test("hides Remote Agents and Wireless ADB on pure Web hosts and shows them only
   expect(wrapper.find("#ios-screen-share-heading").exists()).toBe(false)
   wrapper.unmount()
 
-  // Mobile host where the local daemon has not been provisioned yet stays hidden.
-  const getUnavailable = vi.fn(async () => ({ allowRead: false, allowOperate: false }))
+  // Mobile host where the local daemon has not been provisioned yet stays hidden and never reads settings.
+  const unavailableHostSettings = vi.fn(async () => { throw new Error("Select a machine to continue") })
   configureClient({
     ...host,
     platform: "web",
@@ -101,17 +101,17 @@ test("hides Remote Agents and Wireless ADB on pure Web hosts and shows them only
     wirelessAdb: undefined,
     settings: {
       ...host.settings,
-      getRemoteAgentSettings: getUnavailable,
+      getHostSettings: unavailableHostSettings,
     },
   })
   wrapper = mount(PreferencesSettings, { global: { plugins: [i18n] } })
   await flushPromises()
   expect(wrapper.find("#remote-agents-heading").exists()).toBe(false)
-  expect(getUnavailable).not.toHaveBeenCalled()
+  expect(unavailableHostSettings).not.toHaveBeenCalled()
   wrapper.unmount()
 
-  const getRemoteAgentSettings = vi.fn(async () => ({ allowRead: true, allowOperate: false, allowSessions: false, allowWorkspaces: false }))
-  const setRemoteAgentSettings = vi.fn(async (settings: { allowRead: boolean; allowOperate: boolean; allowSessions?: boolean; allowWorkspaces?: boolean }) => settings)
+  const getHostSettings = vi.fn(host.settings.getHostSettings)
+  const patchHostSettings = vi.fn(host.settings.patchHostSettings)
   const probeLocalDaemonSettings = vi.fn(async () => true)
   configureClient({
     ...host,
@@ -138,25 +138,20 @@ test("hides Remote Agents and Wireless ADB on pure Web hosts and shows them only
     settings: {
       ...host.settings,
       getAutoDownloadUpdates: vi.fn(async () => ({ enabled: true, pauseOnMetered: true, installSource: "google_play" as const })),
-      getRemoteAgentSettings,
-      setRemoteAgentSettings,
+      getHostSettings,
+      patchHostSettings,
     },
   })
   wrapper = mount(PreferencesSettings, { global: { plugins: [i18n] } })
   await flushPromises()
   expect(probeLocalDaemonSettings).toHaveBeenCalledOnce()
+  expect(getHostSettings).toHaveBeenCalledOnce()
   expect(wrapper.find("#wireless-adb-heading").exists()).toBe(true)
   expect(wrapper.find("#remote-agents-heading").exists()).toBe(true)
   expect(wrapper.find("#updates-heading").exists()).toBe(true)
-  expect(getRemoteAgentSettings).toHaveBeenCalledOnce()
 
   const remoteToggle = wrapper.get('[aria-labelledby="remote-agents-allowOperate-label"]')
   await remoteToggle.trigger("click")
   await flushPromises()
-  expect(setRemoteAgentSettings).toHaveBeenCalledWith({
-    allowRead: true,
-    allowOperate: true,
-    allowSessions: false,
-    allowWorkspaces: false,
-  })
+  expect(patchHostSettings).toHaveBeenCalledWith({ "remoteAgents.allowOperate": true })
 })
