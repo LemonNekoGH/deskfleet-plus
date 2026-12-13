@@ -183,6 +183,11 @@ export const ALLOWED_DESKTOP_API_FIELDS = new Set([
   "agent",
   "providers",
   "system",
+  // DeskFleet Plus mobile fork capabilities on DeskfleetDesktopApi.
+  "probeLocalDaemonSettings",
+  "wirelessAdb",
+  "iosScreenShare",
+  "localDaemon",
 ])
 
 /**
