@@ -1,6 +1,6 @@
-# DeskFleet Plus Architecture & Fork Guide
+# DeskFleet+ Architecture & Fork Guide
 
-`LemonNekoGH/deskfleet-plus` (**DeskFleet Plus**, application/bundle ID `moe.remon.deskfleet.plus`,
+`LemonNekoGH/deskfleet-plus` (**DeskFleet+**, application/bundle ID `moe.remon.deskfleet.plus`,
 App Group `group.moe.remon.deskfleet.plus`) is an unofficial, mobile-focused fork of
 [`yet-another-ai/deskfleet`](https://github.com/yet-another-ai/deskfleet) (`ai.yetanother.deskfleet`).
 
@@ -62,12 +62,12 @@ without root access, external Termux setup, or a separate desktop host.
     and CLI-backed `localDaemonSettings` (`deskfleet-daemon settings get/set`) so mobile clients
     show live enrollment logs in `AddMachineDialog.vue` and expose `RemoteAgentSettings` and
     `WorktreeSettings` in Settings when a local daemon is active.
-  - **Mobile defaults & identity**: Separate package/bundle ID (`moe.remon.deskfleet.plus` for
-    Release, `moe.remon.deskfleet.plus.debug` with `DeskFleet Plus Debug` display name and
-    `group.moe.remon.deskfleet.plus.debug` App Group for Debug/dev builds) so DeskFleet Plus
-    installs alongside the official app and debug builds coexist with stable releases; native
-    mobile builds default to `https://deskfleet.yetanother.ai` when `VITE_DESKFLEET_SERVER_URL` is
-    unset.
+  - **Mobile defaults & identity**: Separate package/bundle ID (`moe.remon.deskfleet.plus` with
+    `DeskFleet+` launcher display name for Release, `moe.remon.deskfleet.plus.debug` with
+    `DeskFleet+ Debug` display name and `group.moe.remon.deskfleet.plus.debug` App Group for
+    Debug/dev builds) so DeskFleet+ installs alongside the official app and debug builds coexist
+    with stable releases; native mobile builds default to `https://deskfleet.yetanother.ai` when
+    `VITE_DESKFLEET_SERVER_URL` is unset.
 
 ## Mobile-Only CI & Release Scope
 
@@ -89,8 +89,8 @@ packages, Nix bundles, AUR recipes, container images, Google Play uploads, or Te
 
 ## Upstream-Aligned Release Cadence
 
-DeskFleet Plus follows upstream's formal release schedule: whenever `yet-another-ai/deskfleet`
-publishes a new stable release `vX.Y.Z`, DeskFleet Plus syncs up to `vX.Y.Z` and cuts a matching
+DeskFleet+ follows upstream's formal release schedule: whenever `yet-another-ai/deskfleet`
+publishes a new stable release `vX.Y.Z`, DeskFleet+ syncs up to `vX.Y.Z` and cuts a matching
 stable release `vX.Y.Z`.
 
 ### Detecting and cutting a synced release
@@ -109,13 +109,13 @@ stable release `vX.Y.Z`.
 4. **`publish.yml` takes over**:
    - Validates `vX.Y.Z` against workspace manifests and verifies upstream's `deskfleet-linux-arm64.tar.gz`.
    - Runs `test.yml` (`preflight`, `android`, `ios`) and `build.yml` (`android`, `ios`).
-   - Creates a **Draft GitHub Release** (`DeskFleet Plus vX.Y.Z`) for review before publishing.
+   - Creates a **Draft GitHub Release** (`DeskFleet+ vX.Y.Z`) for review before publishing.
 5. **Write the Release Changelog before publishing** (whether edited manually or by an Agent with `gh release edit vX.Y.Z`):
    Structure the GitHub Release body using two top-level headings to separate fork changes from upstream changes:
    ```markdown
-   # DeskFleet Plus
+   # DeskFleet+
 
-   - <DeskFleet Plus mobile changes since the previous fork release>
+   - <DeskFleet+ mobile changes since the previous fork release>
 
    # Upstream
 
@@ -142,7 +142,7 @@ deleted (`git rm`):
 
 ### 2. Do not overwrite with upstream (keep fork-owned; port mobile fixes selectively)
 
-- **`README.md`**: Always keep DeskFleet Plus's mobile-focused README (`git checkout --ours README.md`).
+- **`README.md`**: Always keep DeskFleet+'s mobile-focused README (`git checkout --ours README.md`).
   Do not merge upstream desktop install tips, badges, feature lists, or contributor walls back in.
 - **`.github/workflows/ci.yml`, `test.yml`, `build.yml`, `publish.yml`**:
   - **Drop** upstream changes to non-mobile jobs: `package` (Electron/server/Docker/Super Agent),
@@ -164,11 +164,11 @@ deleted (`git rm`):
 
 ### 3. Merge carefully (preserve fork identity and mobile runtime)
 
-Accept upstream bug fixes and refactors in these files, while preserving DeskFleet Plus's
+Accept upstream bug fixes and refactors in these files, while preserving DeskFleet+'s
 fork-specific behavior:
 
 - **App / Bundle / App Group identity** (`moe.remon.deskfleet.plus`,
-  `group.moe.remon.deskfleet.plus`, `DeskFleet Plus`):
+  `group.moe.remon.deskfleet.plus`, `DeskFleet+`):
   - `apps/web/capacitor.config.ts`
   - `apps/web/android/app/build.gradle.kts` (also keep `noCompress = listOf("jar")`),
     `apps/web/android/app/src/main/AndroidManifest.xml`,
@@ -195,9 +195,9 @@ fork-specific behavior:
   - `packages/components/` (`AddMachineDialog.vue`, `LocalDaemonRecoveryDialog.vue`, `PreferencesSettings.vue`,
     `WorktreeSettings.vue`, `SettingsView.vue`, `SessionView.vue`, `AndroidWirelessAdbSettings.vue`,
     `IosScreenShareSettings.vue`, `useLocalDaemonSettings.ts`, and `locales/*.json` keys)
-  - `AGENTS.md` (keep the `DeskFleet Plus (Mobile Fork Scope)` section; accept upstream rules below),
-    `THIRD_PARTY_NOTICES.md`, `docs/.vitepress/config.ts` (keep `DeskFleet Plus` sidebar links),
-    `docs/content/{,zh/,ja/}guide/android.md` (keep the DeskFleet Plus note), and
+  - `AGENTS.md` (keep the `DeskFleet+ (Mobile Fork Scope)` section; accept upstream rules below),
+    `THIRD_PARTY_NOTICES.md`, `docs/.vitepress/config.ts` (keep `DeskFleet+` sidebar links),
+    `docs/content/{,zh/,ja/}guide/android.md` (keep the DeskFleet+ note), and
     `docs/content/{,zh/,ja/}guide/deskfleet-plus.md`
 
 ### 4. Accept upstream directly

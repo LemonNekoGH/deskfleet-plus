@@ -12,7 +12,7 @@ internal final class UnkernelOnDevicePairing: NSObject, NetServiceDelegate {
         case pinReceived(String)
     }
 
-    private let advertisedHostName = "DeskFleet Plus"
+    private let advertisedHostName = "DeskFleet+"
     private let workQueue = DispatchQueue(label: "moe.remon.deskfleet.plus.rppairing")
     private let stateLock = NSLock()
     private let keepAlive = UnkernelBackgroundKeepAlive()
@@ -203,9 +203,9 @@ internal final class UnkernelOnDevicePairing: NSObject, NetServiceDelegate {
         let code = errorDict[NetService.errorCode]?.intValue ?? 0
         let message: String
         if code == -72008 {
-            message = "Local Network permission denied or Bonjour advertising failed (-72008). Enable Settings → Privacy & Security → Local Network for DeskFleet Plus, then try again."
+            message = "Local Network permission denied or Bonjour advertising failed (-72008). Enable Settings → Privacy & Security → Local Network for DeskFleet+, then try again."
         } else {
-            message = "Failed to advertise Bonjour pairing service (error \(code)). Check Local Network permission for DeskFleet Plus in iOS Settings."
+            message = "Failed to advertise Bonjour pairing service (error \(code)). Check Local Network permission for DeskFleet+ in iOS Settings."
         }
         stateLock.lock()
         publishErrorMessage = message
@@ -310,7 +310,7 @@ internal final class UnkernelOnDevicePairing: NSObject, NetServiceDelegate {
 
     private static func postPinNotification(pin: String) {
         let content = UNMutableNotificationContent()
-        content.title = "DeskFleet Plus Pairing PIN"
+        content.title = "DeskFleet+ Pairing PIN"
         content.body = "Enter PIN \(pin) in Settings → Privacy & Security → Developer Mode."
         content.sound = .default
         let request = UNNotificationRequest(

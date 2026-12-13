@@ -1,5 +1,5 @@
 // Copyright (c) DeskFleet contributors. Licensed under the Apache License, Version 2.0.
-// Shared end-to-end verification and benchmark suite for DeskFleet Plus's unkernel v0.3.0
+// Shared end-to-end verification and benchmark suite for DeskFleet+'s unkernel v0.3.0
 // runtime. Invoked from both `examples/bench_unkernel.rs` (macOS/host) and
 // `UnkernelManager::call_json("runBenchmark", ...)` (physical iOS / Android devices).
 use std::path::Path;
@@ -153,7 +153,7 @@ pub fn run_benchmark_suite(
 
     emit("============================================================".into());
     emit(format!(
-        " DeskFleet Plus — unkernel v0.3.0 Real V8 Benchmark ({}, {} MiB RAM)",
+        " DeskFleet+ — unkernel v0.3.0 Real V8 Benchmark ({}, {} MiB RAM)",
         opts.host_platform, opts.memory_mib
     ));
     emit("============================================================".into());

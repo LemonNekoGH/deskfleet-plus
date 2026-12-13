@@ -9,8 +9,8 @@ internal enum UnkernelJitRouting {
     static let localDevVpnScheme = "localdevvpn"
 
     /// Resolves the preferred callback URL scheme from registered `CFBundleURLSchemes`,
-    /// preferring the current bundle identifier / DeskFleet Plus scheme over the upstream
-    /// scheme so `localdevvpn://enable?scheme=...` callbacks always return to DeskFleet Plus.
+    /// preferring the current bundle identifier / DeskFleet+ scheme over the upstream
+    /// scheme so `localdevvpn://enable?scheme=...` callbacks always return to DeskFleet+.
     static func preferredCallbackScheme(registeredSchemes: [String], bundleIdentifier: String?) -> String {
         let normalized = registeredSchemes
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }

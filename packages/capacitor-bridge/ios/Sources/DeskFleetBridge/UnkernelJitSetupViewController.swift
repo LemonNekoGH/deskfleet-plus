@@ -388,8 +388,8 @@ internal final class UnkernelJitSetupViewController: UIViewController, UIDocumen
         awaitingVpnReturn = true
         hasAttemptedAutoActivation = false
         statusLabel.text = automatic
-            ? "Opening LocalDevVPN automatically... DeskFleet Plus will activate JIT upon return."
-            : "Opening LocalDevVPN... DeskFleet Plus will activate JIT upon return."
+            ? "Opening LocalDevVPN automatically... DeskFleet+ will activate JIT upon return."
+            : "Opening LocalDevVPN... DeskFleet+ will activate JIT upon return."
 
         UIApplication.shared.open(url, options: [:]) { [weak self] opened in
             DispatchQueue.main.async {

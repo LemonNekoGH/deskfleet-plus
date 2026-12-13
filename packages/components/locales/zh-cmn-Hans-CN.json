@@ -1272,7 +1272,7 @@
       "probeCoreDevice": "检测 CoreDevice",
       "openLocalDevVpn": "打开 LocalDevVPN",
       "replayKitLabel": "ReplayKit 屏幕直播",
-      "replayKitDescription": "当 CoreDevice 未启用时，使用 DeskFleet Plus 屏幕直播扩展进行仅观看画面采集。",
+      "replayKitDescription": "当 CoreDevice 未启用时，使用 DeskFleet+ 屏幕直播扩展进行仅观看画面采集。",
       "startBroadcast": "开始屏幕直播",
       "stopBroadcast": "停止屏幕直播"
     },

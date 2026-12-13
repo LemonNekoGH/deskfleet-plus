@@ -12,7 +12,7 @@ final class UnkernelJitRoutingTests: XCTestCase {
         XCTAssertEqual(scheme, "moe.remon.deskfleet.plus")
 
         // Re-signed sideloaded builds may rewrite bundleIdentifier to include a Team ID suffix,
-        // while keeping DeskFleet Plus's URL scheme in Info.plist.
+        // while keeping DeskFleet+'s URL scheme in Info.plist.
         let resigned = UnkernelJitRouting.preferredCallbackScheme(
             registeredSchemes: ["ai.yetanother.deskfleet", "moe.remon.deskfleet.plus"],
             bundleIdentifier: "moe.remon.deskfleet.plus.TEAM123"

@@ -558,7 +558,7 @@
 				CODE_SIGN_ENTITLEMENTS = App/App.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
-				DESKFLEET_APP_DISPLAY_NAME = "DeskFleet Plus Debug";
+				DESKFLEET_APP_DISPLAY_NAME = "DeskFleet+ Debug";
 				DESKFLEET_APP_GROUP_IDENTIFIER = group.moe.remon.deskfleet.plus.debug;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
@@ -584,7 +584,7 @@
 				CODE_SIGN_IDENTITY = "$(DESKFLEET_IOS_SIGNING_IDENTITY)";
 				CODE_SIGN_STYLE = Manual;
 				CURRENT_PROJECT_VERSION = 1;
-				DESKFLEET_APP_DISPLAY_NAME = "DeskFleet Plus";
+				DESKFLEET_APP_DISPLAY_NAME = "DeskFleet+";
 				DESKFLEET_APP_GROUP_IDENTIFIER = group.moe.remon.deskfleet.plus;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
@@ -609,7 +609,7 @@
 				CODE_SIGN_ENTITLEMENTS = BroadcastUpload/BroadcastUpload.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
-				DESKFLEET_APP_DISPLAY_NAME = "DeskFleet Plus Debug";
+				DESKFLEET_APP_DISPLAY_NAME = "DeskFleet+ Debug";
 				DESKFLEET_APP_GROUP_IDENTIFIER = group.moe.remon.deskfleet.plus.debug;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = BroadcastUpload/Info.plist;
@@ -637,7 +637,7 @@
 				CODE_SIGN_IDENTITY = "$(DESKFLEET_IOS_SIGNING_IDENTITY)";
 				CODE_SIGN_STYLE = Manual;
 				CURRENT_PROJECT_VERSION = 1;
-				DESKFLEET_APP_DISPLAY_NAME = "DeskFleet Plus";
+				DESKFLEET_APP_DISPLAY_NAME = "DeskFleet+";
 				DESKFLEET_APP_GROUP_IDENTIFIER = group.moe.remon.deskfleet.plus;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = BroadcastUpload/Info.plist;

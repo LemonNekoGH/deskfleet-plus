@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="packages/components/src/assets/deskfleet.png" width="96" height="96" alt="DeskFleet Plus logo" />
+  <img src="packages/components/src/assets/deskfleet.png" width="96" height="96" alt="DeskFleet+ logo" />
 </p>
 
-<h1 align="center">DeskFleet Plus</h1>
+<h1 align="center">DeskFleet+</h1>
 
 <p align="center">
   Mobile-focused fork of <a href="https://github.com/yet-another-ai/deskfleet">DeskFleet</a> that runs a full local <code>deskfleet-daemon</code> inside Android and iOS.<br />
@@ -20,11 +20,11 @@
 > [!IMPORTANT]
 > **Unofficial mobile-focused fork:** [`LemonNekoGH/deskfleet-plus`](https://github.com/LemonNekoGH/deskfleet-plus) (`moe.remon.deskfleet.plus`) is maintained independently from upstream [`yet-another-ai/deskfleet`](https://github.com/yet-another-ai/deskfleet) (`ai.yetanother.deskfleet`) and is not affiliated with or endorsed by `deskfleet.org`. Both apps use separate package/bundle IDs and can be installed side by side while connecting to the same DeskFleet backend and Teams.
 
-## DeskFleet Plus vs Upstream DeskFleet
+## DeskFleet+ vs Upstream DeskFleet
 
-Upstream DeskFleet treats mobile apps (Android / iOS) as remote clients: enrolling an Android device requires manually installing `deskfleet-daemon` inside Termux, and iOS has no local daemon runtime. **DeskFleet Plus** keeps the core daemon, backend, and wire protocol aligned with upstream, and focuses on **running the Linux `deskfleet-daemon` directly inside the mobile app sandbox**:
+Upstream DeskFleet treats mobile apps (Android / iOS) as remote clients: enrolling an Android device requires manually installing `deskfleet-daemon` inside Termux, and iOS has no local daemon runtime. **DeskFleet+** keeps the core daemon, backend, and wire protocol aligned with upstream, and focuses on **running the Linux `deskfleet-daemon` directly inside the mobile app sandbox**:
 
-| Area | Upstream DeskFleet (`ai.yetanother.deskfleet`) | DeskFleet Plus (`moe.remon.deskfleet.plus`) |
+| Area | Upstream DeskFleet (`ai.yetanother.deskfleet`) | DeskFleet+ (`moe.remon.deskfleet.plus`) |
 | --- | --- | --- |
 | **Primary focus** | Desktop apps (macOS / Windows / Linux), headless daemons, central server, and remote-only mobile clients | Mobile apps (Android & iOS) with built-in local Linux daemons |
 | **Android local daemon** | Manual setup inside external Termux (`proot-distro`) | Unified in-process V8 JIT (`rusty_v8`) hosting `pithings/unkernel` (Linux 7.3.4 + Debian 13 `arm64` userland + persistent sparse `ext4` data disk, zero GPL/LGPL in APK, immune to Phantom Process Killer), on-demand upstream `deskfleet-linux-arm64` daemon, bundled `scrcpy-server`, foreground wake-lock service |
@@ -33,9 +33,9 @@ Upstream DeskFleet treats mobile apps (Android / iOS) as remote clients: enrolli
 | **Mobile enrollment & host settings** | Enrollment UI only on desktop; mobile hides host settings | Live setup terminal inside **Add machine → This computer**, plus CLI-backed **Remote Agents** and **Worktrees** settings on mobile |
 | **CI & Releases** | Desktop installers, DEB/RPM, Nix, AUR, Docker images, Google Play, TestFlight | Mobile-only CI (`preflight` + Android/iOS tests & builds) and GitHub Draft Releases (Android APK + optional signed iOS IPA) |
 
-## When to Use DeskFleet Plus vs Upstream
+## When to Use DeskFleet+ vs Upstream
 
-- **Use DeskFleet Plus when:**
+- **Use DeskFleet+ when:**
   - You want an **Android phone or tablet** to enroll itself as a DeskFleet machine in one tap without root or maintaining Termux manually.
   - You want built-in **Android Wireless ADB** pairing and `tcpip 5555` management for `scrcpy` remote screen control.
   - You want to run a real Linux **`deskfleet-daemon` and native `arm64` ACP agents directly on iOS / iPadOS** via sideloading + JIT (`unkernel` + V8 TXM JIT).
@@ -44,23 +44,23 @@ Upstream DeskFleet treats mobile apps (Android / iOS) as remote clients: enrolli
   - You only want an official **Google Play / App Store** mobile client to control your existing desktop or server machines.
   - You prefer running an official upstream Android daemon manually inside Termux.
 
-Both distributions speak the same protocol and default to `https://deskfleet.yetanother.ai` (or your self-hosted DeskFleet server), so you can mix upstream desktop/server machines with DeskFleet Plus mobile devices in the same Team.
+Both distributions speak the same protocol and default to `https://deskfleet.yetanother.ai` (or your self-hosted DeskFleet server), so you can mix upstream desktop/server machines with DeskFleet+ mobile devices in the same Team.
 
-## How to Use DeskFleet Plus
+## How to Use DeskFleet+
 
 Full user guides: [English](docs/content/guide/deskfleet-plus.md) · [简体中文](docs/content/zh/guide/deskfleet-plus.md) · [日本語](docs/content/ja/guide/deskfleet-plus.md)
 
 ### Android
 
-1. Download and install the signed `DeskFleet Plus` APK (`moe.remon.deskfleet.plus`) from [GitHub Releases](https://github.com/LemonNekoGH/deskfleet-plus/releases).
+1. Download and install the signed `DeskFleet+` APK (`moe.remon.deskfleet.plus`) from [GitHub Releases](https://github.com/LemonNekoGH/deskfleet-plus/releases).
 2. Open the app, sign in, and go to **Add machine → This computer** (live setup progress streams in the embedded terminal).
-3. On first run, DeskFleet Plus downloads the pinned Linux 7.3.4 kernel (`unkernel.wasm`) and Debian 13 `arm64` `erofs` distro image (`debian.erofs`) with SHA-256 verification, boots `unkernel` on embedded V8 JIT with a persistent sparse `ext4` data disk (no root, no `proot`, no child-process kills), fetches upstream's `deskfleet-linux-arm64` daemon, stages `scrcpy-server`, starts the foreground wake-lock service, and enrolls with your Team.
-4. *(Optional)* Open **Settings → Wireless ADB** to pair local wireless debugging (via notification or port + code); DeskFleet Plus automatically enables `tcpip 5555` keep-alive after connecting for remote screen control.
+3. On first run, DeskFleet+ downloads the pinned Linux 7.3.4 kernel (`unkernel.wasm`) and Debian 13 `arm64` `erofs` distro image (`debian.erofs`) with SHA-256 verification, boots `unkernel` on embedded V8 JIT with a persistent sparse `ext4` data disk (no root, no `proot`, no child-process kills), fetches upstream's `deskfleet-linux-arm64` daemon, stages `scrcpy-server`, starts the foreground wake-lock service, and enrolls with your Team.
+4. *(Optional)* Open **Settings → Wireless ADB** to pair local wireless debugging (via notification or port + code); DeskFleet+ automatically enables `tcpip 5555` keep-alive after connecting for remote screen control.
 5. Configure **Remote Agents** and **Worktrees** directly in **Settings**.
 
 ### iOS / iPadOS
 
-1. Sideload the `DeskFleet Plus` IPA (`moe.remon.deskfleet.plus`) onto your device (e.g., via SideStore or AltStore with JIT support).
+1. Sideload the `DeskFleet+` IPA (`moe.remon.deskfleet.plus`) onto your device (e.g., via SideStore or AltStore with JIT support).
 2. Sign in and open **Add machine → This computer**.
 3. Complete JIT activation when prompted (on-device RemotePairing on iOS 27+, or import a pairing file with the embedded `DeskFleetJITHelper` / `StikJIT`; iOS 26+ TXM devices require debugger attach `P_TRACED` before cold-starting the VM).
 4. On first run, the app downloads the pinned Linux 7.3.4 kernel (`unkernel.wasm`) and Debian 13 `arm64` `erofs` distro image (`debian.erofs`) with SHA-256 verification, boots `unkernel` on embedded V8 TXM JIT with a persistent sparse `ext4` data disk, syncs host DNS/proxy/clock, installs upstream's native `deskfleet-linux-arm64` daemon, and enrolls with your Team.
@@ -87,7 +87,7 @@ mise run ios:test
 mise run ios:build
 ```
 
-For fork architecture, runtime boundaries, and upstream sync guidelines, see [DeskFleet Plus Architecture](agents/docs/deskfleet-plus.md) and [AGENTS.md](AGENTS.md).
+For fork architecture, runtime boundaries, and upstream sync guidelines, see [DeskFleet+ Architecture](agents/docs/deskfleet-plus.md) and [AGENTS.md](AGENTS.md).
 
 ## Upstream DeskFleet
 
@@ -98,4 +98,4 @@ For full product overview, desktop installers (macOS / Windows / Linux), headles
 
 ## License & Third-Party Notices
 
-DeskFleet Plus is licensed under the [Apache-2.0 License](LICENSE). Bundled Android and iOS runtime components (`rusty_v8`/V8, `pithings/unkernel` MIT JS SDK, `takanawa`, `scrcpy-server`, `StikJIT`, and `rppairing`/`idevice`) and their licenses are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+DeskFleet+ is licensed under the [Apache-2.0 License](LICENSE). Bundled Android and iOS runtime components (`rusty_v8`/V8, `pithings/unkernel` MIT JS SDK, `takanawa`, `scrcpy-server`, `StikJIT`, and `rppairing`/`idevice`) and their licenses are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

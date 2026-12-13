@@ -1272,7 +1272,7 @@
       "probeCoreDevice": "CoreDevice を確認",
       "openLocalDevVpn": "LocalDevVPN を開く",
       "replayKitLabel": "ReplayKit 画面ブロードキャスト",
-      "replayKitDescription": "CoreDevice が利用できない場合、DeskFleet Plus ブロードキャスト拡張機能で閲覧専用の画面共有を行います。",
+      "replayKitDescription": "CoreDevice が利用できない場合、DeskFleet+ ブロードキャスト拡張機能で閲覧専用の画面共有を行います。",
       "startBroadcast": "ブロードキャスト開始",
       "stopBroadcast": "ブロードキャスト停止"
     },

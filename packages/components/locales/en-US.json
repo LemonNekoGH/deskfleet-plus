@@ -1272,7 +1272,7 @@
       "probeCoreDevice": "Check CoreDevice",
       "openLocalDevVpn": "Open LocalDevVPN",
       "replayKitLabel": "ReplayKit Screen Broadcast",
-      "replayKitDescription": "Fallback view-only screen capture using the DeskFleet Plus Broadcast extension when CoreDevice is not active.",
+      "replayKitDescription": "Fallback view-only screen capture using the DeskFleet+ Broadcast extension when CoreDevice is not active.",
       "startBroadcast": "Start broadcast",
       "stopBroadcast": "Stop broadcast"
     },
