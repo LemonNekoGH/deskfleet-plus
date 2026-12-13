@@ -167,28 +167,10 @@ jobs:
           fi
 
   prune_caches:
-    name: Prune caches
+    # Sweep once on main to catch abandoned uploads and old cache families.
     needs: [changes, gate]
-    # Only main writes caches, so only main's runs leave superseded entries.
-    # Run after every job has saved, whatever Gate decided.
     if: ${{ !cancelled() && needs.changes.outputs.skip_schedule != 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
+    uses: ./.github/workflows/prune-caches.yml
     permissions:
       contents: read
       actions: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Install locked Node
-        uses: ./.github/actions/setup-mise
-        with:
-          tools: node
-          github-token: ${{ github.token }}
-
-      - name: Delete retired and superseded caches
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: mise exec node -- node scripts/ci-prune-caches.ts

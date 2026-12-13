@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
@@ -184,6 +184,36 @@ test("Grok cached-token status is unknown without starting an auth flow", async 
   assert.equal((await f.setup.probe(input("grok"))).auth, "unknown")
   assert.deepEqual(f.calls.map(call => call.args), [["--version"]])
   assert.equal((await f.setup.probe(input("grok", { env: { XAI_API_KEY: "configured-key" } }))).auth, "unknown")
+})
+
+test("Grok providers reject an executable from the other CLI line", async () => {
+  const legacy = fixture({ files: ["/home/someone/.grok/bin/grok"], answer: async () => result("grok 1.0.106 [stable]") })
+  const unified = await legacy.setup.probe(input("grok-unified"))
+  assert.equal(unified.status, "invalid")
+  assert.equal(unified.loginAvailable, false)
+  assert.match(unified.message!, /legacy Grok CLI \(1\.x\)/u)
+
+  const current = fixture({ files: ["/home/someone/.grok/bin/grok"], answer: async () => result("grok 2.0.15 (f5c6f2a85b5a, public 1.0.106) [unified]") })
+  const previous = await current.setup.probe(input("grok"))
+  assert.equal(previous.status, "invalid")
+  assert.equal(previous.loginAvailable, false)
+  assert.match(previous.message!, /unified Grok CLI \(2\.x\)/u)
+})
+
+test("Unified Grok reads local credential state without starting sign-in", async () => {
+  for (const [payload, expected] of [
+    [{ status: "authenticated", isAuthenticated: true }, "authenticated"],
+    [{ status: "unauthenticated", isAuthenticated: false }, "unauthenticated"],
+    [{ status: "unknown" }, "unknown"],
+  ] as const) {
+    const f = fixture({ files: ["/home/someone/.grok/bin/grok"], answer: async (_command, args) =>
+      args[0] === "--version" ? result("grok 2.0.15 [unified]") : result(JSON.stringify(payload)) })
+    const value = await f.setup.probe(input("grok-unified"))
+    assert.equal(value.status, "found")
+    assert.equal(value.auth, expected)
+    assert.deepEqual(f.calls.map(call => call.args), [["--version"], ["whoami", "--format", "json"]])
+    assert.equal(f.runs.length, 0)
+  }
 })
 
 test("CodeBuddy validates its bare version without starting ACP or login", async () => {
@@ -436,7 +466,8 @@ test("custom ACP probe checks presence without invoking unsupported CLI metadata
 test("official installers start dedicated terminals and do not start login or ACP", async () => {
   for (const [template, url] of [
     ["codex", "https://chatgpt.com/codex/install.sh"], ["claude-code", "https://claude.ai/install.sh"],
-    ["cursor", "https://cursor.com/install"], ["grok", "https://x.ai/cli/install.sh"], ["pi", "https://pi.dev/install.sh"],
+    ["cursor", "https://cursor.com/install"], ["grok", "https://x.ai/cli/install.sh"],
+    ["grok-unified", "https://x.ai/cli/unified/install.sh"], ["pi", "https://pi.dev/install.sh"],
     ["omp", "https://omp.sh/install"], ["antigravity", "https://antigravity.google/cli/install.sh"],
     ["codebuddy", "https://copilot.tencent.com/cli/install.sh"],
   ] as const) {
@@ -533,6 +564,7 @@ test("login launches only the selected provider's dedicated login command", asyn
     ["claude-code", "claude", "2.1.200 (Claude Code)", ["auth", "login"]],
     ["cursor", "cursor-agent", "Cursor 2026.10.22", ["login"]],
     ["grok", "grok", "grok 0.1.0", ["login", "--device-auth"]],
+    ["grok-unified", "grok", "grok 2.0.15", ["login", "--device-auth"]],
     ["antigravity", "agy", "Antigravity CLI 1.5.3", ["acp", "--login"]],
   ] as const) {
     const f = fixture({ files: [`/tools/${executable}`], answer: async () => result(version) })
@@ -686,27 +718,42 @@ test("background Codex installer exits without answering its final launch prompt
   const directory = await mkdtemp(join(tmpdir(), "df-codex-installer-"))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const scriptPath = join(directory, "install-mock.ps1")
+  // runProbeCommand rejects without stdout on SIGKILL. Leave timestamps behind
+  // so a slow PowerShell startup is distinguishable from an installer prompt.
+  const trace = join(directory, "stages.txt")
   await writeFile(scriptPath, [
+    "function Mark-Stage($stage) {",
+    "  $ms = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [long]$env:STARTED_MS",
+    "  [IO.File]::AppendAllText($env:STAGE_FILE, \"$stage=${ms}ms \")",
+    "}",
+    "Mark-Stage 'shell'",
     "function Invoke-RestMethod {",
     "  @'",
+    "Mark-Stage 'installer'",
     "if ($env:CODEX_NON_INTERACTIVE -ne '1') { throw 'Start Codex now?' }",
     "Write-Output 'Installed'",
     "'@",
     "}",
     launch.args.at(-1)!,
+    "Mark-Stage 'installed'",
     "",
   ].join("\n"))
   const commandIndex = launch.args.lastIndexOf("-Command")
   assert.ok(commandIndex >= 0)
+  const started = Date.now()
   const value = await runProbeCommand(
     launch.command,
     [...launch.args.slice(0, commandIndex), "-File", scriptPath],
-    launch.env,
+    { ...launch.env, STAGE_FILE: trace, STARTED_MS: String(started) },
     launch.cwd,
-    undefined,
+    t.signal,
     15_000,
-  )
-  assert.equal(value.code, 0)
+  ).finally(async () => {
+    const elapsed = Date.now() - started
+    const stages = await readFile(trace, "utf8").catch(() => "no shell marker ")
+    t.diagnostic(`PowerShell ${stages}exit=${elapsed}ms`)
+  })
+  assert.equal(value.code, 0, value.stderr)
   assert.match(value.stdout, /Installed/u)
   assert.doesNotMatch(value.stdout, /Start Codex now/u)
 })
@@ -717,6 +764,15 @@ test("Windows Grok requires Git Bash and never uses the WSL bash launcher", asyn
   assert.equal(value.installable, false)
   assert.match(value.installMessage!, /Git for Windows/u)
   await assert.rejects(f.setup.install(input("grok")), /Git for Windows/u)
+})
+
+test("Windows unified Grok installs through PowerShell", async () => {
+  const f = fixture({ platform: "win32", env: { PATH: "C:\\tools" }, files: ["C:\\tools\\pwsh.exe"] })
+  const value = await f.setup.probe(input("grok-unified"))
+  assert.equal(value.installable, true)
+  await f.setup.install(input("grok-unified"))
+  assert.equal(f.runs[0]!.command, "C:\\tools\\pwsh.exe")
+  assert.match(f.runs[0]!.args!.join(" "), /https:\/\/x\.ai\/cli\/unified\/install\.ps1/u)
 })
 
 test("Windows adapters reject shell shims they cannot directly execute", async () => {

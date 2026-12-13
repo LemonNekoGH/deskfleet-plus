@@ -44,7 +44,7 @@ function androidCredentialStep(context: TestContext) {
 }
 
 test("fork keeps mobile-only workflows and blocks upstream desktop packaging resurrection", () => {
-  for (const deleted of ["nix.yml", "nix-server.yml", "aur.yml", "aur-publish.yml", "linux-packages.yml"]) {
+  for (const deleted of ["nix.yml", "nix-server.yml", "aur.yml", "aur-publish.yml", "linux-packages.yml", "test-platform.yml"]) {
     assert.equal(
       existsSync(join(repoRoot, ".github/workflows", deleted)),
       false,

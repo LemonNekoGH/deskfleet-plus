@@ -1,3 +1,4 @@
+import { sessionLifecycleTools } from "@deskfleet/mcp/session-lifecycle"
 import { createHash } from "node:crypto"
 import { stopSessionAssignment } from "./assignment-stop.ts"
 import { waitingAssignment } from "./results.ts"
@@ -9,15 +10,15 @@ import { validateAgentConfigurationSelection, type AgentConfiguration, type Agen
 import { validateCatalogParams } from "@deskfleet/protocol/catalog"
 import { validateProviderId } from "@deskfleet/protocol/provider"
 import type { MachineOperations } from "../machine/operations.ts"
+import type { McpCallContext } from "../agent/mcp.ts"
 import { dispatchRemoteFiles, dispatchRemoteFileTransfer } from "./files.ts"
 import {
-  archiveMcpSession, cancelMcpSessionTurn, deleteMcpSession, forkMcpSession,
-  restoreMcpSession, stopMcpSession, validateSessionCancel, validateSessionFork, validateSessionLifecycleTarget,
+  cancelMcpSessionTurn, forkMcpSession, runMcpSessionLifecycle,
+  validateSessionCancel, validateSessionFork, validateSessionLifecycleTarget,
 } from "./lifecycle.ts"
 import {
   validateFileList, validateFileReadText, validateProviderTarget,
-  validateRemoteScheduleCreate, validateRemoteScheduleId, validateRemoteScheduleList,
-  validateRemoteScheduleUpdate, validateWorkspaceDelete, validateWorkspaceUpdate,
+  isRemoteSchedule, remoteSchedules, validateWorkspaceDelete, validateWorkspaceUpdate,
 } from "./inspection.ts"
 import { collectMachineRuntimeStatus, enrichSessionRecords, summarizeSessionSnapshot } from "./telemetry.ts"
 import {
@@ -375,6 +376,7 @@ export async function dispatchMcp(
   remote?: (request: RemoteMcpRequest) => Promise<unknown>,
   allowLocalCrossWorkspace?: () => Promise<boolean> | boolean,
   scheduleBridge?: McpScheduleBridge,
+  context?: McpCallContext,
 ): Promise<unknown> {
   const params = object(value)
   const source = await operations.agents.requireActive(scope.sessionId)
@@ -411,8 +413,18 @@ export async function dispatchMcp(
   }
   if (method.startsWith("remoteMcp/")) {
     const operation = method.slice("remoteMcp/".length)
-    if (!["machines", "machine", "providerConfiguration", "providerProbe", "agentUsage", "sessions", "session", "history", "sessionCreate", "sessionSend", "sessionCancel", "sessionStop", "sessionArchive", "sessionRestore", "sessionFork", "sessionDelete", "sessionAnswer", "workspaceCreate", "workspaceUpdate", "workspaceDelete", "gitBranches", "gitStatus", "gitDiff", "fileList", "fileReadText", "schedules", "scheduleCreate", "scheduleUpdate", "scheduleDelete", "scheduleRun", "mcpServers", "mcpTools", "mcpCall", "files", "fileUpload", "fileDownload"].includes(operation)) throw new Error("Unsupported remote MCP operation")
     if (!remote || actor.kind !== "user" || !actor.userId || !actor.deviceId) throw new Error("Remote Agent delegation is unavailable")
+    const { userId, deviceId } = actor
+    if (operation === "fileCopy" || operation === "fileUpload" || operation === "fileDownload") {
+      return dispatchRemoteFileTransfer(operation, params, machineId => (operation, args) =>
+        remote({ userId, deviceId, sessionId: scope.sessionId, operation, machineId, arguments: args }), context?.signal)
+    }
+    if (operation === "portForward" || operation === "portForwards" || operation === "portForwardStop") {
+      if (!context?.ports) throw new Error("Session port forwarding is unavailable")
+      return context.ports.dispatch(operation, params, context.signal)
+    }
+    const lifecycle = sessionLifecycleTools.find(tool => tool.operation === operation)
+    if (!lifecycle && !isRemoteSchedule(operation) && !["machines", "machine", "providerConfiguration", "providerProbe", "agentUsage", "sessions", "session", "history", "sessionCreate", "sessionSend", "sessionCancel", "sessionFork", "sessionAnswer", "workspaceCreate", "workspaceUpdate", "workspaceDelete", "gitBranches", "gitStatus", "gitDiff", "fileList", "fileReadText", "mcpServers", "mcpTools", "mcpCall", "files"].includes(operation)) throw new Error("Unsupported remote MCP operation")
     const { machineId, ...args } = params
     if (operation !== "machines" && (typeof machineId !== "string" || !machineId)) throw new Error("A target machine is required")
     if (operation === "machines" && machineId !== undefined) throw new Error("Machine discovery takes no target")
@@ -423,7 +435,7 @@ export async function dispatchMcp(
     if (create) remoteArgs = create
     if (operation === "sessionSend") remoteArgs = validateSessionSend(args)
     if (operation === "sessionCancel") remoteArgs = validateSessionCancel(args)
-    if (operation === "sessionStop" || operation === "sessionArchive" || operation === "sessionRestore" || operation === "sessionDelete") {
+    if (lifecycle) {
       remoteArgs = validateSessionLifecycleTarget(args)
     }
     if (operation === "sessionFork") remoteArgs = validateSessionFork(args)
@@ -439,17 +451,10 @@ export async function dispatchMcp(
     if (operation === "gitDiff") remoteArgs = validateGitDiff(args)
     if (operation === "fileList") remoteArgs = validateFileList(args)
     if (operation === "fileReadText") remoteArgs = validateFileReadText(args)
-    if (operation === "schedules") remoteArgs = validateRemoteScheduleList(args)
-    if (operation === "scheduleCreate") remoteArgs = validateRemoteScheduleCreate(args)
-    if (operation === "scheduleUpdate") remoteArgs = validateRemoteScheduleUpdate(args)
-    if (operation === "scheduleDelete" || operation === "scheduleRun") remoteArgs = validateRemoteScheduleId(args)
-    const { userId, deviceId } = actor
+    if (isRemoteSchedule(operation)) remoteArgs = remoteSchedules[operation].parse(args)
     const callRemote = (remoteOperation: RemoteMcpOperation, callArgs: Record<string, unknown>) =>
       remote({ userId, deviceId, sessionId: scope.sessionId, operation: remoteOperation, ...(typeof machineId === "string" ? { machineId } : {}), arguments: callArgs })
     if (operation === "files") return dispatchRemoteFiles(args, callRemote)
-    if (operation === "fileUpload" || operation === "fileDownload") {
-      return dispatchRemoteFileTransfer(operation === "fileUpload" ? "upload" : "download", machineId as string, args, callRemote)
-    }
     if (operation === "sessionCreate" || operation === "sessionSend") {
       return dispatchAssignment(operations.agents.journal, scope.sessionId, actor, requestIdSchema.parse(remoteArgs.requestId), method,
         { ...remoteArgs, machineId }, ({ machineId: _boundTarget, ...bound }) => callRemote(operation, bound),
@@ -518,12 +523,8 @@ export async function dispatchMcp(
       bound => createMcpSession(operations.agents, bound, actor, { sessionId: scope.sessionId, ...(scope.superAgent && { kind: "superAgent" }) }),
       () => ({ yolo: resolveChildYolo(parsed.yolo, source.session.yolo) === true }))
   }
-  if (method === "_deskfleet/turn/cancel"
-    || method === "_deskfleet/session/stop"
-    || method === "_deskfleet/session/archive"
-    || method === "_deskfleet/session/restore"
-    || method === "_deskfleet/session/fork"
-    || method === "_deskfleet/session/delete") {
+  const lifecycle = sessionLifecycleTools.find(tool => tool.method === method)
+  if (lifecycle || method === "_deskfleet/turn/cancel" || method === "_deskfleet/session/fork") {
     if (typeof params.sessionId !== "string") throw new Error("A Session ID is required")
     if (params.sessionId === scope.sessionId && method !== "_deskfleet/session/fork") {
       throw new Error("A Session cannot cancel, stop, archive, restore, or delete itself through MCP")
@@ -531,12 +532,9 @@ export async function dispatchMcp(
     const snapshot = await operations.agents.journal.read(params.sessionId)
     if (!sameDelegation(snapshot.session, scope, crossWorkspace)) throw new Error("Session is outside this MCP delegation")
     const localSource: DelegationSource = { sessionId: scope.sessionId, ...(scope.superAgent && { kind: "superAgent" }) }
+    if (lifecycle) return runMcpSessionLifecycle(lifecycle, operations.agents, params, actor, localSource)
     if (method === "_deskfleet/turn/cancel") return cancelMcpSessionTurn(operations.agents, params, actor, localSource)
-    if (method === "_deskfleet/session/stop") return stopMcpSession(operations.agents, params, actor, localSource)
-    if (method === "_deskfleet/session/archive") return archiveMcpSession(operations.agents, params, actor, localSource)
-    if (method === "_deskfleet/session/restore") return restoreMcpSession(operations.agents, params, actor, localSource)
-    if (method === "_deskfleet/session/fork") return forkMcpSession(operations.agents, params, actor, localSource)
-    return deleteMcpSession(operations.agents, params, actor, localSource)
+    return forkMcpSession(operations.agents, params, actor, localSource)
   }
   if (method === "_deskfleet/git/branches") {
     const workspaceId = !machineOrSuperScope && params.workspaceId === undefined ? scope.workspaceId : params.workspaceId

@@ -9,7 +9,7 @@ import type * as acp from "@agentclientprotocol/sdk/unstable"
 import { agentConfiguration } from "@deskfleet/protocol/agent-configuration"
 import { AgentProviders } from "./providers.ts"
 import { configureAdapterHost } from "../acp/adapter-host.ts"
-import { validateControlParams } from "../control/request.ts"
+import { parseMachineRequest } from "../machine/request.ts"
 import type { AgentProviderSettings } from "@deskfleet/protocol/provider"
 
 test("new machines start with no configured providers and remain empty after restart", async t => {
@@ -89,6 +89,9 @@ test("templates resolve their own binary defaults and cannot change after creati
   const grok = await registry.create({ template: "grok", name: "Grok", env: { XAI_API_KEY: "secret" } })
   assert.equal(registry.resolve(grok.id).provider.id, "grok")
   assert.deepEqual(registry.resolve(grok.id).config, { name: "Grok", binaryPath: "grok", env: { XAI_API_KEY: "secret" } })
+  const unifiedGrok = await registry.create({ template: "grok-unified", name: "Grok (Unified)", env: {} })
+  assert.equal(registry.resolve(unifiedGrok.id).provider.id, "grok-unified")
+  assert.deepEqual(registry.resolve(unifiedGrok.id).config, { name: "Grok (Unified)", binaryPath: "grok", env: {} })
   const pi = await registry.create({ template: "pi", name: "Pi Coding Agent", env: { PI_CODING_AGENT_DIR: "/account/pi" } })
   assert.equal(registry.resolve(pi.id).provider.id, "pi")
   assert.deepEqual(registry.resolve(pi.id).config, { name: "Pi Coding Agent", binaryPath: "pi", env: { PI_CODING_AGENT_DIR: "/account/pi" } })
@@ -350,6 +353,36 @@ test("Grok launches grok agent stdio and authenticates with xai.api_key", { time
   await connection.close()
 })
 
+test("Unified Grok launches grok agent stdio without an ACP authenticate call", { timeout: 15_000, skip: process.platform === "win32" }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), "df-provider-grok-unified-"))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const binaryPath = join(directory, "grok")
+  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
+  const fixture = fileURLToPath(new URL("../fixtures/acp-agent.ts", import.meta.url))
+  await writeFile(binaryPath, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fixture)} "$@"\n`, { mode: 0o700 })
+  const registry = new AgentProviders(directory)
+  await registry.init()
+  const configured = await registry.create({
+    template: "grok-unified", name: "Grok (Unified)", binaryPath,
+    env: { DESKFLEET_TEST_AGENT_MODE: "grok-unified" },
+  })
+  const { provider, config } = registry.resolve(configured.id)
+  const connection = await provider.connect(config, { onUpdate() {} })
+  t.after(() => connection.close())
+  assert.equal(connection.initialization.agentInfo?.name, "grok")
+  assert.deepEqual(connection.initialization.authMethods?.map(method => method.id), ["grok.com"])
+  assert.deepEqual((connection.initialization._meta?.launch as { args?: string[] }).args, ["agent", "stdio"])
+  const created = await connection.newSession({ cwd: directory, mcpServers: [] })
+  // The provider must not call authenticate; cached device-login credentials open the session.
+  assert.equal(created._meta?.authenticated, false)
+  assert.equal(created._meta?.authMethod, undefined)
+  await connection.close()
+  await assert.rejects(registry.test({
+    template: "grok-unified", name: "Grok (Unified)", binaryPath,
+    env: { DESKFLEET_TEST_AGENT_MODE: "grok-unified-signed-out" },
+  }), /Use the Log in button before testing the connection/u)
+})
+
 test("DeepSeek Harness launches dsh --profile acp without interactive authenticate", { timeout: 15_000, skip: process.platform === "win32" }, async t => {
   const directory = await mkdtemp(join(tmpdir(), "df-provider-deepseek-"))
   t.after(() => rm(directory, { recursive: true, force: true }))
@@ -429,23 +462,23 @@ test("provider tests open a prompt-free session from unsaved settings and report
   assert.deepEqual(registry.snapshot().providers, [])
 })
 
-test("invalid provider inputs and template edits are rejected by the IPC boundary", () => {
+test("machine management rejects invalid provider inputs and template edits", () => {
   for (const method of ["providerProbe", "providerInstall", "providerLogin"] as const) {
-    assert.throws(() => validateControlParams(method, { provider: { template: "unknown", name: "Agent", env: {} } }), /Unknown Agent provider template/u)
-    assert.throws(() => validateControlParams(method, { provider: { template: "codex", name: "Agent", binaryPath: "bad\0path", env: {} } }), /binary path/u)
+    assert.throws(() => parseMachineRequest(method, { provider: { template: "unknown", name: "Agent", env: {} } }), /Unknown Agent provider template/u)
+    assert.throws(() => parseMachineRequest(method, { provider: { template: "codex", name: "Agent", binaryPath: "bad\0path", env: {} } }), /binary path/u)
   }
-  assert.throws(() => validateControlParams("providerCreate", { provider: { template: "unknown", name: "Agent", env: {} } }), /Unknown Agent provider template/u)
-  assert.throws(() => validateControlParams("providerCreate", { provider: { template: "codex", name: " ", env: {} } }), /Provider names/u)
-  assert.throws(() => validateControlParams("providerCreate", { provider: { template: "codex", name: "Agent", binaryPath: "bad\0path", env: {} } }), /binary path/u)
-  assert.throws(() => validateControlParams("providerCreate", { provider: { template: "codex", name: "Agent", env: { "BAD=KEY": "yes" } } }), /variable name/u)
-  assert.throws(() => validateControlParams("providerCreate", { provider: { template: "codex", name: "Agent", env: { TOKEN: 12 } } }), /values must be strings/u)
-  assert.throws(() => validateControlParams("providerUpdate", { providerId: "codex", changes: { template: "acp", name: "Agent", env: {} } }), /template is fixed/u)
-  assert.throws(() => validateControlParams("providerRemove", { providerId: "../codex" }), /provider ID/u)
-  assert.throws(() => validateControlParams("providerTest", { provider: { template: "unknown", name: "Agent", env: {} } }), /Unknown Agent provider template/u)
-  assert.throws(() => validateControlParams("providerTest", { provider: { template: "acp", name: "Agent", binaryPath: "bad\0path", env: {} } }), /binary path/u)
+  assert.throws(() => parseMachineRequest("providerCreate", { provider: { template: "unknown", name: "Agent", env: {} } }), /Unknown Agent provider template/u)
+  assert.throws(() => parseMachineRequest("providerCreate", { provider: { template: "codex", name: " ", env: {} } }), /Provider names/u)
+  assert.throws(() => parseMachineRequest("providerCreate", { provider: { template: "codex", name: "Agent", binaryPath: "bad\0path", env: {} } }), /binary path/u)
+  assert.throws(() => parseMachineRequest("providerCreate", { provider: { template: "codex", name: "Agent", env: { "BAD=KEY": "yes" } } }), /variable name/u)
+  assert.throws(() => parseMachineRequest("providerCreate", { provider: { template: "codex", name: "Agent", env: { TOKEN: 12 } } }), /values must be strings/u)
+  assert.throws(() => parseMachineRequest("providerUpdate", { providerId: "codex", changes: { template: "acp", name: "Agent", env: {} } }), /template is fixed/u)
+  assert.throws(() => parseMachineRequest("providerRemove", { providerId: "../codex" }), /provider ID/u)
+  assert.throws(() => parseMachineRequest("providerTest", { provider: { template: "unknown", name: "Agent", env: {} } }), /Unknown Agent provider template/u)
+  assert.throws(() => parseMachineRequest("providerTest", { provider: { template: "acp", name: "Agent", binaryPath: "bad\0path", env: {} } }), /binary path/u)
   for (const icon of ["", "../openai", "https://example.com/icon.svg", "OpenAI", "bad--slug", "a".repeat(81), 12]) {
-    assert.throws(() => validateControlParams("providerCreate", { provider: { template: "codex", name: "Agent", icon, env: {} } }), /provider icon/u)
-    assert.throws(() => validateControlParams("providerUpdate", { providerId: "codex", changes: { name: "Agent", icon, env: {} } }), /provider icon/u)
+    assert.throws(() => parseMachineRequest("providerCreate", { provider: { template: "codex", name: "Agent", icon, env: {} } }), /provider icon/u)
+    assert.throws(() => parseMachineRequest("providerUpdate", { providerId: "codex", changes: { name: "Agent", icon, env: {} } }), /provider icon/u)
   }
 })
 

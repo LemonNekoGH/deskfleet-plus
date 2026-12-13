@@ -1,6 +1,6 @@
 {
   "name": "@deskfleet/daemon",
-  "version": "0.31.0",
+  "version": "0.32.0",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
@@ -11,13 +11,13 @@
     "./terminal-askpass": "./src/terminals/askpass.ts",
     "./control-client": "./src/control/client.ts",
     "./control-discovery": "./src/control/discovery.ts",
-    "./control-request": "./src/control/request.ts",
     "./host-settings": "./src/machine/host-settings.ts",
+    "./ports-peer": "./src/peers/ports-peer.ts",
     "./files-service": "./src/files/service.ts",
     "./files-paths": "./src/files/paths.ts"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "2.12.0",
+    "@agentclientprotocol/sdk": "2.13.2",
     "@deskfleet/agent-antigravity": "workspace:*",
     "@deskfleet/agent-claude-code": "workspace:*",
     "@deskfleet/agent-codebuddy": "workspace:*",

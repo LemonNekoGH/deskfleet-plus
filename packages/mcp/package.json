@@ -1,11 +1,12 @@
 {
   "name": "@deskfleet/mcp",
-  "version": "0.31.0",
+  "version": "0.32.0",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
   "exports": {
     ".": "./src/server.ts",
+    "./session-lifecycle": "./src/session-lifecycle.ts",
     "./tools": "./src/tools.ts",
     "./client": "./src/client.ts"
   },

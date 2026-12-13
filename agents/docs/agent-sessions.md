@@ -77,6 +77,12 @@ targets have not been inspected. Policy preflight and the final command share
 the caller's timeout budget. Local `~` and `~user` remote paths use Git's path
 interpolation rules before inspecting their metadata.
 
+For directory preparation, Git identifies untracked files that block the
+checkout. After explicit confirmation, the daemon rechecks each listed file
+and unlinks that entry only. Even a literal `git clean` pathspec can recurse
+if another Session replaces a file with a directory. The daemon never follows
+a symlink to delete its target. Reset, switch, and fast-forward still use Git.
+
 Repository-local and enabled worktree config allow unrelated tool metadata and
 other unknown keys. The wrapper rejects known executable helpers, includes,
 filters, and transport settings that could override its policy; automatic Git
@@ -694,12 +700,15 @@ payloads. Numeric Session and command cursors use matching expression indexes;
 archive filtering has its own indexed path. Opening a conversation still reads
 the full snapshot and paged event history.
 
-Catalog and history uploads arrive independently. A retained Session list can
-temporarily omit a Session already present in the catalog's Session inventory;
-clients keep its known metadata until both sources omit it. Metadata follows
-the newest observed Session event sequence even while an older conversation
-snapshot or missing history pages are being loaded, so titles and archive state
-cannot regress during reconciliation.
+Catalog and history uploads arrive independently. Clients keep a known Session
+and its conversation while the daemon list, Central catalog, or retained history
+still includes its ID. A create or fork can succeed before either Central source
+knows the ID. Until one of them lists it, the creating client keeps the Session
+through failed or unavailable daemon reads. A successful daemon list that also
+omits the ID, or an acknowledged deletion, still clears it. Metadata follows the
+newest observed Session event sequence even while an older conversation snapshot
+or missing history pages are loading, so titles and archive state cannot regress
+during reconciliation.
 
 Session metadata also owns shared unread state. Each live turn that finishes,
 is cancelled, fails, or is interrupted records its terminal event sequence in
@@ -943,7 +952,7 @@ stopping an explicitly selected whole turn omit the flag. A steer arriving
 after cancellation starts uses the existing next-turn fallback.
 
 The pinned `@agentclientprotocol/codex-acp` 2.3.0 package has a repository patch
-for strict steering. The bundled `@agentclientprotocol/claude-agent-acp` 0.107.0
+for strict steering. The bundled `@agentclientprotocol/claude-agent-acp` 0.116.0
 already implements the same idle behavior; its patch advertises that support.
 Both advertise `_meta.steering.supported` and
 `_meta.steering.supportsPromptRequired`. The request is `_session/steering` with

@@ -7,7 +7,7 @@ const FOLDER_FILE_CONCURRENCY = 8
 const PREVIEW_PIPELINE_CHUNKS = 16
 const targetKey = (target: FileTarget) => target.kind === "local" ? `local/${target.grantId ?? ""}` : `${target.teamId}/${target.machineId}`
 const reasonOf = (error: unknown) => error instanceof Error ? error.message : String(error)
-interface Job { value: FileTransfer; conflict: FileConflict; cancelled: boolean; stop: AbortController; run?: Promise<void>; abort?: () => Promise<void> }
+interface Job { value: FileTransfer; conflict: FileConflict; cancelled: boolean; committing?: boolean; stop: AbortController; run?: Promise<void>; abort?: () => Promise<void> }
 interface ManifestEntry { file: FileEntry; relative: string }
 
 async function runBounded<T>(items: readonly T[], concurrency: number, worker: (item: T) => Promise<void>): Promise<void> {
@@ -99,6 +99,17 @@ export class FileTransferManager implements FilesApi {
     if (!job) throw new Error("Unknown file transfer")
     return job
   }
+  /** A daemon's commit may publish atomically before its reply arrives. Only
+   * report cancellation if we stopped the job before dispatching that call. */
+  async cancelBeforeCommit(id: string): Promise<boolean> {
+    const job = this.#job(id)
+    if (job.committing || !["queued", "preparing", "transferring"].includes(job.value.state)) {
+      await job.run
+      return false
+    }
+    await this.cancel(id)
+    return true
+  }
   async cancel(id: string): Promise<void> {
     const job = this.#job(id)
     if (["completed", "cancelled"].includes(job.value.state)) return
@@ -138,30 +149,38 @@ export class FileTransferManager implements FilesApi {
   #check(job: Job): void { if (job.cancelled || this.#closed) throw new Error("Transfer cancelled") }
 
   async #scan(endpoint: FileEndpoint, root: FileEntry, job: Job): Promise<ManifestEntry[]> {
+    this.#check(job)
     const limiter = createChunkLimiter(FOLDER_DIRECTORY_CONCURRENCY)
     const abortLimiter = () => limiter.abort()
     job.stop.signal.addEventListener("abort", abortLimiter, { once: true })
     const visit = async (file: FileEntry, relative: string): Promise<ManifestEntry[]> => {
-      this.#check(job)
       if (file.kind === "file") return [{ file, relative }]
       await limiter.acquire()
       let listing: FileListing
       try {
-        this.#check(job)
-        listing = (await endpoint.call("list", { path: file.path, strict: true })).value
-      } finally { limiter.release() }
-      this.#check(job)
-      for (const entry of listing.entries) {
-        if (!entry.name || /[\\/:]/u.test(entry.name) || entry.name === "." || entry.name === "..") {
-          throw new Error(`Cannot transfer this filename: ${entry.name}`)
+        if (limiter.signal.aborted) return []
+        listing = (await endpoint.call("list", { path: file.path, strict: true }, undefined, { signal: limiter.signal })).value
+        if (limiter.signal.aborted) return []
+        for (const entry of listing.entries) {
+          if (!entry.name || /[\\/:]/u.test(entry.name) || entry.name === "." || entry.name === "..") {
+            throw new Error(`Cannot transfer this filename: ${entry.name}`)
+          }
         }
-      }
+      } catch (error) {
+        // Let Promise.all drain sibling listings before a retry can start.
+        limiter.abort(error)
+        return []
+      } finally { limiter.release() }
       const children = await Promise.all(listing.entries.map(entry =>
         visit(entry, relative ? `${relative}/${entry.name}` : entry.name),
       ))
       return [{ file, relative }, ...children.flat()]
     }
-    try { return await visit(root, "") }
+    try {
+      const manifest = await visit(root, "")
+      limiter.signal.throwIfAborted()
+      return manifest
+    }
     finally { job.stop.signal.removeEventListener("abort", abortLimiter) }
   }
 
@@ -231,31 +250,31 @@ export class FileTransferManager implements FilesApi {
       const limiter = createChunkLimiter()
       const abortLimiter = () => limiter.abort()
       job.stop.signal.addEventListener("abort", abortLimiter, { once: true })
-      let fileError: { error: unknown } | undefined
+      const check = () => this.#check(job)
       try {
         await runBounded(files, FOLDER_FILE_CONCURRENCY, async entry => {
-          const check = () => { this.#check(job); if (fileError) throw fileError.error }
           try {
-            check()
             await copyFileChunks({
               source, destination: receiver, transferId: activeTransferId, file: entry.file, path: entry.relative,
               limiter, check,
               progress: bytes => { job.value.transferredBytes += bytes; sample() },
             })
             check()
-            await receiver.call("finish", { transferId: activeTransferId, path: entry.relative, size: entry.file.size })
+            limiter.signal.throwIfAborted()
+            await receiver.call("finish", { transferId: activeTransferId, path: entry.relative, size: entry.file.size }, undefined, { signal: limiter.signal })
           } catch (error) {
-            fileError ??= { error }
-            limiter.abort()
-            throw error
+            limiter.abort(error)
+            throw limiter.signal.reason
           }
         })
       } finally {
         job.stop.signal.removeEventListener("abort", abortLimiter)
       }
       this.#check(job)
+      job.committing = true
       const committed = await destination.call("commit", { transferId })
       transferId = undefined
+      if (!committed.value.skipped) job.value.destinationPath = committed.value.path
       job.value.state = committed.value.skipped ? "cancelled" : "completed"
     } catch (error) {
       if (job.cancelled || this.#closed) {
@@ -272,6 +291,7 @@ export class FileTransferManager implements FilesApi {
         catch (error) { if (!this.#closed) job.value.error = [job.value.error, `Partial transfer cleanup failed: ${reasonOf(error)}`].filter(Boolean).join("; ") }
       }
       job.abort = undefined
+      job.committing = false
       job.value.bytesPerSecond = 0
       // A terminal failure observed through transfers() also means receiver
       // cleanup has settled, including any cleanup error reported above.

@@ -1,4 +1,5 @@
 import remoteTools from "./remote-tools.json" with { type: "json" }
+import { sessionLifecycleTools } from "./session-lifecycle.ts"
 import { ToolSchema, type Tool } from "@modelcontextprotocol/sdk/types.js"
 
 const id = { type: "string", minLength: 1 }
@@ -64,14 +65,55 @@ const directories = {
   description: "Ordered absolute directory paths; the first directory is the Workspace default.",
 }
 
+const transferFields = {
+  sourcePath: { ...id, description: "Absolute path of the source file or directory." },
+  destinationDirectory: { ...id, description: "Existing absolute directory on the receiving machine." },
+  conflict: { enum: ["ask", "replace", "rename", "skip"], description: "Defaults to ask, which reports a conflict without overwriting anything." },
+}
+
 /** The tool surface is independent of an ACP provider and of daemon implementation details. */
 export const DESKFLEET_TOOLS: (Tool & { method: string })[] = [
-  ...remoteTools.map(({ operation, ...definition }) => ({
-    ...ToolSchema.parse(definition), method: `remoteMcp/${operation}`,
-  })),
+  ...remoteTools.flatMap<Tool & { method: string }>(entry => {
+    if (entry.sessionLifecycle) return sessionLifecycleTools.map(tool => tool.remote)
+    const { operation, localScheduleDescription: _local, ...definition } = entry
+    return [{ ...ToolSchema.parse(definition), method: `remoteMcp/${operation}` }]
+  }),
   { name: "deskfleet_remote_files", method: "remoteMcp/files", description: "List a directory or stat a file or directory on another machine. Omit path when listing to inspect the remote machine's home directory and filesystem roots. Requires read or operate permission.", inputSchema: object({ machineId: id, operation: { enum: ["list", "stat"] }, path: id }, ["machineId"]) },
-  { name: "deskfleet_remote_file_upload", method: "remoteMcp/fileUpload", description: "Upload a local file or directory to a destination directory on another machine. Requires the target's operate permission.", inputSchema: object({ machineId: id, sourcePath: id, destinationDirectory: id, conflict: { enum: ["ask", "replace", "rename", "skip"] } }, ["machineId", "sourcePath", "destinationDirectory"]) },
-  { name: "deskfleet_remote_file_download", method: "remoteMcp/fileDownload", description: "Download a file or directory from another machine into a local destination directory. Requires the target's read or operate permission.", inputSchema: object({ machineId: id, sourcePath: id, destinationDirectory: id, conflict: { enum: ["ask", "replace", "rename", "skip"] } }, ["machineId", "sourcePath", "destinationDirectory"]) },
+  {
+    name: "deskfleet_remote_file_upload", method: "remoteMcp/fileUpload",
+    description: "Upload a local file or directory to another machine. Requires the target's operate permission. Give the receiving Agent the returned destinationPath on success.",
+    inputSchema: object({ machineId: id, ...transferFields }, ["machineId", "sourcePath", "destinationDirectory"]),
+  },
+  {
+    name: "deskfleet_remote_file_download", method: "remoteMcp/fileDownload",
+    description: "Download a file or directory from another machine into a local directory. Requires the target's read or operate permission. Returns destinationPath on success.",
+    inputSchema: object({ machineId: id, ...transferFields }, ["machineId", "sourcePath", "destinationDirectory"]),
+  },
+  {
+    name: "deskfleet_remote_file_copy", method: "remoteMcp/fileCopy",
+    description: "Copy a file or directory between two other machines in this Team via the calling daemon. Requires read or operate on the source and operate on the destination. Give the receiving Agent the returned destinationPath on success.",
+    inputSchema: object({ sourceMachineId: id, destinationMachineId: id, ...transferFields },
+      ["sourceMachineId", "destinationMachineId", "sourcePath", "destinationDirectory"]),
+  },
+  {
+    name: "deskfleet_remote_port_forward", method: "remoteMcp/portForward",
+    description: "Forward a TCP service on another machine's loopback interface to 127.0.0.1 on this Agent's machine. Requires allowPortForwarding and a live user login. Returns id and localPort. Stop when done. Expires with the MCP lease or after at most one hour.",
+    inputSchema: object({
+      machineId: id, targetPort: { type: "integer", minimum: 1, maximum: 65535 },
+      targetHost: { enum: ["127.0.0.1", "::1", "localhost"], default: "127.0.0.1" },
+      localPort: { type: "integer", minimum: 0, maximum: 65535, default: 0, description: "Omit or pass zero for an available local port." },
+    }, ["machineId", "targetPort"]),
+  },
+  {
+    name: "deskfleet_remote_port_forwards", method: "remoteMcp/portForwards",
+    description: "List this Agent's active TCP forwards with IDs, local addresses and remote targets.",
+    inputSchema: object({}),
+  },
+  {
+    name: "deskfleet_remote_port_forward_stop", method: "remoteMcp/portForwardStop",
+    description: "Close this Agent's TCP forward and its connections by id. The target service keeps running.",
+    inputSchema: object({ id: { type: "string", format: "uuid" } }, ["id"]),
+  },
   { name: "deskfleet_context", method: "catalogList", description: "Read this Agent's authorized machine and Workspace context, including available directories and (for machine-scoped or Super Agent Sessions) live system status, active terminals, and workload summary.", inputSchema: object({}) },
   { name: "deskfleet_workspace_create", method: "workspaceCreate", description: "Create a Workspace on this machine from one or more existing absolute directory paths; the first path is the default directory. Available to machine-scoped Sessions.", inputSchema: object({ name: id, directories }, ["name", "directories"]) },
   { name: "deskfleet_workspace_update", method: "workspaceUpdate", description: "Update a Workspace's name and ordered directories on this machine. Available to machine-scoped and Super Agent Sessions.", inputSchema: object({ workspaceId: id, name: id, directories }, ["workspaceId", "name", "directories"]) },
@@ -92,19 +134,27 @@ export const DESKFLEET_TOOLS: (Tool & { method: string })[] = [
     ] } },
   }, ["sessionId", "assignmentRequestId", "elicitationId", "content"]) },
   { name: "deskfleet_session_cancel", method: "_deskfleet/turn/cancel", description: "Cancel an active turn in a Session in this Agent's delegation scope. Omit turnId to cancel the Session's currently active turn.", inputSchema: object({ requestId, sessionId: id, turnId: id }, ["requestId", "sessionId"]) },
-  { name: "deskfleet_session_stop", method: "_deskfleet/session/stop", description: "Stop the running provider process for another Session in this Agent's delegation scope while preserving its history and files.", inputSchema: object({ requestId, sessionId: id }, ["requestId", "sessionId"]) },
-  { name: "deskfleet_session_archive", method: "_deskfleet/session/archive", description: "Archive another Session in this Agent's delegation scope, stopping its provider/terminals and applying host worktree cleanup while preserving history and committed HEAD refs.", inputSchema: object({ requestId, sessionId: id }, ["requestId", "sessionId"]) },
-  { name: "deskfleet_session_restore", method: "_deskfleet/session/restore", description: "Restore an archived Session in this Agent's delegation scope, recreating cleaned worktrees at their saved committed HEADs without starting the provider.", inputSchema: object({ requestId, sessionId: id }, ["requestId", "sessionId"]) },
+  ...sessionLifecycleTools.map(tool => tool.local),
   { name: "deskfleet_session_fork", method: "_deskfleet/session/fork", description: "Fork an idle Session in this Agent's delegation scope into a new Session inheriting its conversation history in a fresh worktree (default) or directory context.", inputSchema: object({ requestId, sessionId: id, context: { enum: ["worktree", "directory"] }, title: id }, ["requestId", "sessionId"]) },
-  { name: "deskfleet_session_delete", method: "_deskfleet/session/delete", description: "Permanently delete another Session and its disposable worktree checkouts in this Agent's delegation scope (never deletes Workspace source directories).", inputSchema: object({ requestId, sessionId: id }, ["requestId", "sessionId"]) },
   { name: "deskfleet_git_branches", method: "_deskfleet/git/branches", description: "List Git branches and default branch metadata for a Workspace on this machine before choosing a baseBranch for a worktree Session.", inputSchema: object({ workspaceId: id }) },
   { name: "deskfleet_git_status", method: "_deskfleet/git/status", description: "Inspect Git repository branch, staged/unstaged/untracked changes, or branch diff summary for a Session in this Agent's delegation scope.", inputSchema: object({ sessionId: id, mode: { enum: ["uncommitted", "base"] }, force: { type: "boolean" } }, ["sessionId"]) },
   { name: "deskfleet_git_diff", method: "_deskfleet/git/diff", description: "Read a file diff from a Session's Git repository on this machine using a repositoryId and path returned by deskfleet_git_status.", inputSchema: object({ sessionId: id, repositoryId: id, path: id, kind: { enum: ["branch", "staged", "unstaged", "untracked"] }, mode: { enum: ["uncommitted", "base"] } }, ["sessionId", "repositoryId", "path", "kind"]) },
-  { name: "deskfleet_schedules", method: "scheduleList", description: "List scheduled tasks and recent runs in this Agent's Workspace.", inputSchema: object({}) },
-  { name: "deskfleet_schedule_create", method: "scheduleCreate", description: "Create a scheduled task in this Agent's Workspace. Use an explicit IANA time zone for daily or weekly times. New runs create a Session; existing targets append a prompt to that Session. Optional yolo auto-approves permission requests on dispatched Sessions.", inputSchema: object({ schedule: object(fields, ["title", "prompt", "enabled", "target", "trigger"]) }, ["schedule"]) },
-  { name: "deskfleet_schedule_update", method: "scheduleUpdate", description: "Update a Workspace scheduled task. Set enabled to false to pause it. Optional yolo controls permission auto-approval for future dispatches.", inputSchema: object({ scheduleId: id, changes: object(fields) }, ["scheduleId", "changes"]) },
-  { name: "deskfleet_schedule_delete", method: "scheduleDelete", description: "Delete a Workspace scheduled task. Existing Sessions and their history remain available.", inputSchema: object({ scheduleId: id }, ["scheduleId"]) },
-  { name: "deskfleet_schedule_run", method: "scheduleRun", description: "Run a Workspace scheduled task now, including a manual task.", inputSchema: object({ scheduleId: id }, ["scheduleId"]) },
+  // Local schedule tools inherit the calling Workspace. Keep the detailed
+  // creation and patch schemas while sharing the relay's envelope and names.
+  ...remoteTools.flatMap(entry => {
+    if (!entry.localScheduleDescription) return []
+    const { machineId: _machine, workspaceId: _workspace, ...properties } = ToolSchema.parse(entry).inputSchema.properties ?? {}
+    const required = entry.inputSchema.required.filter(key => key !== "machineId" && key !== "workspaceId")
+    const localFields = entry.operation === "scheduleCreate"
+      ? { schedule: object(fields, ["title", "prompt", "enabled", "target", "trigger"]) }
+      : entry.operation === "scheduleUpdate" ? { scheduleId: id, changes: object(fields) } : properties
+    return [{
+      name: entry.name.replace("deskfleet_remote_", "deskfleet_"),
+      method: entry.operation === "schedules" ? "scheduleList" : entry.operation,
+      description: entry.localScheduleDescription,
+      inputSchema: { type: "object" as const, properties: localFields, required, additionalProperties: false },
+    }]
+  }),
 ]
 
 /** Restricted reporting entry exposed only to Workers bound to a Super Agent request; never exposed to classic sessions. */

@@ -852,6 +852,15 @@
     "argumentNumber": "引数 {n}",
     "removeArgument": "引数 {n} を削除",
     "url": "サーバー URL",
+    "urlHint": "DeskFleet は Streamable HTTP または SSE を自動検出します。",
+    "detectedProtocol": "検出されたプロトコル: {protocol}",
+    "fixedProtocolHint": "固定プロトコルを使用: {protocol}",
+    "transportHttpAuto": "HTTP（自動）",
+    "advanced": "詳細設定",
+    "httpProtocol": "HTTP プロトコル",
+    "httpProtocolHint": "サーバーで固定プロトコルが必要な場合を除き、自動検出のままにしてください。",
+    "protocolAuto": "自動検出（推奨）",
+    "protocolSse": "SSE（レガシー）",
     "environment": "環境変数",
     "headers": "HTTP ヘッダー",
     "addEntry": "項目を追加",
@@ -1206,13 +1215,15 @@
       "allowSuperAgent": "Super Agent にこのコンピューターの使用を許可",
       "allowSuperAgentDescription": "このコンピューターに登録された各チームの Super Agent が、ワークスペースの作成、Agent セッションの開始、メッセージの送信、会話履歴の読み取り、設定済みの MCP ツールの実行を行えます。",
       "allowRead": "他のマシンの Agent にこのコンピューターの読み取りを許可",
-      "allowReadDescription": "同じチームの Agent が、このコンピューターのワークスペース、Agent セッション、会話履歴を読み取り、MCP ツールを確認できます。",
+      "allowReadDescription": "同じチームの Agent が、このコンピューターのワークスペース、Agent セッション、会話履歴を読み取り、MCP ツールの確認やファイルのダウンロードを行えます。",
       "allowOperate": "他のマシンの Agent にこのコンピューターの操作を許可",
-      "allowOperateDescription": "同じチームの Agent が設定済みの MCP ツールを確認・実行できます。このコンピューターに登録されたすべてのチームに適用されます。会話の読み取りは別の設定で制御されます。",
+      "allowOperateDescription": "同じチームの Agent が、設定済みの MCP ツールの確認・実行やファイルのアップロード・ダウンロードを行えます。このコンピューターに登録されたすべてのチームに適用されます。会話の読み取りは別の設定で制御されます。",
       "allowSessions": "他のマシンの Agent にこのコンピューターでのセッション開始とメッセージ送信を許可",
       "allowSessionsDescription": "同じチームの Agent が、このコンピューターで新しい Agent セッションを作成し、既存のセッションにプロンプトを送信できます。",
       "allowWorkspaces": "他のマシンの Agent にこのコンピューターでのワークスペース作成を許可",
       "allowWorkspacesDescription": "同じチームの Agent が、このコンピューター上の既存ディレクトリを新しいワークスペースとして登録できます。",
+      "allowPortForwarding": "他のマシンの Agent にこのコンピューターのポート転送を許可",
+      "allowPortForwardingDescription": "同じチームの Agent が、このコンピューターのループバックアドレス上の任意の TCP ポートを自分のマシンに転送できます。ログインを必要としないローカルサービスにもアクセスできるようになります。",
       "allowLocalCrossWorkspace": "ワークスペースセッションにローカルワークスペース間の委任を許可",
       "allowLocalCrossWorkspaceDescription": "このコンピューターのワークスペース Agent セッションが、DeskFleet MCP を通じて他のローカルワークスペースを参照し、セッションの作成やメッセージ送信を行えるようにします。マシン単位のセッションは引き続き分離されます。"
     },
@@ -1488,8 +1499,17 @@
         "directory": "各ディレクトリを最新のデフォルトブランチに切り替え"
       },
       "failed": "ワークスペースを準備できませんでした",
+      "timeout": "ワークスペースの準備がタイムアウトしました。ファイルは変更されていません。他の準備処理が進行中の場合は、完了を待ってからもう一度お試しください。",
+      "lookupTimeout": "{remote} のデフォルトブランチの確認中にタイムアウトしました。",
+      "fetchTimeout": "{remote} から最新のコードを取得中にタイムアウトしました。",
+      "timeoutHint": "ワークスペースがあるマシンのネットワーク接続を確認し、Git や SSH の認証画面が表示されていれば、認証を済ませてからもう一度お試しください。",
       "confirmTitle": "変更を破棄して準備しますか？",
       "confirmDescription": "最新のデフォルトブランチに切り替える前に、以下の未コミットの変更を破棄します。未追跡のファイルは保持されます。",
+      "cleanupTitle": "競合するファイルを削除して準備しますか？",
+      "cleanupDescription": "最新のデフォルトブランチに切り替えるため、以下の未追跡ファイルを完全に削除します。追跡中のファイルの変更が一覧にある場合は、その変更も破棄します。その他の未追跡ファイルは保持されます。",
+      "untrackedToDelete": "削除する未追跡ファイル",
+      "trackedToDiscard": "破棄する追跡中のファイルの変更",
+      "deleteAndPrepare": "ファイルを削除して準備",
       "sharedDirectory": "ワークスペースの実際のディレクトリが変更され、同じディレクトリを使う他のセッションにも影響します。破棄した変更は DeskFleet で復元できません。",
       "discard": "変更を破棄して準備"
     },
@@ -2250,7 +2270,8 @@
       "codex": "OpenAI のコーディングエージェント。",
       "claude-code": "Anthropic のコーディングエージェント。",
       "cursor": "Cursor のエージェント CLI。",
-      "grok": "xAI の Grok CLI。",
+      "grok": "xAI の従来の Grok CLI。",
+      "grok-unified": "xAI の統合 Grok Build CLI。",
       "pi": "Pi のコーディングエージェント CLI。",
       "deepseek-harness": "DeepSeek のエージェントハーネス CLI（dsh）。",
       "omp": "Oh My Pi のコーディングエージェント CLI。",
@@ -2460,6 +2481,12 @@
     "downloadResource": "ダウンロード",
     "preview": "プレビュー",
     "viewSource": "ソース",
+    "pdfLoading": "PDF を読み込み中…",
+    "pdfUnavailable": "この PDF を表示できませんでした。",
+    "pdfPasswordRequired": "この PDF にはパスワードが必要です。PDF リーダーで開いてください。",
+    "pdfPreviousPage": "前のページ",
+    "pdfNextPage": "次のページ",
+    "pdfPage": "{total} ページ中 {page} ページ",
     "csvEmpty": "この CSV ファイルは空です。",
     "csvPreviewLimit": "先頭の {rows} 行と {columns} 列を表示しています。",
     "resourceUnavailable": "このリソースは利用できません。対象のマシンに接続して、もう一度お試しください。",
@@ -2476,6 +2503,31 @@
     "showHidden": "隠し項目を表示"
   },
   "welcome": {
+    "tour": {
+      "label": "DeskFleet の機能紹介",
+      "pause": "再生を一時停止",
+      "play": "紹介を再生",
+      "machines": {
+        "title": "マシンをつなぐ",
+        "detail": "Mac、Linux サーバー、Windows PC をひとつのチームにまとめます。"
+      },
+      "agents": {
+        "title": "複数のエージェントで並行作業",
+        "detail": "個別のワークツリーで機能の実装、スタイルの調整、テストの作成を同時に進めます。"
+      },
+      "review": {
+        "title": "変更内容をレビュー",
+        "detail": "セッションで差分を確認し、ターミナルからテストを実行できます。"
+      },
+      "desktop": {
+        "title": "リモートデスクトップで確認",
+        "detail": "Windows PC を操作して、新しいダークモードを試してみましょう。"
+      },
+      "task": "テーマ切替を追加",
+      "chart": "グラフの配色を調整",
+      "test": "ダークモードをテスト",
+      "visitors": "訪問者数"
+    },
     "title": "DeskFleet へようこそ",
     "description": "使い慣れたリポジトリで、最初のエージェントタスクを実行しましょう。まずサインインして、このコンピューターの使い方を選びます。",
     "telemetryConsent": "利用状況とアトリビューションの分析で DeskFleet の改善に協力する",

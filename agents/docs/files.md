@@ -7,6 +7,13 @@ use the same file contracts and transfer queue. The backend authorizes peers and
 relays signaling; file contents travel directly over WebRTC, with TURN fallback.
 File contents are not synchronized into central conversation history.
 
+Machine-hosted Agents also use the transfer manager through
+[built-in MCP tools](scheduled-tasks.md#handing-results-to-another-agent).
+Those endpoints send chunks over the authenticated management route with
+independent host permissions on each machine. The calling daemon coordinates
+remote copies, so file contents pass through it and the backend. A transfer
+returns the actual published path and byte counts to the model.
+
 ## Ownership and access
 
 `FilesService` owns filesystem operations on the executing machine. Its paths
@@ -134,8 +141,13 @@ disk work. The slot count is derived from a fixed 64 MiB file-content budget, so
 larger operations do not increase the in-flight payload limit. This is a payload
 budget; protocol copies and other buffers add to process memory. Only acknowledged
 bytes advance progress. File completion waits for
-all outstanding operations, including when cancellation or an error stops new
-work. Native and browser receivers serialize each upload's mutations; browser
+all outstanding operations. The first failed directory listing or file operation
+stops new work across that folder immediately, even while another read or write
+is pending. On failure or cancellation, the RPC queue drops unsent listings
+and file chunks for that transfer. Frames already started finish on the ordered
+stream so unrelated operations can continue. Retry waits for outstanding
+operations and cleanup to settle.
+Native and browser receivers serialize each upload's mutations; browser
 abort bypasses that queue to interrupt publication and reject pending writes.
 
 The endpoint operations are `list`, `stat`, `resolve`, `openRead`, `read`,
@@ -304,7 +316,7 @@ part of the path. In a Session view, clicking a resource link opens a right-side
 preview tab or mobile preview view. A dialog opens when preview tabs are
 unavailable. The view resolves workspace authorization and file type before
 rendering. The shared previewer handles supported image, audio, video, 3D model,
-CSV, and modern Office files. Directories open in a file browser, while text
+CSV, PDF, and modern Office files. Directories open in a file browser, while text
 files and links with line references open as source. Text previews use the shared Shiki highlighter
 for recognized filenames, with the same light/dark colors as Markdown code blocks.
 Unknown languages, files over 200,000 characters, and highlighting failures retain
@@ -324,6 +336,13 @@ Other authorized files can be opened locally or downloaded from that tab or dial
 UTF-8 CSV previews display a read-only, scrollable table with the first record as
 the column headers. The preview shows up to 200 records and 50 columns and
 indicates when it shows part of the file.
+
+The PDF preview plugin registers with the Preview SDK and lazy-loads PDF.js
+to render one page at a time at the width of the preview.
+Readers can move between pages, and screen readers can access text extracted
+from the current page. Password-protected files prompt the reader to open them
+in an external PDF reader. The worker, character maps, fallback fonts, color
+profiles, and image decoders ship with the client.
 
 Word `.docx`, Excel `.xlsx`, and PowerPoint `.pptx` previews use
 `@silurus/ooxml` to parse the loaded bytes locally with bundled WASM and
@@ -345,7 +364,7 @@ different Team, Machine, or Session. Code examples and escaped markers stay
 literal, and incomplete streamed markers become links only after they close.
 
 Markdown embeds such as `![Clip](./clip.mp4)` use the shared previewer for
-supported image, audio, video, 3D model, CSV, and Office MIME types. The renderer
+supported image, audio, video, 3D model, CSV, PDF, and Office MIME types. The renderer
 fetches files through the same authenticated file endpoint and creates typed Blob URLs, which are
 released when their content or Session context leaves the view. The file client
 assigns media MIME types from filename extensions; playback also requires browser

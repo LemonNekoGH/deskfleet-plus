@@ -8,7 +8,7 @@ export type ToolInvoker = (name: string, args: Record<string, unknown>) => Promi
 
 export function createMcpServer(invoke: ToolInvoker, options: { enableSaReport?: boolean } = {}): Server {
   const available = options.enableSaReport ? [...DESKFLEET_TOOLS, ...DESKFLEET_SA_WORKER_TOOLS] : DESKFLEET_TOOLS
-  const server = new Server({ name: "deskfleet", title: "DeskFleet", version: "0.31.0" }, { capabilities: { tools: {} } })
+  const server = new Server({ name: "deskfleet", title: "DeskFleet", version: "0.32.0" }, { capabilities: { tools: {} } })
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: available.map(({ method: _method, ...tool }) => tool),
   }))
@@ -33,7 +33,8 @@ export function gatewayInvoker(endpoint: string, token: string, request: typeof 
   }
   if (!token) throw new Error("DESKFLEET_MCP_TOKEN is required")
   return async (name, args) => {
-    const timeoutMs = name === "deskfleet_remote_file_upload" || name === "deskfleet_remote_file_download" ? 15 * 60_000 : 60_000
+    const transfer = ["deskfleet_remote_file_upload", "deskfleet_remote_file_download", "deskfleet_remote_file_copy"].includes(name)
+    const timeoutMs = transfer ? 15 * 60_000 : name === "deskfleet_remote_port_forward" ? 130_000 : 60_000
     const result = await apiRequest<{ result?: unknown }>(url.toString(), {
       method: "POST", redirect: "error", timeoutMs, totalTimeoutMs: timeoutMs, idempotent: false,
       headers: { Authorization: `Bearer ${token}` },
