@@ -616,8 +616,12 @@ pub unsafe extern "C" fn deskfleet_coredevice_session_send_input(
     let Some(text) = read_c_str(command_json) else {
         return -1;
     };
-    let Ok(cmd) = serde_json::from_str::<InputCommand>(&text) else {
-        return -1;
+    let cmd = match serde_json::from_str::<InputCommand>(&text) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            eprintln!("[CoreDevice] invalid input command JSON: {err}");
+            return -1;
+        }
     };
     let session = unsafe { &*(handle as *const CoreDeviceSessionHandle) };
     if session.stopped.load(Ordering::Acquire) {

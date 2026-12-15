@@ -20,6 +20,7 @@ use idevice::remote_pairing::{PairableHost, PairableHostInfo, RpPairingFile, RpP
 
 mod coredevice_input;
 mod coredevice_media;
+mod coredevice_mouse;
 mod coredevice_screen;
 mod coredevice_tunnel;
 pub use coredevice_screen::{

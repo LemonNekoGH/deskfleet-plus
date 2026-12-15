@@ -659,6 +659,7 @@ internal final class IosScreenBridgeServer: @unchecked Sendable {
         let sub = IosCoreDeviceSessionManager.InputSubscriber(fd: fd)
         coreDeviceSession.attach(videoSub: nil, inputSub: sub)
         defer {
+            coreDeviceSession.sendInput("{\"t\":\"release\"}")
             coreDeviceSession.release(videoSubId: nil, inputSubId: sub.id)
         }
 
