@@ -201,7 +201,7 @@ class LocalDaemonService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "deskfleet_local_daemon"
-        private const val NOTIFICATION_ID = 47702
+        private const val NOTIFICATION_ID = 47710
         private const val WAKE_LOCK_TAG = "DeskFleetPlus:LocalDaemon"
         private const val ACTION_STOP = "io.github.yet_another_ai.deskfleet.action.STOP_LOCAL_DAEMON"
         private const val ACTION_WIRELESS_ADB_RECONNECT =

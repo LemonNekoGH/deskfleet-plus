@@ -56,6 +56,19 @@ The Web client owns its manager at page/account scope,
 outside the selected machine's Vue/Pinia scope. Leaving that browser page ends
 its transfers. The queue is not persisted or resumed across application restarts.
 
+The desktop transfer mini window is a separate frameless, always-on-top
+Electron `BrowserWindow`, not a component in the main renderer. It loads its
+own `transfer-mini.html` document with a narrow preload and dedicated
+`deskfleet:transfer-mini` IPC channel; it receives no main-renderer bridge,
+filesystem grant, account token, or files API. The main process mirrors the
+hosting main window document's `WindowFiles` snapshots into it and forwards its
+cancel and retry requests to that same manager, so the host document remains
+the single queue owner. Opening it from the **File transfer** panel associates
+it with the requesting window; host navigation, crash, account change, or close
+closes it. Closing or collapsing the mini window leaves transfers running and
+does not create a second queue. Its window position is remembered per device;
+the queue itself is not persisted.
+
 The shared file panel snapshots source and destination locations, including their
 nested targets, into plain objects before enqueueing. Vue reactive proxies cannot
 cross Electron's context bridge or the browser transfer queue's structured clone;
@@ -433,7 +446,7 @@ snapshot policy is introduced.
   binds the wire protocol to authorized peer access.
 - `packages/client/src/files-rpc.ts` and `files-signaling.ts` own common remote
   requests and peer lifetime; `file-transfers.ts` owns queue behavior.
-- `apps/desktop/src/main/files.ts`, `files-controller.ts`, and `files-grants.ts` own
+- `apps/desktop/src/main/core/files.ts`, `files-controller.ts`, and `files-grants.ts` own
   the Electron host, window/account lifetime, and local capability checks, while
   `packages/client/src/browser-files.ts` owns browser directory handles and OPFS.
 - Shared files components and Agent Markdown/resource components live under

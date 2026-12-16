@@ -97,8 +97,8 @@ collection.
 | Path | Process | Bundle |
 | --- | --- | --- |
 | `src/main` | Electron main process | `out/main/index.js` (ESM) |
-| `src/preload` | Sandboxed preload | `out/preload/index.cjs` (CommonJS) |
-| `src/renderer` | Renderer bootstrap | `out/renderer` |
+| `src/preload` | Sandboxed preload scripts | `out/preload/index.cjs` and `out/preload-mini/index.cjs` (CommonJS) |
+| `src/renderer` | Renderer bootstrap and transfer mini document | `out/renderer` |
 | `src/shared` | Code imported by more than one process | Inlined into each bundle |
 | `packages/components` | Shared Vue UI and locale catalogs for desktop and web | Inlined into renderer |
 | `packages/client` | Platform contracts and remote transport | Inlined into host bundles |
@@ -106,7 +106,9 @@ collection.
 | `build` | Packaging input and runtime window and tray images | Selected files in `app.asar` |
 
 Each process has its own Vite configuration (`vite.main.config.ts`,
-`vite.preload.config.ts`, and `vite.renderer.config.ts`).
+`vite.preload.config.ts`, `vite.preload-transfer-mini.config.ts`, and
+`vite.renderer.config.ts`). The transfer mini preload builds separately so its
+sandboxed bundle does not share chunks with the main renderer preload.
 
 ## Interface layout
 
@@ -196,7 +198,7 @@ right shows Git changes for the current Session; its visibility persists per
 device. The macOS traffic lights sit in the sidebar's toolbar row.
 The Windows and Linux controls overlay the window's top-right corner, which the
 rightmost header reserves with `.titlebar-overlay-inset`
-(`src/main/window-chrome.ts`).
+(`src/main/core/window-chrome.ts`).
 
 The tree follows the resource model: machines contain workspaces, and workspaces
 list their Sessions. Each Session exposes its associated Worktree. Each machine has
@@ -378,7 +380,7 @@ The process exits only through:
   `session-end` on Windows);
 - SIGINT or SIGTERM.
 
-`src/main/lifecycle.ts` owns this rule. To exit the process, call its `quit()`
+`src/main/core/lifecycle.ts` owns this rule. To exit the process, call its `quit()`
 rather than `app.quit()`. A second launch shows the existing window instead of
 starting another client.
 
@@ -572,7 +574,7 @@ The Web client uses the same catalogs and resolves browser language preferences.
 Settings → Appearance → Language can override the system language with a saved
 selection; Japanese is listed as **日本語**.
 
-The main process translates with `t()` from `src/main/i18n.ts`. Components use
+The main process translates with `t()` from `src/main/core/i18n.ts`. Components use
 `useI18n()` from vue-i18n, not the global `$t`, which Vapor components do not
 receive. `@intlify/unplugin-vue-i18n` selects vue-i18n's runtime-only build,
 which compiles messages without `eval` under the renderer's CSP. Tests check that
