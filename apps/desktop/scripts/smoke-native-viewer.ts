@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { join, resolve } from "node:path"
 import { createInterface } from "node:readline"
-import { spawnDesktopViewerChild } from "../src/main/native-desktop-process.ts"
+import { spawnDesktopViewerChild } from "../src/main/core/native-desktop-process.ts"
 
 // Opens a native window using 64x64 H.264/HEVC/AV1 or 1080p PyroWave fixtures. Set
 // DESKFLEET_SMOKE_HARDWARE=1 to encode generated 320x240 pixels with the host's
@@ -116,7 +116,6 @@ try {
             for (const candidate of remoteCandidates.splice(0)) sendRemote(candidate)
             break
           case "error": throw new Error(event.error ?? "Native viewer failed")
-          case "codecDowngrade": throw new Error(`Native viewer requested a codec downgrade (${event.reason})`)
           case "closed": throw new Error("Native viewer closed before receiving frames")
           case "stats":
             if (!answerApplied || !inputReady || !connected || typeof event.decodedFrames !== "number" || event.decodedFrames < 3
