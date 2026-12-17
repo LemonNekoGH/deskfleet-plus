@@ -36,8 +36,22 @@ const events: DesktopInputMessage[] = [
   { type: "secureAttention" },
 ]
 
+function resolveReleaseRef(version: Release): string {
+  for (const ref of [releases[version], `v${version}`]) {
+    try {
+      execFileSync("git", ["--no-replace-objects", "cat-file", "-e", `${ref}^{commit}`], {
+        cwd: root, stdio: "ignore", windowsHide: true,
+      })
+      return ref
+    } catch {
+      // Fork repositories squash-merge upstream releases under their own vX.Y.Z tags.
+    }
+  }
+  return releases[version]
+}
+
 function source(version: Release, path: string) {
-  return execFileSync("git", ["--no-replace-objects", "show", `${releases[version]}:${path}`], {
+  return execFileSync("git", ["--no-replace-objects", "show", `${resolveReleaseRef(version)}:${path}`], {
     cwd: root, encoding: "utf8", windowsHide: true,
   })
 }
