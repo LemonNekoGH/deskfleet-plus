@@ -3,7 +3,7 @@ import { dirname, join } from "node:path"
 import type { CentralTransport } from "@deskfleet/client/central-transport"
 import { registrationOwner } from "@deskfleet/client/core/owner"
 import { probeMcpHttpProtocol } from "@deskfleet/mcp/client"
-import type { DesktopCapabilities } from "@deskfleet/protocol/control"
+import type { ActiveDesktopController, DesktopCapabilities } from "@deskfleet/protocol/control"
 import { inferDefaultDeliveryPolicy } from "@deskfleet/protocol/super-agent-follow-up"
 import { createContainer, createNoopLogger, defineKey, dispose, invoke, peek, provide, start, stop, type Container, type Logger, type ProvidedKey } from "injeca"
 import type { AgentProvider } from "../acp/connection.ts"
@@ -20,6 +20,7 @@ import { dispatchMcp } from "../mcp/dispatch.ts"
 import { RemoteMcp } from "../mcp/remote.ts"
 import { SessionResultDelivery } from "../mcp/results.ts"
 import { McpServers } from "../mcp/servers.ts"
+import { McpServerInspector } from "../mcp/status.ts"
 import { AgentProviders } from "../providers/providers.ts"
 import { ProviderSetup } from "../providers/setup.ts"
 import { ProviderUpdates } from "../providers/updates.ts"
@@ -50,6 +51,7 @@ export interface MachineOptions {
   peerUpdates?: (current: ProviderUpdates) => Iterable<ProviderUpdates>
   centralTransport?: CentralTransport
   parentContainer?: Container
+  onDesktopControllersChanged?: (controllers: ActiveDesktopController[]) => void
   logger?: Logger
 }
 
@@ -332,8 +334,17 @@ export function createMachineContainer(
     },
   })
 
+  const mcpStatus = provide(runtimeContainer, "machine:mcp-status", {
+    dependsOn: { dir, mcpServers },
+    build({ dependsOn, on }) {
+      const value = remember("machine:mcp-status", new McpServerInspector(dependsOn.mcpServers, dependsOn.dir))
+      on("stop", () => value.close())
+      return value
+    },
+  })
+
   const operations = provide(runtimeContainer, operationsKey, {
-    dependsOn: { agents, catalog, providers, terminals, setup, providerUpdates, schedules, mcpServers },
+    dependsOn: { agents, catalog, providers, terminals, setup, providerUpdates, schedules, mcpServers, mcpStatus },
     build: ({ dependsOn }) => remember(operationsKey.key, new MachineOperations({ ...dependsOn, capabilities: options.capabilities })),
   })
 
@@ -404,6 +415,7 @@ export function createMachineContainer(
       const value = remember(centralKey.key, new CentralClient(
         dependsOn.dir, dependsOn.operations, options.peers, undefined, dependsOn.remoteMcp,
         options.centralTransport, dependsOn.frontDesk.handle.bind(dependsOn.frontDesk), dependsOn.frontDesk.subscribeFeedback.bind(dependsOn.frontDesk),
+        { onDesktopControllersChanged: options.onDesktopControllersChanged },
       ))
       dependsOn.centralFinalizer.attach(value)
       on("stop", registerStop(value, () => value.stop()))
@@ -487,7 +499,7 @@ export function createMachineContainer(
     directory,
     storageContainer,
     runtimeContainer,
-    units: { terminals, setup, coordinator, quotas, mcp, agents, schedules, providerUpdates, operations, remoteMcp, followUp, frontDesk, central, resultsDelivery, cleanup },
+    units: { terminals, setup, coordinator, quotas, mcp, mcpStatus, agents, schedules, providerUpdates, operations, remoteMcp, followUp, frontDesk, central, resultsDelivery, cleanup },
     get catalog() { return read(storageContainer, catalog) },
     get providers() { return read(storageContainer, providers) },
     get mcpServers() { return read(storageContainer, mcpServers) },

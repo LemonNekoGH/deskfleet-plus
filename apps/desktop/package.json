@@ -2,7 +2,7 @@
   "name": "@deskfleet/desktop",
   "productName": "deskfleet",
   "desktopName": "io.github.yet_another_ai.deskfleet.desktop",
-  "version": "0.34.0",
+  "version": "0.34.1",
   "description": "Manage a team's AI agents and working environments across machines.",
   "private": true,
   "type": "module",
@@ -10,7 +10,7 @@
   "main": "./out/main/index.js",
   "scripts": {
     "dev": "node scripts/dev.ts",
-    "build": "node scripts/stage-auv.ts && node scripts/prepare-dsh.ts && vite build --config vite.main.config.ts && vite build --config vite.preload.config.ts && vite build --config vite.preload-transfer-mini.config.ts && vite build --config vite.renderer.config.ts",
+    "build": "node scripts/stage-auv.ts && node scripts/prepare-dsh.ts && vite build --config vite.main.config.ts && vite build --config vite.preload.config.ts && vite build --config vite.preload-transfer-mini.config.ts && vite build --config vite.preload-remote-control-mini.config.ts && vite build --config vite.renderer.config.ts",
     "typecheck": "vue-tsc --noEmit",
     "test": "vitest run",
     "icons": "node scripts/generate-icons.ts",

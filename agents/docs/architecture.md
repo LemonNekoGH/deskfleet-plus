@@ -1577,7 +1577,10 @@ The [Mux engine](../../packages/client/src/mux/connection.ts) supplies independe
 logical streams with bounded queues, receive credits (128 KiB for Agent and
 terminal streams; 8 MiB with coalesced credit updates for `files` streams), and fair scheduling within
 each lane. Frames are at most 16 KiB, including their header. Per-stream message
-sequences preserve order across lanes. A terminal attachment retains its existing
+sequences preserve order across lanes. For [conversation recovery](agent-sessions.md#remote-history-display),
+the viewer can open a second logical Agent stream for history backfill. It shares
+the physical Agent lane, has its own credits, and never subscribes to live events.
+A terminal attachment retains its existing
 `replayEnd` acknowledgement barrier before switching from bulk replay to live
 output; ready and subsequent output use the terminal lane. Multiple embedded
 views retain separate replay and consumption state without extra physical peers.
@@ -2042,7 +2045,7 @@ provider adapters, and `packages/mcp` for the independent Agent tool server.
 `@deskfleet/protocol` is the only home for TypeScript wire contracts: daemon IPC
 and WebRTC channel messages, Agent adapter contracts, and the pure validators
 both ends share. It is a platform-neutral leaf. It depends only on the ACP SDK,
-pathe and zod, imports no `node:` module or workspace package, and is type-checked
+the Protobuf runtime, pathe and zod, imports no `node:` module or workspace package, and is type-checked
 without Node globals. Validation that needs the local host, such as absolute
 executable paths or local IPC framing, stays with the daemon. TypeScript central
 control types are generated from the Rust protocol crate into
@@ -2099,6 +2102,11 @@ top-level fields on `DeskfleetDesktopApi`, procedural `install*` and
 `PROTOCOL_VERSION` stays at `1` until the first freeze is explicitly declared.
 Contracts evolve in place, including incompatible changes. Do not add version
 bump tasks or compatibility layers for earlier provisional shapes.
+
+[Desktop input](media.md#desktop-input-compatibility) is a scoped exception.
+Viewers and daemons upgrade independently. Both released JSON profiles remain
+supported alongside the negotiated Protobuf profile until a maintainer
+explicitly designates a removal release. There is no automatic sunset.
 
 Executable control-plane models live in the repository-root `specs/` directory.
 [Control-plane verification](control-plane-verification.md) owns their toolchain,
