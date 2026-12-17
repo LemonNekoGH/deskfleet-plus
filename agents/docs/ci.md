@@ -23,9 +23,9 @@ DEB/RPM validation also runs after packaging builds in `ci.yml`.
   summary as they finish, so the first failure is visible while the other
   platforms continue. Cancellation and hard timeouts may prevent this final step.
   Both pull requests and pushes to `main` apply path-based classification so
-  unchanged desktop packaging, Nix server, Super Agent, Android, iOS,
-  cross-platform, or backend suites are skipped; daily scheduled runs and manual
-  dispatches always run the full matrix and all packaging suites. Draft
+  unchanged desktop packaging, Nix server, Super Agent, Android, iOS, HarmonyOS
+  NEXT (`ohos`), cross-platform, or backend suites are skipped; daily scheduled
+  runs and manual dispatches always run the full matrix and all packaging suites. Draft
   pull requests run static checks only, automatically triggering the full runtime
   test suite upon `ready_for_review`. Configure `Gate` under the `CI` workflow as
   the required status check in repository branch protection. Successful push and
@@ -41,11 +41,16 @@ DEB/RPM validation also runs after packaging builds in `ci.yml`.
   `main`, `Prune caches` removes retired and superseded entries as
   described under [Toolchains and caches](#toolchains-and-caches).
 - `.github/workflows/test.yml` runs a staged test pipeline. `Preflight` runs
-  the checks that need no Rust compilation on Linux with `mise run ci:preflight`:
+  fast Linux checks with `mise run ci:preflight` including
   rustfmt, cargo-shear, script tests, the Rust skills harness check, the pnpm
   patch/Renovate contract check, the workspace package boundary check, the
   `injeca` architecture ratchet (`check:architecture-ratchet`), the Quint
-  simulator (`spec:test`), and the Web and website type checks. Platform
+  simulator (`spec:test`), and the Web and website type checks.
+  It also runs `mise run check:desktop-input` in a full checkout. This builds
+  the Protobuf generator and a small isolated Rust probe, compares the generated
+  bindings and shared byte fixtures, and replays pinned 0.33 and 0.34 release
+  sources against the current viewer and daemon. Buf checks the schema against
+  the base commit and latest release containing a schema. Platform
   tests and backend integration jobs wait for it (`needs: preflight`), providing
   fast-fail feedback before running on expensive runners. `Static checks` runs
   beside them with `mise run ci:check:static`: Clippy, the type checks that need
@@ -57,12 +62,13 @@ DEB/RPM validation also runs after packaging builds in `ci.yml`.
   `apps/daemon/`, `*.rs`, root build configs, workflows, scripts, or patches),
   running Linux x64 only for frontend-only changes; backend integration tests
   run only when backend, server, database, or shared protocol files are touched
-  (`apps/server/`, `crates/`, `compose.yaml`, etc.); Android and iOS test/build
-  jobs run independently only when their respective mobile, Capacitor bridge,
-  native viewer, or shared manifest/lockfile paths change. Edits limited to
-  native app sources or resources such as Swift, Kotlin, or Android resource XML
-  keep Linux and the corresponding mobile checks but skip desktop Windows and
-  macOS. Project files and the shared bridge retain desktop coverage.
+  (`apps/server/`, `crates/`, `compose.yaml`, etc.); Android, iOS, and HarmonyOS
+  NEXT (`ohos`) test/build jobs run independently only when their respective
+  mobile, Capacitor bridge, native viewer, or shared manifest/lockfile paths
+  change. Edits limited to native app sources or resources such as Swift,
+  Kotlin, ArkTS (`.ets`), or mobile resource XML/JSON keep Linux and the
+  corresponding mobile checks but skip desktop Windows and macOS. Project files
+  and the shared bridge retain desktop coverage.
   `specs_only` changes
   run preflight only. Daily scheduled runs and manual dispatches always run the
   full matrix and all integration suites. Once Preflight passes, active platform
@@ -108,9 +114,10 @@ DEB/RPM validation also runs after packaging builds in `ci.yml`.
   native runner's triple.
   Smoke builds (PRs and pushes to `main`) run Linux x64 desktop/server
   packaging (`run_package`), Linux Nix Super Agent image steps
-  (`run_super_agent`), Android (`run_android`), and iOS (`run_ios`) only when
-  their respective paths change. Daily scheduled, manual, and tagged release
-  runs enable every job and use the full platform matrix.
+  (`run_super_agent`), Android (`run_android`), iOS (`run_ios`), and HarmonyOS
+  NEXT (`run_ohos`) only when their respective paths change. Daily scheduled,
+  manual, and tagged release runs enable every job and use the full platform
+  matrix.
   Smoke builds package only the Linux `tar.gz` desktop payload with store
   compression (`-c.compression=store`) and fast gzip `.deb`/`.rpm` payloads
   (`--compression fast`); the full matrix keeps every configured target, default
@@ -178,6 +185,14 @@ DEB/RPM validation also runs after packaging builds in `ci.yml`.
   Cargo caches for the Test and Build workflows. Native desktop jobs also set up
   the macOS Metal compiler, Linux viewer libraries, or Windows LLVM libclang.
   It writes a cache restore summary for each job.
+- `.github/actions/setup-ohos-sdk/action.yml` downloads and SHA-256-verifies the
+  pinned HarmonyOS NEXT Command Line Tools (`26.0.1.450`, including `hvigorw`,
+  `ohpm`, and the OpenHarmony `aarch64-unknown-linux-ohos` NDK) on Linux runners
+  without consuming the repository's GitHub Actions cache budget. `Tests (OHOS)`
+  compiles the debug viewer library, checks ELF `DT_NEEDED` and `DT_INIT_ARRAY`
+  invariants, runs `cargo clippy --target aarch64-unknown-linux-ohos`, and
+  verifies the Debug HAP build with Hvigor; `Build (ohos-arm64)` compiles the
+  release viewer library and uploads the Release HAP as `deskfleet-ohos`.
 
 The build matrix covers Linux x64/arm64, macOS arm64/x64, and Windows x64. The
 Apple Silicon builds and platform tests use the Xcode 27 SDKs on the

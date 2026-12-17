@@ -11,7 +11,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { encodeFileFrame, FileFrameDecoder } from "@deskfleet/protocol/files-wire"
-import { desktopErrorReason, encoderFailure } from "@deskfleet/protocol/control"
+import { desktopErrorReason, encoderFailure, type ActiveDesktopController } from "@deskfleet/protocol/control"
+import { encodeDesktopInput, offerDesktopInput, selectDesktopInput } from "@deskfleet/protocol/desktop-input"
 
 const sdp = "v=0\r\na=fingerprint:sha-256 AA:BB:CC\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:0\r\na=ice-ufrag:test\r\n"
 const identity = { originId: "origin", machineId: "1" }
@@ -33,6 +34,7 @@ function fixture(closeGate?: Promise<void>, closeError?: Error, desktopErrorDrai
   const packets: Buffer[] = []
   const input: string[] = [], starts: unknown[] = [], signals: unknown[] = []
   const negotiation: string[] = [], forwardingDeadlines: number[] = []
+  const controllers: ActiveDesktopController[][] = []
   const gitListeners = new Set<(error?: string) => void>()
   let waiting: ((event: PeerEvent | null) => void) | undefined
   let inputEpoch = 0, clipboardSequence = 0
@@ -51,6 +53,9 @@ function fixture(closeGate?: Promise<void>, closeError?: Error, desktopErrorDrai
     stopDesktop: async () => { stopDesktopCalls++ },
     enablePortForwarding: async (expiresAt: number) => { negotiation.push("ports"); forwardingDeadlines.push(expiresAt) },
     sendDesktopInput: async (text: string) => { input.push(text) },
+    selectDesktopInputChannels: () => {},
+    setDesktopAudio: async () => {},
+    setDesktopControl: async () => {},
     sendText: async (_label: string, text: string) => { sent.push(text) },
     sendData: async (_label: string, data: Buffer) => { sent.push(data.toString()); packets.push(data) },
     nextEvent: async () => events.shift() ?? (closed ? null : new Promise<PeerEvent | null>(resolve => { waiting = resolve })),
@@ -73,6 +78,7 @@ function fixture(closeGate?: Promise<void>, closeError?: Error, desktopErrorDrai
       },
     },
     agents, terminals: {} as TerminalSessions, identity, signal: (_id, event) => { signals.push(event) }, now: () => now,
+    onDesktopControllersChanged: value => { controllers.push(value) },
     ...(desktopErrorDrainMs === undefined ? {} : { desktopErrorDrainMs }),
   })
   peers.bind(credentials)
@@ -80,8 +86,45 @@ function fixture(closeGate?: Promise<void>, closeError?: Error, desktopErrorDrai
     push({ kind: "data", label: "deskfleet-acp", data: Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n") })
     for (let tries = 0; tries < 100 && !sent.some(value => value.includes(`"id":${id},`)); tries++) await delay(1)
   }
-  return { peers, native, calls, sent, packets, rpc, push, input, starts, signals, negotiation, forwardingDeadlines, gitListeners, closeStarted, closeCalls: () => closeCalls, stopDesktopCalls: () => stopDesktopCalls, advance: (ms: number) => { now += ms }, expired: () => { now += 86_400_001 }, closed: () => closed }
+  return { peers, native, calls, sent, packets, rpc, push, input, starts, signals, negotiation, forwardingDeadlines, controllers, gitListeners, closeStarted, closeCalls: () => closeCalls, stopDesktopCalls: () => stopDesktopCalls, advance: (ms: number) => { now += ms }, expired: () => { now += 86_400_001 }, closed: () => closed }
 }
+
+test("the desktop answer pins binary input and rejects attempts to switch encoding mid-session", async context => {
+  const f = fixture(); context.after(() => f.peers.closeAll())
+  const authorization: PeerAuthorization = { ...grant(), purpose: "desktop", actions: ["desktop:stream", "desktop:control"] }
+  const answer = await f.peers.offer({ peerId: "peer", sdp: offerDesktopInput(sdp), authorization, iceServers: [] })
+  assert.equal(await selectDesktopInput(answer.sdp, async () => assert.fail("unexpected version lookup")), "protobuf-v1")
+  await f.peers.start("peer", { displayId: 1, control: true })
+  const event = { type: "key", code: "KeyA", pressed: true, repeat: false } as const
+  f.push({ kind: "dataChannelOpen", label: "deskfleet-input" })
+  f.push({ kind: "data", label: "deskfleet-input", isString: false,
+    data: Buffer.from(encodeDesktopInput({ type: "input", epoch: 1, event })) })
+  for (let tries = 0; tries < 100 && !f.input.length; tries++) await delay(1)
+  assert.deepEqual(f.input.map(text => JSON.parse(text)), [event])
+  f.push({ kind: "data", label: "deskfleet-input", isString: true, data: Buffer.from(JSON.stringify(event)) })
+  await f.closeStarted
+  assert.match(JSON.stringify(f.signals), /Expected binary desktop input/)
+  assert.equal(f.input.length, 1)
+})
+
+test("disjoint profiles allow video but never start a native control worker", async context => {
+  const f = fixture(); context.after(() => f.peers.closeAll())
+  const authorization: PeerAuthorization = { ...grant(), purpose: "desktop", actions: ["desktop:stream", "desktop:control"] }
+  const offer = offerDesktopInput(sdp).replace("protobuf-v1 json-split json-single", "future")
+  const negotiating = f.peers.offer({ peerId: "peer", sdp: offer, authorization, iceServers: [] })
+  await assert.rejects(f.peers.start("peer", { displayId: 1, control: true }), /negotiation is not complete/)
+  const answer = await negotiating
+  assert.match(answer.sdp, /a=deskfleet-input:none/)
+  await assert.rejects(f.peers.start("peer", { displayId: 1, control: true }), /No compatible/)
+  assert.equal(f.starts.length, 0)
+  await f.peers.start("peer", { displayId: 1, control: false })
+  f.native.setDesktopControl = async () => assert.fail("unexpected native control")
+  f.push({ kind: "data", label: "deskfleet-input", isString: true,
+    data: Buffer.from(JSON.stringify({ type: "configure", requestId: 1, audio: false, control: true })) })
+  for (let tries = 0; tries < 100 && !f.sent.length; tries++) await delay(1)
+  assert.match(f.sent[0]!, /No compatible/)
+  assert.equal(f.closed(), false)
+})
 
 test("unclaimed local peers are capped and a closed claim retains replay protection", async context => {
   const f = fixture(); context.after(() => f.peers.closeAll())
@@ -767,3 +810,38 @@ for (const ending of ["expiry", "revoke", "reconcile", "shutdown"] as const) {
     assert.equal(f.closeCalls(), 0)
   })
 }
+
+test("active desktop controllers follow input control through configure and close", async context => {
+  const desktopGrant = (id: string, userId: string): PeerAuthorization => ({
+    ...grant(), peerId: id, purpose: "desktop", actions: ["desktop:stream", "desktop:control"],
+    actor: { kind: "user", userId, deviceId: `device-${userId}` },
+  })
+  const viewer = fixture(); context.after(() => viewer.peers.closeAll())
+  const viewerGrant = desktopGrant("viewer", "alice")
+  await viewer.peers.offer({ peerId: "viewer", sdp, authorization: viewerGrant, iceServers: [] })
+  await viewer.peers.start("viewer", { displayId: 1, control: false })
+  assert.deepEqual(viewer.peers.activeDesktopControllers(), [])
+  assert.equal(viewer.controllers.length, 0)
+
+  const f = fixture(); context.after(() => f.peers.closeAll())
+  const controller = desktopGrant("controller", "bob")
+  await f.peers.offer({ peerId: "controller", sdp, authorization: controller, iceServers: [] })
+  await f.peers.start("controller", { displayId: 1, control: true })
+  assert.deepEqual(f.peers.activeDesktopControllers(), [{
+    peerId: "controller", teamId: "team", userId: "bob", deviceId: "device-bob", expiresAt: controller.expiresAt,
+  }])
+  assert.deepEqual(f.controllers.at(-1), f.peers.activeDesktopControllers())
+
+  const configure = async (control: boolean) => {
+    f.push({ kind: "data", label: "deskfleet-input", data: Buffer.from(JSON.stringify({ type: "configure", requestId: 1, audio: false, control })), isString: true })
+    for (let tries = 0; tries < 100 && !f.sent.some(value => value.includes('"type":"configured"')); tries++) await delay(1)
+    f.sent.length = 0
+  }
+  await configure(false)
+  assert.deepEqual(f.peers.activeDesktopControllers(), [])
+  await configure(true)
+  assert.equal(f.peers.activeDesktopControllers().length, 1)
+  await f.peers.close("controller")
+  assert.deepEqual(f.peers.activeDesktopControllers(), [])
+  assert.equal(f.controllers.at(-1)?.length, 0)
+})

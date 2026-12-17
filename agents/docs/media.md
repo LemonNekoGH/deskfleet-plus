@@ -886,8 +886,12 @@ full screen; everything else lives in the dropdowns, and at most one is open:
 - **Monitor** owns stream health. Its trigger shows a quality dot and frame rate;
   the panel shows received bitrate with a 30-second history, frame rate, packet
   loss, jitter, resolution, codec, lost packets, skipped frames, and keyframe
-  requests. The receive loop measures these from RTP packets and decoder totals
-  once per second. Quality is *Poor* at ≥5% loss or ≥60 ms jitter, *Fair* at
+  requests. Frame rate counts new images submitted by the viewer each second,
+  excluding redraws. Skipped frames include both coalesced decoder output and
+  evicted candidates for the current peer. The debug sample separates these
+  counts and reports decoded and submitted FPS, the longest completed submission
+  interval in the sample, and time since the last submission. A long interval
+  can also mean the source was idle. Quality is *Poor* at ≥5% loss or ≥60 ms jitter, *Fair* at
   ≥1% or ≥25 ms, and *Good* otherwise. Live statistics and zoom re-render only
   the values that show them, so an open display menu survives each sample.
 
@@ -1076,8 +1080,18 @@ sender before depacketization. Native standard-codec viewers use the ICE
 round trip plus four times measured jitter and 20 ms, clamped to 20–500 ms.
 The wait grows immediately and falls by at most 10 ms per second. Each hole
 is timed from its earliest queued evidence, so a burst of independent losses
-does not accumulate a separate full wait per gap. Complete pictures can drain
-immediately. The viewer gives the initial keyframe at least 700 ms from the
+does not accumulate a separate full wait per gap.
+
+On Windows, Apple platforms, Android and HarmonyOS, an independent picture
+can end that wait early. The RTP assembler requires a preceding marker with a
+different timestamp, contiguous packets through the new marker and successful
+depacketization in isolation. H.264 IDRs and HEVC IRAPs must include their own
+parameter sets. AV1 requires a sequence header and a shown key frame in a
+complete frame OBU. Ambiguous starts, missing fragments and dependent pictures
+retain the repair window. On a verified restart, only packets before that
+boundary are retired. Linux desktop uses GStreamer's jitter buffer instead.
+
+The viewer gives the initial keyframe at least 700 ms from the
 first packet. It suppresses requests superseded by decoding progress and
 backs off repeated PLIs from a minimum 250 ms to at most two seconds.
 Media Foundation output is polled while idle, without EOS flushing or a PTS
@@ -1128,6 +1142,14 @@ An empty queue leaves the existing image on screen; startup never waits to fill
 the queue. There is no PTS playback scheduler, predictive vsync timer, or
 three-frame prefill.
 
+After a repair, the same native assembler can release several dependent
+pictures between refreshes. The platform decoders still decode each reference.
+When a candidate is waiting for the renderer and another contiguous picture is
+already buffered through its marker, they can omit the intermediate pixel copy
+and conversion. An empty queue or a missing successor keeps the output,
+including the last picture before an idle period. This follows renderer
+consumption without sleeping in the receive path or delaying fresh arrivals.
+
 The NSH/GPUI viewer selects at most one candidate for a GPUI render, and requests
 another frame while candidates remain. GPUI schedules video and control
 updates. Its `presentationMode` is `gpui`. `submittedFrames` counts frames
@@ -1145,7 +1167,8 @@ runs a main-run-loop `CADisplayLink` with a 60–120 Hz `CAFrameRateRange` while
 a visible foreground session is connecting, starting, or connected, pausing it
 when idle or backgrounded and invalidating it when closed.
 
-Status distinguishes decoded, submitted, and candidate-drop counts.
+Status includes coalesced outputs in `decodedFrames`, reports them separately
+as `coalescedFrames`, and counts only queue evictions in `droppedFrames`.
 The ready-to-submit measurement starts after decoding and excludes transport,
 decoder delay, and scanout. These measurements do not establish end-to-end
 latency by themselves.
@@ -1339,15 +1362,50 @@ reports an error without closing the video connection. Native settings requests
 are serialized on the same channel, and input stays gated by the acknowledged
 remote control state.
 
-The viewer uses three DataChannels: reliable, ordered `deskfleet-input` for
+#### Desktop input compatibility
+
+Viewer and daemon agree on one input profile per desktop peer. The viewer
+adds a session-level `a=deskfleet-input:protobuf-v1 json-split json-single`
+attribute to the SDP offer. The daemon answers with the preferred mutual
+profile. An explicit `none` permits viewing and audio settings but blocks
+control, including later attempts to enable it. A profile grants no permissions.
+The daemon still checks the stream and control grants before injection.
+
+| Profile | Viewer events | Host clipboard | Focus and reset notifications |
+| --- | --- | --- | --- |
+| `protobuf-v1` | Binary Protobuf on three channels | `deskfleet-clipboard` | Enabled |
+| `json-split` (0.34) | JSON with epochs on three channels | `deskfleet-clipboard` | Enabled |
+| `json-single` (0.33) | Bare JSON on ordered `deskfleet-input` | `deskfleet-input` | Suppressed |
+
+Settings and host replies are JSON in every profile. Both released daemons
+return the same `ready` message and omit the SDP attribute. Only in that case
+does a viewer consult the selected machine's `systemStatus.daemonVersion`.
+Unknown versions cannot enable control. A missing offer attribute identifies
+a pre-negotiation viewer. The daemon waits for a split channel or the first
+input event to pin reply routing. Until then it defers clipboard and focus
+polling. A pre-enable release from an authorized old viewer advances the
+ordered fence without injecting anything. A reconnect keeps the selection.
+Never replay an action to discover support or change profiles after errors.
+
+Keep both JSON profiles until explicit removal in a designated release.
+The schema lives in [input.proto](../../proto/deskfleet/desktop/v1/input.proto).
+Run `mise run protocol:input:generate` after schema changes and
+`mise run check:desktop-input` in a full checkout. New channels, sequencing
+rules or required event variants need mutual support before use, even when
+Buf accepts the field changes.
+
+Both split profiles use reliable, ordered `deskfleet-input` for
 buttons, keys, wheel, release and settings; unordered `deskfleet-pointer` with no
 retransmission for pointer movement; and reliable, ordered `deskfleet-clipboard`
-for clipboard transfers. A sender sends pending movement and clipboard updates
-when the corresponding channel's buffer is empty. Reliable input
-has a 64 KiB buffered-send budget and fails the peer on overflow. Movement cannot
-fill this queue or queue ahead of clipboard transfer. The channels still share
-the SCTP association and available network bandwidth; separate queues do not
-reserve capacity for input during packet loss or clipboard fragmentation.
+for clipboard transfers. The native SCTP send counter includes unacknowledged
+data. Waiting for it to reach zero between moves can stall a drag until the
+delayed acknowledgement arrives. Native viewers therefore allow about eight
+typical positions in flight (208 bytes of Protobuf or 768 bytes of JSON), try
+at most once every 8 ms and keep only the newest unsent position. Clipboard
+updates still wait for an empty clipboard buffer. Browser viewers wait for
+the corresponding browser buffer to drain before sending either update.
+Reliable input has a separate 64 KiB buffered-send budget and fails the peer
+on overflow. The channels share the SCTP association and network bandwidth.
 
 Every reliable action advances an input epoch. Movement carries that epoch and
 a monotonically increasing sequence; the host retains at most one future position,
@@ -1377,7 +1435,7 @@ the Windows helper continues serving subsequent input requests. Invalid channel
 framing, expired or revoked grants, and WebRTC transport failures still close the peer.
 `clipboard` carries plain-text UTF-8 payloads
 from 1 through 32,768 bytes (`MAX_CLIPBOARD_BYTES`) in both directions on
-`deskfleet-clipboard` while control is active, deduplicating echoes so remote writes
+the profile's clipboard channel while control is active, deduplicating echoes so remote writes
 do not loop back. Both the embedded browser viewer and the native GPUI desktop
 window expose a **Clipboard sharing** setting (enabled by default) and sync on
 window focus and paste gestures. Android and iOS viewers expose the same setting
@@ -1485,7 +1543,14 @@ dedicated input thread; napi only forwards bounded messages asynchronously.
 Loading the addon and viewing a desktop do not initialize input. One controller
 per daemon process is allowed; additional peers may continue viewing.
 
-The daemon starts input for the capture's selected display and sends `ready` only
+While input forwarding is enabled, the local daemon reports the active
+controller's peer, Team, user, device, and grant-expiry identifiers over its
+authenticated local control socket. The Electron host opens a small frameless,
+always-on-top, non-focusable BrowserWindow that shows the controller's
+Team-member name (resolved by the signed-in account with a generic fallback) and
+closes it when control is disabled or the peer ends. The indicator has its own
+sandboxed preload and never exposes input or account authority. The daemon starts
+input for the capture's selected display and sends `ready` only
 after startup and DataChannel opening. If capture or input enablement fails, start
 waits for peer cleanup before reporting the failure. Cleanup diagnostics preserve
 the original encoder failure classification so codec fallback remains available.
@@ -1624,7 +1689,19 @@ queue space. The matrix covers 12 Mb/s at 40 ms RTT and 0.1% loss, 5 and
 and 2%, and a 12→2→12 Mb/s step at 5 and 15 seconds with 80 ms and 0.5%.
 The separate step case adds independent ±10 ms packet jitter.
 
-Each JSON record measures a real loopback WebRTC connection carrying
+To measure pointer delivery at 60 Hz over a 512 kb/s link with 100 ms RTT, run
+
+```sh
+mise exec -- cargo test --locked -p deskfleet-native --lib pointer_window -- --include-ignored --nocapture --test-threads=1
+```
+
+The isolated case sends binary position samples without other application
+traffic that could trigger an early SCTP acknowledgement. The mixed case adds
+synthetic video, audio and reliable actions to JSON movement, with ±5 ms jitter
+and 1% loss. The pointer report measures the age of new samples and gaps between
+them at the host DataChannel, before OS input injection.
+
+Each mixed-load JSON record measures a real loopback WebRTC connection carrying
 synthetic video and audio plus timed reliable input. Complete access units
 count all RTP fragments after connection setup. They do not establish
 successful decoding or presentation. The input p95 ends at host message

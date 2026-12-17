@@ -877,6 +877,12 @@ export function createStorybookCentral(): CentralApi & SiteAdministrationApi {
         return created as T
       }
       if (method === "mcpServerRemove") return null as T
+      if (method === "mcpServerStatus") {
+        const serverId = (params as { serverId: string }).serverId
+        const server = mcpServers.find(value => value.id === serverId)
+        if (!server?.enabled) return { status: "disconnected", tools: [] } as T
+        return { status: "connected", tools: [{ name: "read_file", description: "Read a file" }, { name: "search", description: "Search files" }] } as T
+      }
       if (method === "scheduleList") return structuredClone(schedules) as T
       if (method === "scheduleCreate") {
         const input = (params as { schedule: ScheduleInput }).schedule
@@ -1162,6 +1168,7 @@ export function createStorybookDesktopApi(): DeskfleetDesktopApi {
     },
     desktop: {
       target: async () => ({ id: "machine-1", name: "MacBook Pro (Studio)", online: true, desktop: true }),
+      daemonVersion: async () => "0.34.0",
       capabilities: async () => ({
         displays: [
           { id: 1, width: 1728, height: 1117, refreshRateHz: 120, codecs: ["h264", "av1"] },

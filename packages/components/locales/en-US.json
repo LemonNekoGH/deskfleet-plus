@@ -840,6 +840,13 @@
     "title": "MCP Servers",
     "machines": "MCP server machines",
     "servers": "Servers",
+    "status": {
+      "loading": "Checking…",
+      "connected": "Connected",
+      "disconnected": "Disconnected"
+    },
+    "availableTools": "Available tools",
+    "noTools": "No tools reported.",
     "empty": "Add an MCP server to make its tools available to your agents.",
     "add": "Add MCP server",
     "edit": "Edit MCP server",
@@ -1638,7 +1645,14 @@
     "filesUnavailable": "File transfer is unavailable for this machine.",
     "moduleLoadFailed": "Could not load this view. Check your connection or reload the page.",
     "retryModuleLoad": "Try again",
-    "reloadPage": "Reload page"
+    "reloadPage": "Reload page",
+    "mini": {
+      "label": "Remote control indicator",
+      "title": "Remote control active",
+      "controlling": "Controlling this computer",
+      "unknown": "Someone",
+      "unavailable": "Remote control status is unavailable"
+    }
   },
   "ports": {
     "title": "Port forwarding",

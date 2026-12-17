@@ -12,6 +12,7 @@ import {
   isDocumentationDiff,
   isIosPath,
   isNixServerPath,
+  isOhosPath,
   isPackagingPath,
   isPlatformPath,
   isSpecPath,
@@ -47,7 +48,7 @@ function temporary(context: TestContext): string {
 
 test("classifies complete PR and push changes, including removals during renames", context => {
   const cwd = temporary(context)
-  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=CI", "-c", "user.email=ci@example.invalid", ...args], {
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "-c", "commit.gpgsign=false", ...args], {
     cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"]
   }).trim()
   const save = (file: string, content: string) => {
@@ -234,11 +235,34 @@ test("packaging, Nix server, Super Agent, and mobile detectors route to their ow
     "apps/server/src/main.rs",
     "apps/web/src/App.vue",
   ]) assert.equal(isIosPath(file), false, `not-ios:${file}`)
+
+  for (const file of [
+    "apps/web/ohos/build-profile.json5",
+    "apps/web/ohos/entry/src/main/ets/entryability/EntryAbility.ets",
+    "apps/web/capacitor.config.ts",
+    "packages/capacitor-bridge/ohos/src/main/ets/DeskFleetBridgePlugin.ets",
+    "crates/desktop-viewer/src/ohos.rs",
+    "crates/viewer-controls/src/lib.rs",
+    "crates/pyrowave/src/lib.rs",
+    "vendor/pyrowave/Granite/vulkan/context.cpp",
+    "scripts/build-ohos-viewer.ts",
+    "scripts/prepare-ohos-nsh.ts",
+    "vendor/webrtc/src/peer_connection/driver.rs",
+    ".github/actions/setup-ohos-sdk/action.yml",
+    "Cargo.lock",
+  ]) assert.equal(isOhosPath(file), true, `ohos:${file}`)
+  for (const file of [
+    "apps/web/android/app/build.gradle.kts",
+    "apps/web/ios/App/Info.plist",
+    "apps/desktop/src/main/index.ts",
+    "apps/server/src/main.rs",
+    "apps/web/src/App.vue",
+  ]) assert.equal(isOhosPath(file), false, `not-ohos:${file}`)
 })
 
 test("classifies draft PRs, granular packaging/mobile paths, and main pushes", context => {
   const cwd = temporary(context)
-  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=CI", "-c", "user.email=ci@example.invalid", ...args], {
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "-c", "commit.gpgsign=false", ...args], {
     cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"]
   }).trim()
   const save = (file: string, content: string) => {
@@ -255,6 +279,7 @@ test("classifies draft PRs, granular packaging/mobile paths, and main pushes", c
     runSuperAgent: false,
     runAndroid: false,
     runIos: false,
+    runOhos: false,
     allPlatforms: false,
     runBackend: false,
   }
@@ -288,18 +313,25 @@ test("classifies draft PRs, granular packaging/mobile paths, and main pushes", c
     pull_request: { base: { sha: initial }, head: { sha: code }, draft: true }
   }, cwd), baseFlags)
 
-  // iOS-only change runs iOS tests/build without triggering Linux desktop packaging, Nix server, or Android
+  // iOS-only change runs iOS tests/build without triggering Linux desktop packaging, Nix server, Android, or OHOS
   save("apps/web/ios/App/App/Info.plist", "<plist/>\n")
   const iosSha = snapshot()
   assert.deepEqual(classifyChanges("pull_request", "refs/pull/1/merge", {
     pull_request: { base: { sha: frontendSha }, head: { sha: iosSha } }
   }, cwd), { ...baseFlags, runIos: true })
 
+  // OHOS-only ArkTS change runs OHOS tests/build without triggering desktop fan-out, Android, or iOS
+  save("apps/web/ohos/entry/src/main/ets/entryability/EntryAbility.ets", "export default class EntryAbility {}\n")
+  const ohosSha = snapshot()
+  assert.deepEqual(classifyChanges("pull_request", "refs/pull/1/merge", {
+    pull_request: { base: { sha: iosSha }, head: { sha: ohosSha } }
+  }, cwd), { ...baseFlags, runOhos: true })
+
   // Desktop electron-builder change triggers desktop packaging without Nix server, Super Agent, or mobile builds
   save("apps/desktop/electron-builder.yml", "appId: test\n")
   const desktopPackaging = snapshot()
   assert.deepEqual(classifyChanges("pull_request", "refs/pull/1/merge", {
-    pull_request: { base: { sha: iosSha }, head: { sha: desktopPackaging } }
+    pull_request: { base: { sha: ohosSha }, head: { sha: desktopPackaging } }
   }, cwd), { ...baseFlags, runBuild: true, allPlatforms: true, runBackend: true })
 
   // A pnpm lockfile update triggers packaging, Nix server, Super Agent, and mobile jobs
@@ -314,6 +346,7 @@ test("classifies draft PRs, granular packaging/mobile paths, and main pushes", c
     runSuperAgent: true,
     runAndroid: true,
     runIos: true,
+    runOhos: true,
     allPlatforms: true,
     runBackend: true,
   })
@@ -335,6 +368,7 @@ test("classifies draft PRs, granular packaging/mobile paths, and main pushes", c
     runSuperAgent: true,
     runAndroid: true,
     runIos: true,
+    runOhos: true,
     allPlatforms: true,
     runBackend: true,
   })
@@ -359,6 +393,7 @@ test("classifies draft PRs, granular packaging/mobile paths, and main pushes", c
     runSuperAgent: true,
     runAndroid: true,
     runIos: true,
+    runOhos: true,
     allPlatforms: true,
     runBackend: true,
   })
@@ -370,13 +405,18 @@ test("native mobile sources retain their platform checks without desktop fan-out
     "apps/web/ios/App/BroadcastUpload/Info.plist",
     "apps/web/android/app/src/main/java/io/deskfleet/MainActivity.kt",
     "apps/web/android/app/src/main/res/values/strings.xml",
+    "apps/web/ohos/entry/src/main/ets/entryability/EntryAbility.ets",
+    "apps/web/ohos/entry/src/main/module.json5",
+    "apps/web/ohos/AppScope/resources/base/media/layered_image.json",
   ]) {
     assert.equal(isPlatformPath(path), false, path)
     assert.equal(isIosPath(path), path.startsWith("apps/web/ios/"))
     assert.equal(isAndroidPath(path), path.startsWith("apps/web/android/"))
+    assert.equal(isOhosPath(path), path.startsWith("apps/web/ohos/"))
   }
   assert.equal(isPlatformPath("apps/web/ios/App/CapApp-SPM/Package.swift"), true)
   assert.equal(isPlatformPath("apps/web/android/app/src/main/rust/lib.rs"), true)
+  assert.equal(isPlatformPath("apps/web/ohos/build-profile.json5"), true)
 })
 
 test("platform and backend detectors cover shared actions and build-env paths", () => {
@@ -411,7 +451,7 @@ test("platform and backend detectors cover shared actions and build-env paths", 
 
 test("a spec-only pull request and main push skip product suites", context => {
   const cwd = temporary(context)
-  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=CI", "-c", "user.email=ci@example.invalid", ...args], {
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "-c", "commit.gpgsign=false", ...args], {
     cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"]
   }).trim()
   const save = (file: string, content: string) => {
@@ -435,6 +475,7 @@ test("a spec-only pull request and main push skip product suites", context => {
     runSuperAgent: false,
     runAndroid: false,
     runIos: false,
+    runOhos: false,
     allPlatforms: false,
     runBackend: false,
   }
@@ -495,7 +536,7 @@ test("manual and scheduled runs, unrelated refs, and malformed events retain ful
     })
     assert.equal(
       readFileSync(output, "utf8"),
-      "docs_only=false\nspecs_only=false\nrun_build=true\nrun_nix_server=true\nrun_super_agent=true\nrun_android=true\nrun_ios=true\nall_platforms=true\nrun_backend=true\n"
+      "docs_only=false\nspecs_only=false\nrun_build=true\nrun_nix_server=true\nrun_super_agent=true\nrun_android=true\nrun_ios=true\nrun_ohos=true\nall_platforms=true\nrun_backend=true\n"
     )
   }
 })
@@ -644,7 +685,7 @@ test("classifier process failure or missing output cannot skip CI", { skip: proc
 test("Android CI test and build jobs configure the Gradle Maven Central mirror", () => {
   for (const workflow of ["../.github/workflows/build.yml", "../.github/workflows/test.yml"]) {
     const yaml = workflowYaml(workflow)
-    const androidJob = yaml.match(/^  android:[\s\S]*?(?=^  [a-z]|\z)/m)?.[0]
+    const androidJob = yaml.match(/^  android:[\s\S]*?(?=^  [a-z]|(?![\s\S]))/m)?.[0]
     assert.ok(androidJob, `Missing android job in ${workflow}`)
     assert.match(androidJob, /uses:\s*\.\/\.github\/actions\/setup-gradle-mirror\b/)
   }
