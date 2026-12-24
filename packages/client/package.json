@@ -1,6 +1,6 @@
 {
   "name": "@deskfleet/client",
-  "version": "0.34.1",
+  "version": "0.36.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -15,6 +15,6 @@
     "@deskfleet/protocol": "workspace:*",
     "@moeru/eventa": "1.0.4",
     "injeca": "0.5.2",
-    "ky": "2.2.0"
+    "ky": "2.3.0"
   }
 }

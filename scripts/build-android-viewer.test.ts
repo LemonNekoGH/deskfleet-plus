@@ -81,6 +81,30 @@ test("Android JNI export discovery covers DeskFleetBridge, NativeClipboard, and 
   assert.throws(() => verifyAndroidJniExports(exports.replace(`${prefix}nativeUpdate`, "missing"), [...bridge, ...clipboard]), /NativeClipboard_nativeUpdate/)
 })
 
+test("Android consumer ProGuard rules keep every JNI callback target invoked from Rust", () => {
+  const bridgeRoot = join(import.meta.dirname, "../packages/capacitor-bridge/android")
+  const rules = readFileSync(join(bridgeRoot, "consumer-rules.pro"), "utf8")
+  const bridgeSource = readFileSync(
+    join(bridgeRoot, "src/main/java/io/github/yet_another_ai/deskfleet/nativedesktop/DeskFleetBridge.kt"),
+    "utf8",
+  )
+
+  // `nativePortsInit(PortsEventRelay)` registers the nested singleton object, not `DeskFleetBridge`.
+  assert.match(bridgeSource, /nativePortsInit\(PortsEventRelay\)/)
+  assert.match(
+    rules,
+    /-keep\s+class\s+io\.github\.yet_another_ai\.deskfleet\.nativedesktop\.DeskFleetBridge\$PortsEventRelay\s*\{[^}]*public\s+void\s+onPortsEvent\(java\.lang\.String\);[^}]*\}/s,
+  )
+  assert.match(
+    rules,
+    /-keep\s+class\s+io\.github\.yet_another_ai\.deskfleet\.nativedesktop\.DeskFleetBridge\s*\{[^}]*public\s+void\s+onViewerEvent\(java\.lang\.String\);[^}]*\}/s,
+  )
+  assert.match(
+    rules,
+    /-keep\s+class\s+io\.github\.yet_another_ai\.deskfleet\.nativedesktop\.RemoteDesktopControls\s*\{[^}]*public\s+void\s+onControlsAction\(java\.lang\.String\);[^}]*\}/s,
+  )
+})
+
 test("buildAndroidViewerEnv enforces 16 KB page alignment, Android 14 API, and release debug symbols", () => {
   const releaseEnv = buildAndroidViewerEnv(
     { CARGO_PROFILE_RELEASE_DEBUG: "0", CARGO_PROFILE_RELEASE_STRIP: "symbols" },
@@ -92,19 +116,34 @@ test("buildAndroidViewerEnv enforces 16 KB page alignment, Android 14 API, and r
   assert.equal(releaseEnv.ANDROID_PLATFORM, "android-34")
   assert.equal(releaseEnv.ANDROID_STL, "c++_static")
   assert.match(releaseEnv.CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS ?? "", /max-page-size=16384/)
+  const expectedReleaseSysroot = join("/sdk/ndk/28.2.13676358", "sysroot")
+  assert.ok(
+    (releaseEnv.BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android ?? "").includes("--target=aarch64-linux-android34"),
+  )
+  assert.ok(
+    (releaseEnv.BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android ?? "").includes(
+      `--sysroot=${expectedReleaseSysroot}`,
+    ),
+  )
   assert.equal(releaseEnv.CARGO_PROFILE_RELEASE_DEBUG, "line-tables-only")
   assert.equal(releaseEnv.CARGO_PROFILE_RELEASE_STRIP, "none")
 
   const debugEnv = buildAndroidViewerEnv(
     { RUSTFLAGS: "-D warnings" },
-    "/sdk/ndk/28.2.13676358",
-    "/sdk/ndk/28.2.13676358/bin",
-    "/sdk/ndk/28.2.13676358/bin/aarch64-linux-android34-clang",
+    "/sdk with spaces/ndk/28.2.13676358",
+    "/sdk with spaces/ndk/28.2.13676358/bin",
+    "/sdk with spaces/ndk/28.2.13676358/bin/aarch64-linux-android34-clang",
     false,
   )
   assert.equal(
     debugEnv.CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS,
     "-D warnings -C link-arg=-Wl,-z,max-page-size=16384",
+  )
+  const expectedDebugSysroot = join("/sdk with spaces/ndk/28.2.13676358", "sysroot")
+  assert.ok(
+    (debugEnv.BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android ?? "").includes(
+      `'--sysroot=${expectedDebugSysroot}'`,
+    ),
   )
 })
 

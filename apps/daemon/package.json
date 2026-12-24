@@ -1,6 +1,6 @@
 {
   "name": "@deskfleet/daemon",
-  "version": "0.34.1",
+  "version": "0.36.0",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
@@ -17,7 +17,7 @@
     "./files-paths": "./src/files/paths.ts"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "2.13.2",
+    "@agentclientprotocol/sdk": "2.15.0",
     "@deskfleet/agent-antigravity": "workspace:*",
     "@deskfleet/agent-claude-code": "workspace:*",
     "@deskfleet/agent-codebuddy": "workspace:*",

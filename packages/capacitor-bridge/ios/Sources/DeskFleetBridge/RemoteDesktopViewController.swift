@@ -4,7 +4,7 @@ import UIKit
 
 @_silgen_name("deskfleet_ios_mount_window")
 private func mountWindow(_ root: UnsafeMutableRawPointer, _ keyboard: UnsafeMutableRawPointer,
-                         _ controls: UnsafeMutableRawPointer) -> UnsafeMutableRawPointer
+                         _ controls: UnsafeMutableRawPointer, _ sessionId: UnsafePointer<CChar>) -> UnsafeMutableRawPointer
 @_silgen_name("deskfleet_ios_send_key_chord")
 private func sendKeyChord(_ video: UnsafeMutableRawPointer, _ codes: UnsafeRawPointer)
 @_silgen_name("deskfleet_ios_video_stop")
@@ -25,12 +25,15 @@ private final class DisplayLinkTarget {
     @objc func tick(_ link: CADisplayLink) {}
 }
 
-final class RemoteDesktopViewController: UIViewController, UIGestureRecognizerDelegate {
+final class RemoteDesktopViewController: UIViewController, UIGestureRecognizerDelegate, UISheetPresentationControllerDelegate {
+    let sessionId: String
+    var onToggleDrawer: ((Bool) -> Void)?
+    var onSheetDismissedToBackground: (() -> Void)?
+
     private var metalView: UIView!
-    private let controls = RemoteDesktopControls()
+    private let controls: RemoteDesktopControls
     private let keyboard = RemoteDesktopKeyboard()
     private var modifiers = RemoteDesktopModifiers()
-    private var hackerOpen = false
     private var inputState = RemoteDesktopInputState()
     private var reverseScroll = false
     private var clipboardSharing = true
@@ -46,6 +49,8 @@ final class RemoteDesktopViewController: UIViewController, UIGestureRecognizerDe
     private let pan = UIPanGestureRecognizer()
     private var pointer: UnsafeMutableRawPointer? // Borrowed from the video view.
     private var fullscreen = true
+    private(set) var inDrawer = false
+    private var reconfiguringPresentation = false
     private var state: [String: Any] = [:]
     private var relative = false
     private var paused = false
@@ -58,6 +63,15 @@ final class RemoteDesktopViewController: UIViewController, UIGestureRecognizerDe
     private var displaySync = RemoteDesktopDisplaySync()
     private var displayLink: CADisplayLink?
     private var inForeground = true
+
+    init(sessionId: String) {
+        self.sessionId = sessionId
+        self.controls = RemoteDesktopControls(sessionId: sessionId)
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
 
     deinit {
         let link = displayLink
@@ -72,16 +86,19 @@ final class RemoteDesktopViewController: UIViewController, UIGestureRecognizerDe
             && state["inputReady"] as? Bool == true && !paused
     }
 
-    override var prefersStatusBarHidden: Bool { fullscreen }
-    override var prefersHomeIndicatorAutoHidden: Bool { fullscreen }
-    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .all }
+    override var prefersStatusBarHidden: Bool { !inDrawer && fullscreen }
+    override var prefersHomeIndicatorAutoHidden: Bool { !inDrawer && fullscreen }
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { inDrawer ? [] : .all }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         resetSession()
-        let video = mountWindow(Unmanaged.passUnretained(view!).toOpaque(),
-                                Unmanaged.passUnretained(keyboard).toOpaque(),
-                                Unmanaged.passUnretained(controls).toOpaque())
+        let video = sessionId.withCString { idPtr in
+            mountWindow(Unmanaged.passUnretained(view!).toOpaque(),
+                        Unmanaged.passUnretained(keyboard).toOpaque(),
+                        Unmanaged.passUnretained(controls).toOpaque(),
+                        idPtr)
+        }
         metalView = Unmanaged<UIView>.fromOpaque(video).takeUnretainedValue()
         keyboard.video = metalView
         keyboard.canForwardShortcut = { [weak self] in self?.inputEnabled == true }
@@ -158,18 +175,46 @@ final class RemoteDesktopViewController: UIViewController, UIGestureRecognizerDe
         viewerVisible = false
         updateDisplayLink()
         UIApplication.shared.isIdleTimerDisabled = false
-        if isBeingDismissed && !closeSent {
-            state["inputReady"] = false
-            resetSession()
-        }
         if !closeSent { handleFocusLost() }
     }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        if isBeingDismissed && !closeSent { closeSent = true; sendTouch(7, 0, 0, 0, 0) }
-        detachWindow()
-        if DeskFleetBridge.activeController === self { DeskFleetBridge.activeController = nil }
+        if closeSent {
+            detachWindow()
+        }
+    }
+
+    func setDrawerMode(_ enabled: Bool) {
+        inDrawer = enabled
+        setNeedsStatusBarAppearanceUpdate()
+        setNeedsUpdateOfHomeIndicatorAutoHidden()
+        setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+        if isViewLoaded { updateControls() }
+    }
+
+    func beginPresentationReconfiguration() {
+        reconfiguringPresentation = true
+        closeKeyboardSilently()
+        handleFocusLost()
+    }
+
+    func endPresentationReconfiguration() {
+        reconfiguringPresentation = false
+        if isViewLoaded { updateControls() }
+    }
+
+    func enterBackgroundHidden() {
+        viewerVisible = false
+        closeKeyboardSilently()
+        handleFocusLost()
+        updateDisplayLink()
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        guard !closeSent, !stopped, !reconfiguringPresentation else { return }
+        enterBackgroundHidden()
+        onSheetDismissedToBackground?()
     }
 
     private func detachWindow() {
@@ -239,9 +284,11 @@ final class RemoteDesktopViewController: UIViewController, UIGestureRecognizerDe
         RemoteDesktopControlState(ui: state, relativeMouse: relative, paused: paused, dragging: dragLocked,
                                   keyboardOpen: keyboard.isFirstResponder, autoKeyboard: autoKeyboard,
                                   inputSecure: inputSecure, composingText: composingText, textFocus: textFocus,
-                                  hackerOpen: hackerOpen, pasteShift: terminalPaste, modifiers: modifiers,
+                                  pasteShift: terminalPaste, modifiers: modifiers,
                                   reverseScroll: reverseScroll, clipboardSharing: clipboardSharing,
-                                  fullscreen: fullscreen, pinchZoom: pinchZoom)
+                                  fullscreen: fullscreen, canDrawer: true, drawer: inDrawer,
+                                  pinchZoom: pinchZoom,
+                                  insets: inDrawer ? [0, 14, 0, 0] : [0, 0, 0, 0])
     }
 
     private func closeKeyboardSilently() {
@@ -288,7 +335,6 @@ final class RemoteDesktopViewController: UIViewController, UIGestureRecognizerDe
                 dragLocked = effect["value"] as? Bool == true
                 sendTouch(dragLocked ? 11 : 12, 0, 0, 0, 0)
             case "resetPointer": sendTouch(14, 0, 0, 0, 0)
-            case "hackerOpen": hackerOpen = effect["value"] as? Bool == true
             case "modifiers":
                 if let flags = effect["value"] as? [Bool] { modifiers.apply(flags) }
             case "chord":
@@ -299,6 +345,11 @@ final class RemoteDesktopViewController: UIViewController, UIGestureRecognizerDe
                 fullscreen = effect["value"] as? Bool == true
                 setNeedsStatusBarAppearanceUpdate()
                 setNeedsUpdateOfHomeIndicatorAutoHidden()
+            case "drawer":
+                let target = effect["value"] as? Bool == true
+                if target != inDrawer {
+                    onToggleDrawer?(target)
+                }
             case "keyboard":
                 if effect["value"] as? Bool == true { keyboard.becomeFirstResponder() }
                 else { closeKeyboardSilently() }
@@ -373,7 +424,9 @@ final class RemoteDesktopViewController: UIViewController, UIGestureRecognizerDe
     private func send(_ command: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: command),
               let json = String(data: data, encoding: .utf8) else { return }
-        json.withCString { deskfleetIosSendCommand($0) }
+        sessionId.withCString { idPtr in
+            json.withCString { deskfleetIosSendCommand(idPtr, $0) }
+        }
     }
 
     private func sendInput(_ event: [String: Any]) { send(["type": "input", "event": event]) }
@@ -381,7 +434,7 @@ final class RemoteDesktopViewController: UIViewController, UIGestureRecognizerDe
     private func emit(_ event: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: event),
               let json = String(data: data, encoding: .utf8) else { return }
-        DeskFleetBridge.activePlugin?.notifyListeners("viewerEvent", data: ["payload": json])
+        DeskFleetBridge.notifyViewerEvent(sessionId: sessionId, payload: json)
     }
 
     private func sendKey(_ code: String, modifiers: [String]) {

@@ -53,6 +53,7 @@ deskfleet-input = { workspace = true, optional = true }
 pyrowave.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
+circular-buffer.workspace = true
 dunce = { workspace = true, optional = true }
 gix-config = { workspace = true, optional = true }
 gix-discover = { workspace = true, optional = true }
@@ -64,6 +65,7 @@ tokio = { workspace = true, features = ["net", "io-util"] }
 tracing.workspace = true
 webrtc.workspace = true
 rtc.workspace = true
+goog_cc.workspace = true
 rand.workspace = true
 portable-pty = { workspace = true, optional = true }
 serde.workspace = true
@@ -79,10 +81,9 @@ nix = { workspace = true, features = ["net"] }
 deskfleet-windows-desktop = { workspace = true, optional = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Media",
     "Win32_System_Com",
-    "Win32_NetworkManagement_IpHelper",
-    "Win32_NetworkManagement_Ndis",
-    "Win32_Networking_WinSock",
+    "Win32_System_Shutdown",
     "Networking_Connectivity",
 ] }
 

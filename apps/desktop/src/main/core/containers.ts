@@ -1,20 +1,22 @@
+import type { ApplicationExitPrompt } from "@deskfleet/client/application"
 import { desktopAccountOwner, desktopCoreOwner, requirePluginOwner } from "@deskfleet/client/core/owner"
 import { mountPlugin, startPluginContainers, type PluginBoundary, type PluginDefinition } from "@deskfleet/client/core/plugin-host"
 import { TaskNotificationMonitor } from "@deskfleet/client/task-notification-monitor"
 import type { UpdateState } from "@deskfleet/client/updates"
-import { app, powerSaveBlocker, type BrowserWindow, type PowerSaveBlocker } from "electron"
+import { app, nativeTheme, powerSaveBlocker, type BrowserWindow, type PowerSaveBlocker } from "electron"
 import {
   createContainer, createNoopLogger, dispose, peek, provide, resolve, start, stop,
   type KeyReference, type Logger, type ProvidedKey,
 } from "injeca"
 import { join } from "node:path"
-import { applicationExitPromptChangedEvent, type NotificationSessionTarget } from "../../shared/ipc-events.ts"
+import type { NotificationSessionTarget } from "../../shared/ipc-events.ts"
 import { builtinDesktopAccountPlugins, builtinDesktopCorePlugins } from "../plugins/index.ts"
 import { centralApiSdkKey } from "../sdk/account.ts"
 import { createScopedPluginMainEventa, pluginMainEventaKey } from "../sdk/eventa.ts"
+import { desktopThemeSdkKey } from "../sdk/themes.ts"
 import { DESKTOP_MAIN_SYSTEM_SDK_KEYS, desktopLifecycleSystemKey, httpCentralSystemKey, mainIpcSystemKey, windowIpcSystemKey } from "../sdk/system/index.ts"
 import { provideAppearance } from "./appearance.ts"
-import { provideApplication, type ApplicationExitHost } from "./application.ts"
+import { provideApplication } from "./application.ts"
 import { provideLocalApplications } from "./applications.ts"
 import { AuvPermissionsController } from "./auv-permissions-controller.ts"
 import { prepareAuv } from "./auv.ts"
@@ -24,12 +26,13 @@ import { createExitPrompt } from "./exit-prompt.ts"
 import { provideFiles } from "./files.ts"
 import { provideGoogleTag } from "./google-tag.ts"
 import { t } from "./i18n.ts"
+import { provideIncomingShare } from "./incoming-share.ts"
 import { attachRemoteControlMiniRenderer, attachTransferMiniRenderer, getRemoteControlMiniIpc, getTransferMiniIpc, type MainIpcContext } from "./ipc.ts"
 import { KeepAwakeController } from "./keep-awake.ts"
 import {
   auvBinaryCoreKey, auvPermissionsCoreKey, DESKTOP_MAIN_CORE_PRIVATE_KEYS, exitPromptCoreKey,
   attachRemoteControlMiniRendererCoreKey, attachTransferMiniRendererCoreKey, keepAwakeCoreKey, localAgentCoreKey,
-  mainIpcCoreKey, notificationSettingsCoreKey, remoteControlMiniIpcCoreKey, transferMiniIpcCoreKey, updatesCoreKey, windowIpcCoreKey,
+  mainIpcCoreKey, notificationSettingsCoreKey, privacyScreenCoreKey, remoteControlMiniIpcCoreKey, transferMiniIpcCoreKey, updatesCoreKey, windowIpcCoreKey,
 } from "./keys.ts"
 import type { BackgroundLifecycle } from "./lifecycle.ts"
 import { LocalAgentController, type LocalAgentRuntime } from "./local-agent-controller.ts"
@@ -37,12 +40,19 @@ import { createLocalAgentRuntime } from "./local-agent-runtime.ts"
 import { provideLocalChannels } from "./local-channels.ts"
 import { provideMuxChannels } from "./mux-channels.ts"
 import { provideNativeDesktop } from "./native-desktop.ts"
+import {
+  showFallbackExitMessageBox, spawnNativeExitPrompt,
+  type ExitPromptDialogHandle, type ExitPromptOutcome,
+} from "./native-exit-prompt.ts"
+import { resolveNativeUiExecutable } from "./native-ui-executable.ts"
 import { provideNetworkDiagnostics } from "./network-diagnostics.ts"
 import { NotificationSettingsController } from "./notification-settings.ts"
 import { DesktopNotifications } from "./notifications.ts"
+import { createElectronPrivacyScreenHost, PrivacyScreenController, type PrivacyScreenHost } from "./privacy-screen.ts"
 import { provideOnboarding } from "./onboarding.ts"
 import { provideRemoteControl } from "./remote-control.ts"
 import { provideRendererSecurity } from "./renderer-protocol.ts"
+import { createDesktopThemeSdk } from "./seasonal-icon.ts"
 import { provideSettings, publishLocalAgentState } from "./settings.ts"
 import { provideSpeech } from "./speech.ts"
 import { provideUpdates } from "./updates.ts"
@@ -71,10 +81,11 @@ export interface DesktopCoreContainerOptions {
   readonly daemonDirectory?: string
   readonly workspaceDirectory?: string
   readonly platform?: NodeJS.Platform
-  readonly application?: { requestRestart?: () => void | Promise<void>; exit?: ApplicationExitHost }
+  readonly application?: { requestRestart?: () => void | Promise<void> }
   readonly onAppearanceReady?: () => void
   readonly configureRendererSecurity?: boolean
   readonly powerSaveBlocker?: Pick<PowerSaveBlocker, "start" | "stop">
+  readonly privacyScreenHost?: PrivacyScreenHost
   readonly auvPath?: string | Promise<string>
   readonly localAgentRuntime?: LocalAgentRuntime
   readonly plugins?: readonly PluginDefinition[]
@@ -107,12 +118,24 @@ export function createDesktopCoreContainer(options: DesktopCoreContainerOptions)
     },
   })
 
+  provide(container, desktopThemeSdkKey, () => createDesktopThemeSdk())
+
   const application = provideApplication(container, options.application)
   const appearance = provideAppearance(container, options.userData, options.onAppearanceReady)
   const rendererSecurity = options.configureRendererSecurity ? provideRendererSecurity(container) : undefined
 
   const keepAwake = provide(container, keepAwakeCoreKey, ({ on }) => {
     const ctrl = new KeepAwakeController(join(options.userData, "keep-awake.json"), options.powerSaveBlocker ?? powerSaveBlocker)
+    on("start", () => { try { ctrl.get() } catch (error) { console.error(error) } })
+    on("stop", () => ctrl.close())
+    return ctrl
+  })
+
+  const privacyScreen = provide(container, privacyScreenCoreKey, ({ on }) => {
+    const ctrl = new PrivacyScreenController(
+      join(options.userData, "privacy-screen.json"),
+      options.privacyScreenHost ?? createElectronPrivacyScreenHost(platform),
+    )
     on("start", () => { try { ctrl.get() } catch (error) { console.error(error) } })
     on("stop", () => ctrl.close())
     return ctrl
@@ -132,13 +155,15 @@ export function createDesktopCoreContainer(options: DesktopCoreContainerOptions)
     },
   })
   const localAgent = provide(container, localAgentCoreKey, {
-    dependsOn: { keepAwake: keepAwakeCoreKey, mainIpc: mainIpcCoreKey, auvBinary: auvBinaryCoreKey },
+    dependsOn: { keepAwake: keepAwakeCoreKey, mainIpc: mainIpcCoreKey, auvBinary: auvBinaryCoreKey, privacyScreen: privacyScreenCoreKey },
     build({ dependsOn, on }) {
       const ctrl = new LocalAgentController(
         join(options.userData, "settings.json"),
         options.localAgentRuntime ?? createLocalAgentRuntime({ directory: daemonDirectory, workspaceDirectory, auvPath: dependsOn.auvBinary }),
         state => publishLocalAgentState(state, dependsOn.mainIpc),
+        active => dependsOn.privacyScreen.setRemoteDesktopActive(active > 0),
       )
+      dependsOn.privacyScreen.setRemoteDesktopStopper(() => ctrl.disconnectDesktop())
       on("stop", () => ctrl.close())
       return ctrl
     },
@@ -148,7 +173,7 @@ export function createDesktopCoreContainer(options: DesktopCoreContainerOptions)
   const units = {
     mainIpc, windowIpc, lifecycle, application,
     appearanceController: appearance.controller, appearance: appearance.ipc,
-    keepAwake, googleTag,
+    keepAwake, privacyScreen, googleTag,
     windowsDesktopServiceController: windowsDesktopService.controller, windowsDesktopService: windowsDesktopService.ipc,
     auvBinary, auvPermissions, localAgent,
     onboardingController: onboarding.controller, onboarding: onboarding.ipc,
@@ -194,8 +219,14 @@ export interface DesktopAccountContainerOptions {
   readonly closeServices?: () => Promise<void>
   readonly onUpdateState?: (state: UpdateState) => void
   readonly onNotificationSession?: (target: NotificationSessionTarget) => void
+  readonly onIncomingShare?: () => void
   readonly linuxKeyring?: { path: string; appliedUseSystemKeyring: boolean; overriddenExternally: boolean }
-  readonly exitPrompt?: { showWindow: () => Promise<void>; continuePrompt?: () => string }
+  readonly exitPrompt?: {
+    onOpenSession?: (target: NotificationSessionTarget) => void
+    continuePrompt?: () => string
+    openDialog?: (prompt: ApplicationExitPrompt) => ExitPromptDialogHandle
+    fallbackDialog?: (prompt: ApplicationExitPrompt) => Promise<ExitPromptOutcome>
+  }
   readonly plugins?: readonly PluginDefinition[]
   readonly logger?: Logger
 }
@@ -213,6 +244,7 @@ export function createDesktopAccountContainer(options: DesktopAccountContainerOp
   const networkDiagnostics = provideNetworkDiagnostics(container)
   const speech = provideSpeech(container)
   const files = provideFiles(container)
+  const incomingShare = provideIncomingShare(container, { onChange: options.onIncomingShare })
   const remoteControl = provideRemoteControl(container)
   const localChannels = provideLocalChannels(container)
   const muxChannels = provideMuxChannels(container)
@@ -231,14 +263,15 @@ export function createDesktopAccountContainer(options: DesktopAccountContainerOp
   })
 
   const exitPrompt = provide(container, exitPromptCoreKey, {
-    dependsOn: { central: httpCentralSystemKey, localAgent: localAgentCoreKey, mainIpc: mainIpcCoreKey },
+    dependsOn: { central: httpCentralSystemKey, localAgent: localAgentCoreKey },
     build({ dependsOn, on }) {
       const prompt = createExitPrompt({
         registrations: () => dependsOn.localAgent.registrations,
         central: () => dependsOn.central,
-        showWindow: () => options.exitPrompt?.showWindow() ?? Promise.resolve(),
         continuePrompt: () => options.exitPrompt?.continuePrompt ? options.exitPrompt.continuePrompt() : t("exitPrompt.continuePrompt"),
-        publish: value => { void dependsOn.mainIpc.emit(applicationExitPromptChangedEvent, value) },
+        openDialog: options.exitPrompt?.openDialog ?? (value => spawnNativeExitPrompt(resolveNativeUiExecutable(), value, nativeTheme.shouldUseDarkColors ? "dark" : "light")),
+        fallbackDialog: options.exitPrompt?.fallbackDialog ?? showFallbackExitMessageBox,
+        onOpenSession: options.exitPrompt?.onOpenSession,
       })
       on("stop", () => prompt.abort())
       return prompt
@@ -250,7 +283,7 @@ export function createDesktopAccountContainer(options: DesktopAccountContainerOp
 
   const units = {
     central: centralAccount.central, centralApi: centralAccount.api,
-    nativeDesktop, applications, networkDiagnostics, speech, files, remoteControl, localChannels, muxChannels,
+    nativeDesktop, applications, networkDiagnostics, speech, files, incomingShare, remoteControl, localChannels, muxChannels,
     notificationSettings, notifications, exitPrompt,
     updates: updates.updates, updatesIpc: updates.ipc,
     hostSettings: settings.hostSettings, linuxKeyring: settings.linuxKeyring, settings: settings.ipc,

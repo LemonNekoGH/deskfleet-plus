@@ -1,11 +1,11 @@
 import type { ManagementMethod, ManagementMethods } from "@deskfleet/protocol/management"
 import type { ProviderDisplaySnapshot } from "./providers.ts"
-import type { AdminPlanQuota, GithubRepositoryItemsPage, GithubRepositoryItemsQuery, PeerStartOptions } from "./central.ts"
+import type { AdminPlanQuota, GithubRepositoryItemsPage, GithubRepositoryItemsQuery, PeerStartOptions, PromptSnippet, PromptSnippetsSnapshot } from "./central.ts"
 import type { AccountState, AccountUser, AdminAccount, CreateAccountInput, GithubAppSettings, GithubPullRequest, GithubPullRequestQuery, AgentSessionSummary, CentralApi, CentralEvent, LocalPeerGrant, Machine, PeerGrant, PeerOfferOptions, PushSubscriptionInput, SiteAdministrationApi, SiteSettings, TelemetryConsentUpdate, TurnSettings, CloudflareTurnSettings, CloudflareTurnSettingsUpdate, Team, TeamMember, TeamTurnSettings, TeamTurnSettingsUpdate, TeamUsage } from "./central.ts"
 import type { CatalogSnapshot } from "./catalog.ts"
 import type { AgentEvent, AgentSnapshot } from "@deskfleet/protocol/agent"
 import type { IceCandidate } from "./desktop-media.ts"
-import type { BillingInterval, CreditRates, HostedPlan, PlanQuota, TeamBilling, TrialSettings, AdminTeamBillingPage, AdminTeamBillingQuery } from "./billing.ts"
+import type { CheckoutRequest, CreditRates, HostedPlan, PlanQuota, TeamBilling, TrialSettings, AdminTeamBillingPage, AdminTeamBillingQuery } from "./billing.ts"
 import type { AccountDeletionRequestPage, AccountDeletionRequestQuery } from "./account-deletion.ts"
 import type { AiUsageQuery, TeamAiUsage, TeamAiUsageSessions } from "./ai-usage.ts"
 import { readSuperAgentHistory, superAgentPath, type RegisterSuperAgentMachineSessionInput, type SuperAgentConclusion, type SuperAgentConfig, type SuperAgentConfigUpdate, type SuperAgentSession, type SuperAgentHistory, type SuperAgentMessageContent, type SuperAgentUsage } from "./super-agent.ts"
@@ -195,8 +195,8 @@ export class HttpCentralClient implements CentralApi, SiteAdministrationApi {
     return { serverUrl: this.#account.serverUrl, user: this.#account.user, siteAdmin: this.#siteAdmin }
   }
   async login(): Promise<void> { await this.#options.authorize(this) }
-  async authorizationUrl(returnTo: string): Promise<{ authorizationUrl: string; loginVerifier: string }> {
-    const result = await this.request<{ authorizationUrl: string; loginVerifier: string }>("POST", "/api/auth/start", { returnTo })
+  async authorizationUrl(returnTo: string, client?: "desktop" | "cli"): Promise<{ authorizationUrl: string; loginVerifier: string }> {
+    const result = await this.request<{ authorizationUrl: string; loginVerifier: string }>("POST", "/api/auth/start", { returnTo, ...(client ? { client } : {}) })
     return result
   }
   async exchange(code: string, loginVerifier: string): Promise<void> {
@@ -377,9 +377,11 @@ export class HttpCentralClient implements CentralApi, SiteAdministrationApi {
     if (query.cursor) params.set("cursor", query.cursor)
     return this.request<GithubRepositoryItemsPage>("GET", `/api/integrations/github/repository-items?${params}`)
   }
+  promptSnippets() { return this.request<PromptSnippetsSnapshot>("GET", "/api/me/prompt-snippets") }
+  updatePromptSnippets(snippets: PromptSnippet[]) { return this.request<PromptSnippetsSnapshot>("PUT", "/api/me/prompt-snippets", { snippets }) }
   billing(teamId: string) { return this.request<TeamBilling>("GET", `/api/teams/${encodeURIComponent(teamId)}/billing`) }
-  async checkout(teamId: string, plan: "go" | "pro", requestId: string, interval: BillingInterval = "month") {
-    const { url } = await this.request<{ url: string }>("POST", `/api/teams/${encodeURIComponent(teamId)}/billing/checkout`, { plan, requestId, interval })
+  async checkout(teamId: string, request: CheckoutRequest) {
+    const { url } = await this.request<{ url: string }>("POST", `/api/teams/${encodeURIComponent(teamId)}/billing/checkout`, request)
     await this.#open(url)
   }
   async billingPortal(teamId: string) {

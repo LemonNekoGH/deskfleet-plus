@@ -95,7 +95,9 @@ test("packaging, Nix server, Super Agent, and mobile detectors route to their ow
     "apps/desktop/electron-builder.release.yml",
     "apps/desktop/build/entitlements.mac.plist",
     "apps/desktop/build/windows-desktop-service.nsh",
-    "apps/desktop/scripts/stage-native-viewer.ts",
+    "apps/desktop/scripts/stage-native-ui.ts",
+    "apps/desktop/scripts/stage-mac-share-extension.ts",
+    "apps/desktop/native/macos-share/ShareViewController.swift",
     "apps/desktop/scripts/stage-windows-service.ts",
     "apps/desktop/scripts/stage-auv.ts",
     "scripts/stage-native-binaries.ts",
@@ -403,6 +405,7 @@ test("native mobile sources retain their platform checks without desktop fan-out
   for (const path of [
     "apps/web/ios/App/App/RootViewController.swift",
     "apps/web/ios/App/BroadcastUpload/Info.plist",
+    "apps/web/ios/App/ShareExtension/ShareViewController.swift",
     "apps/web/android/app/src/main/java/io/deskfleet/MainActivity.kt",
     "apps/web/android/app/src/main/res/values/strings.xml",
     "apps/web/ohos/entry/src/main/ets/entryability/EntryAbility.ets",

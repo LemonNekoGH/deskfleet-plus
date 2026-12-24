@@ -2,7 +2,7 @@ import { adminPlanQuotasFixture, creditRatesFixture, planCatalogFixture, quotaFi
 import { vi } from "vitest"
 import type { CreditRates, HostedPlan, PlanQuota, TrialSettings } from "@deskfleet/client/billing"
 import type { AdminPlanQuota } from "@deskfleet/client/central"
-import type { AdminTeamBillingPage, AdminTeamBillingQuery, TeamBilling } from "@deskfleet/client/billing"
+import type { AdminTeamBillingPage, AdminTeamBillingQuery, CheckoutRequest, TeamBilling } from "@deskfleet/client/billing"
 import type { AccountDeletionRequestPage } from "@deskfleet/client/account-deletion"
 import type { AiUsageQuery, TeamAiUsage, TeamAiUsageSessions } from "@deskfleet/client/ai-usage"
 import type { RegisterSuperAgentMachineSessionInput, SuperAgentConfig, SuperAgentConfigUpdate, SuperAgentSession, SuperAgentUsage } from "@deskfleet/client/super-agent"
@@ -61,6 +61,8 @@ export function fakeCentral(options: FakeCentralOptions = {}) {
     ],
     enrollment: options.enrollment,
     superAgentConfig: { mode: "hosted", hostedConfigured: true, canConfigure: true, byoa: null } as SuperAgentConfig,
+    promptSnippets: [] as Array<{ id: string; command: string; description: string; content: string }>,
+    promptSnippetsRevision: 0,
   }
   const status = () => ({ serverUrl: "https://fleet.example", siteAdmin: state.signedIn && state.siteAdmin, user: state.signedIn ? { id: "user-1", name: "Ada", email: "ada@example.test" } : undefined })
   const teamTurnSettings = () => ({ availability: state.teamTurn.availability, urls: [...state.teamTurn.urls], secretConfigured: state.teamTurn.secret !== undefined })
@@ -101,13 +103,27 @@ export function fakeCentral(options: FakeCentralOptions = {}) {
     githubSettings: vi.fn<CentralApi["githubSettings"]>(async () => ({ configured: false, manageUrl: null, authorized: false, login: null, actAsYou: false })),
     githubPullRequest: vi.fn<CentralApi["githubPullRequest"]>(async () => ({ pullRequest: null })),
     githubRepositoryItems: vi.fn<CentralApi["githubRepositoryItems"]>(async () => ({ items: [], nextCursor: null })),
+    promptSnippets: vi.fn<CentralApi["promptSnippets"]>(async () => ({
+      snippets: state.promptSnippets.map(snippet => ({ ...snippet })),
+      revision: state.promptSnippetsRevision,
+      updatedAt: state.promptSnippetsRevision ? "2026-12-19T00:00:00.000Z" : null,
+    })),
+    updatePromptSnippets: vi.fn<CentralApi["updatePromptSnippets"]>(async snippets => {
+      state.promptSnippets = snippets.map(snippet => ({ ...snippet }))
+      state.promptSnippetsRevision += 1
+      return {
+        snippets: state.promptSnippets.map(snippet => ({ ...snippet })),
+        revision: state.promptSnippetsRevision,
+        updatedAt: "2026-12-19T00:00:00.000Z",
+      }
+    }),
     search: vi.fn<CentralApi["search"]>(async () => ({ results: [] })),
     scheduleSnapshot: vi.fn<CentralApi["scheduleSnapshot"]>(async () => ({ tasks: [], lastObservedAt: null })),
     manageGithub: vi.fn(async () => {}),
     authorizeGithubApp: vi.fn(async () => {}),
     setGithubActAsYou: vi.fn(async (actAsYou: boolean) => ({ configured: true, manageUrl: "https://github.com/apps/deskfleet/installations/new", authorized: true, login: "ada", actAsYou })),
     billing: vi.fn(async (_teamId: string) => billingFixture({ relayedBytes: "0", activeSessionCount: 0, memberCount: state.members.length })),
-    checkout: vi.fn(async (_teamId: string, _plan: "go" | "pro", _requestId: string, _interval?: "month" | "year") => {}),
+    checkout: vi.fn(async (_teamId: string, _request: CheckoutRequest) => {}),
     billingPortal: vi.fn(async (_teamId: string) => {}),
     billingTeams: vi.fn(async (_query?: AdminTeamBillingQuery): Promise<AdminTeamBillingPage> => ({ teams: [], nextCursor: null })),
     setManualGrant: vi.fn(async (_teamId: string, _plan: "free" | "go" | "pro" | "enterprise" | null, _expiresAt: number | null, _reason: string) => {}),
@@ -237,6 +253,7 @@ export function fakeCentral(options: FakeCentralOptions = {}) {
       }),
     } : {}),
     onEvent: (listener: (event: CentralEvent) => void) => { listeners.add(listener); return () => { listeners.delete(listener) } },
+    rpc: vi.fn(async () => ({}) as never) as CentralApi["rpc"],
   }
   return {
     central: central as typeof central & CentralApi,

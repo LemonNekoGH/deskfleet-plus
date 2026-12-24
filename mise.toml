@@ -13,7 +13,7 @@ java = "temurin-21.0.13+9.0.LTS"
 rust = { version = "1.100.1", profile = "minimal", components = ["clippy", "rustfmt"], targets = ["aarch64-linux-android"] }
 node = "24.24.0"
 bun = "1.4.5"
-pnpm = "12.28.0"
+pnpm = "12.30.1"
 "npm:@informalsystems/quint" = "0.33.1"
 "cargo:cargo-shear" = "1.14.0"
 cmake = "4.4.4"
@@ -220,13 +220,13 @@ run = "node scripts/benchmark-conversation.ts"
 
 [tasks."desktop:dev"]
 description = "Run the Electron desktop app with Vite watchers"
-depends = ["native:debug", "viewer:build"]
+depends = ["native:debug", "native-ui:build"]
 run = "pnpm --filter @deskfleet/desktop dev"
 
-[tasks."viewer:build"]
-description = "Build the native remote desktop window"
+[tasks."native-ui:build"]
+description = "Build the unified native GPUI/NSH desktop UI executable"
 wait_for = ["native:debug"]
-run = "cargo build -p deskfleet-desktop-viewer --bin deskfleet-viewer --locked"
+run = "cargo build -p deskfleet-native-ui --bin deskfleet-native-ui --locked"
 
 [tasks."viewer:build:android"]
 description = "Build and stage the Android native remote desktop viewer library"
@@ -240,9 +240,13 @@ run = "node scripts/build-ios-viewer.ts"
 description = "Build and stage the OHOS (HarmonyOS NEXT) native remote desktop viewer library"
 run = "node scripts/build-ohos-viewer.ts"
 
+[tasks."viewer:storybook:prepare"]
+description = "Build and stage the NSH WebAssembly viewer runtime for Storybook"
+run = "node scripts/prepare-viewer-storybook.ts"
+
 [tasks."desktop:smoke-native-viewer"]
 description = "Verify native WebRTC decoding and shallow FIFO window presentation"
-depends = ["viewer:build"]
+depends = ["native-ui:build"]
 run = ["cargo build -p deskfleet-native --example media_smoke --locked", "node apps/desktop/scripts/smoke-native-viewer.ts"]
 
 [tasks."web:dev"]
@@ -271,10 +275,13 @@ depends = ["web:build"]
 run = "pnpm --filter @deskfleet/web exec cap sync ios"
 
 [tasks."ios:test"]
-description = "Sync Capacitor iOS and verify the iOS Simulator build"
+description = "Sync Capacitor iOS, test outline audio, and verify the iOS Simulator build"
 depends = ["ios:sync"]
 dir = "apps/web/ios/App"
-run = "xcodebuild -project App.xcodeproj -scheme App -destination 'generic/platform=iOS Simulator' -configuration Debug ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build"
+run = [
+  "node ../../../../packages/capacitor-bridge/ios/Tests/run.ts --filter OutlineAudioAnalyzerTests",
+  "xcodebuild -project App.xcodeproj -scheme App -destination 'generic/platform=iOS Simulator' -configuration Debug ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build",
+]
 
 [tasks."ios:build"]
 description = "Build and archive the release iOS application with Capacitor"

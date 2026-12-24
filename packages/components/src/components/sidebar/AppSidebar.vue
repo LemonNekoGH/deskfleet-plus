@@ -25,6 +25,7 @@ import WindowToolbar from "../chrome/WindowToolbar.vue"
 import UiButton from "../common/UiButton.vue"
 import UiScrollArea from "../common/UiScrollArea.vue"
 import AccountNotices from "./AccountNotices.vue"
+import ActiveRemoteDesktops from "./ActiveRemoteDesktops.vue"
 import AppUpdateNotice from "./AppUpdateNotice.vue"
 import MachineSection from "./MachineSection.vue"
 import MachineSidebarSurface from "./MachineSidebarSurface.vue"
@@ -87,7 +88,7 @@ const filterOptions = computed<{ id: SidebarSessionFilter; label: string; count?
   { id: "working", label: t("sidebar.filterWorking"), count: sidebarFilter.totalWorking.value },
 ])
 const filterEmpty = computed(() => {
-  if (projectHome.value && sidebarFilter.hasUnknown.value) return false
+  if (sidebarFilter.hasUnknown.value) return false
   return sidebarFilter.filter.value === "unread" && sidebarFilter.totalUnread.value === 0
     || sidebarFilter.filter.value === "working" && sidebarFilter.totalWorking.value === 0
 })
@@ -289,8 +290,8 @@ function refresh(): void {
         <ToggleGroupRoot :model-value="sidebarFilter.filter.value" type="single" :aria-label="t('sidebar.filterLabel')" class="flex items-center gap-4" @update:model-value="value => value && (sidebarFilter.filter.value = value as SidebarSessionFilter)">
           <ToggleGroupItem v-for="option in filterOptions" :key="option.id" :value="option.id" :data-sidebar-filter="option.id" class="ui-tab gap-1 pb-2 text-xs font-medium" :class="sidebarFilter.filter.value === option.id && 'ui-tab-active'">
             <span>{{ option.label }}</span>
-            <span v-if="option.count && option.count > 0" class="tabular-nums text-[11px] opacity-70">{{ option.count }}<template v-if="projectHome && sidebarFilter.hasUnknown.value">+</template></span>
-            <span v-else-if="projectHome && option.id !== 'all' && sidebarFilter.hasUnknown.value" data-filter-unknown class="text-[11px] opacity-70">…</span>
+            <span v-if="option.count && option.count > 0" class="tabular-nums text-[11px] opacity-70">{{ option.count }}<template v-if="sidebarFilter.hasUnknown.value">+</template></span>
+            <span v-else-if="option.id !== 'all' && sidebarFilter.hasUnknown.value" data-filter-unknown class="text-[11px] opacity-70">…</span>
           </ToggleGroupItem>
         </ToggleGroupRoot>
       </div>
@@ -377,6 +378,7 @@ function refresh(): void {
     <ProviderUpdateNotice />
     <WindowsDesktopServiceNotice />
     <AppUpdateNotice />
+    <ActiveRemoteDesktops />
     <SidebarFooter />
 
     <div

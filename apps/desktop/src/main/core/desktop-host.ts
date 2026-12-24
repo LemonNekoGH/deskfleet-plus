@@ -7,8 +7,10 @@ import { prepareAuv } from "./auv.ts"
 import { registerDesktopProtocol } from "./central-account.ts"
 import { createDesktopAccountContainer, createDesktopCoreContainer } from "./containers.ts"
 import { desktopDaemonDirectory, desktopWorkspaceDirectory } from "./daemon-directory.ts"
+import { incomingShareEvent } from "../../shared/ipc-events.ts"
 import type { ExitPrompt } from "./exit-prompt.ts"
 import { t } from "./i18n.ts"
+import { receiveIncomingShareArgs, stripIncomingShareArgs } from "./incoming-share.ts"
 import { createDesktopIpc } from "./ipc.ts"
 import { refreshLaunchAtStartup } from "./launch-at-startup.ts"
 import { keepRunningInBackground } from "./lifecycle.ts"
@@ -19,8 +21,9 @@ import type { UpdateController } from "./update-controller.ts"
 import { createDesktopWindows, type DesktopWindows } from "./windows.ts"
 
 export function startDesktopHost(): void {
-  // Register before Electron is ready so a launch URL is not missed.
+  // Register before Electron is ready so a launch URL or --share handoff is not missed.
   registerDesktopProtocol()
+  receiveIncomingShareArgs(process.argv.slice(1))
   const linuxKeyringPath = join(app.getPath("userData"), "linux-keyring.json")
   const { appliedUseSystemKeyring, overriddenExternally } = configureLinuxPasswordStore({
     platform: process.platform,
@@ -35,9 +38,10 @@ export function startDesktopHost(): void {
   registerRendererScheme()
 
   const ipc = createDesktopIpc()
+  const relaunchArgs = stripIncomingShareArgs(process.argv.slice(1))
   const relaunch = process.platform === "linux" && process.env.APPIMAGE
-    ? () => startAppImageRestart(process.env.APPIMAGE!, process.argv.slice(1), process.env)
-    : () => app.relaunch({ args: process.argv.slice(1) })
+    ? () => startAppImageRestart(process.env.APPIMAGE!, relaunchArgs, process.env)
+    : () => app.relaunch({ args: relaunchArgs })
   let windows: DesktopWindows | undefined
   const lifecycle = keepRunningInBackground(app, () => windows?.hideMainWindow(), relaunch)
   windows = createDesktopWindows(lifecycle, ipc)
@@ -64,7 +68,10 @@ export function startDesktopHost(): void {
     show("")
   }
 
-  app.on("second-instance", reopen)
+  app.on("second-instance", (_event, argv) => {
+    receiveIncomingShareArgs(argv.slice(1))
+    reopen()
+  })
 
   void app.whenReady().then(async () => {
     configureApplicationDisplay(() => show("#/settings/preferences"))
@@ -96,10 +103,6 @@ export function startDesktopHost(): void {
       configureRendererSecurity: true,
       application: {
         requestRestart: async () => { if (await (exitPrompt?.confirmOrPrompt("restart") ?? true)) await lifecycle.restart() },
-        exit: {
-          getPrompt: () => exitPrompt?.getPrompt() ?? null,
-          respond: decision => exitPrompt?.respond(decision) ?? Promise.resolve(),
-        },
       },
       onAppearanceReady: () => {
         createTray({
@@ -154,8 +157,13 @@ export function startDesktopHost(): void {
       workspaceDirectory,
       closeServices,
       linuxKeyring: { path: linuxKeyringPath, appliedUseSystemKeyring, overriddenExternally },
-      exitPrompt: { showWindow: () => windows.showMainWindow() },
+      exitPrompt: { onOpenSession: target => void windows.openNotificationSession(target) },
       onNotificationSession: event => void windows.openNotificationSession(event),
+      onIncomingShare: () => {
+        if (!initialized) return
+        void windows.showMainWindow().then(() => ipc.mainIpc.emit(incomingShareEvent, null))
+          .catch(error => console.error("Could not show incoming share", error))
+      },
       onUpdateState: state => setTrayUpdateVersion(state.status === "downloaded" && state.installOnQuit && state.version ? state.version : null),
     })
 

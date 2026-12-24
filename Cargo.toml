@@ -5,7 +5,9 @@ members = [
     "apps/maintenance-service",
     "crates/control-store",
     "crates/desktop-viewer",
+    "crates/native-ui",
     "crates/viewer-controls",
+    "crates/viewer-storybook-web",
     "crates/capture",
     "crates/encoder",
     "crates/input",
@@ -25,13 +27,20 @@ members = [
     "crates/windows-desktop",
     "crates/x11",
 ]
-exclude = [".agents/skills/rust-skills/checks", "packages/capacitor-bridge/ios/rppairing", "packages/capacitor-bridge/unkernel-v8", "vendor/portable-pty", "vendor/webrtc", "vendor/gpui-fast-wgpu"]
+exclude = [".agents/skills/rust-skills/checks", "packages/capacitor-bridge/ios/rppairing", "packages/capacitor-bridge/unkernel-v8", "vendor/portable-pty", "vendor/webrtc"]
 resolver = "3"
 
 # The native viewer smoke and desktop development builds use this profile.
 # Full-frame pixel conversion needs vectorization to keep up with capture.
 [profile.dev.package.pyrowave]
 opt-level = 3
+
+# Keep the Storybook WebAssembly NSH runtime compact for fast browser and mobile preview loads.
+[profile.wasm-storybook]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+strip = true
 
 [patch.crates-io]
 # Keep PTY child FD cleanup compatible with Chromium's close() ownership checks.
@@ -42,12 +51,9 @@ webrtc = { path = "vendor/webrtc" }
 # Keep aarch64-apple-ios builds working with libc >= 0.2.190 until nix publishes
 # a release containing https://github.com/nix-rust/nix/pull/2821 (issue #2830).
 nix = { git = "https://github.com/nix-rust/nix", rev = "f9ba3ed0698255d93240b07ecbf39ecb05a8a5cd" }
-# gpui-fast-wgpu 0.1.22 still tracks wgpu 30; DeskFleet needs a shared wgpu 31
-# Device with GPUI on Linux. Remove after upstream publishes a wgpu 31 build.
-gpui-fast-wgpu = { path = "vendor/gpui-fast-wgpu" }
 
 [workspace.package]
-version = "0.34.1"
+version = "0.36.0"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -56,6 +62,7 @@ publish = false
 
 [workspace.dependencies]
 deskfleet-capture = { path = "crates/capture" }
+deskfleet-desktop-viewer = { path = "crates/desktop-viewer" }
 deskfleet-encoder = { path = "crates/encoder" }
 deskfleet-viewer-controls = { path = "crates/viewer-controls" }
 deskfleet-input = { path = "crates/input" }
@@ -79,6 +86,7 @@ actix-web = { version = "4.17", default-features = false, features = ["macros"] 
 async-trait = "0.1"
 base64 = "0.23"
 bytes = "1"
+circular-buffer = { version = "2.0.1", default-features = false }
 dunce = "1.0.5"
 gix-config = { version = "0.63.0", features = ["sha256"] }
 gix-discover = { version = "0.58.0", features = ["sha256"] }
@@ -100,6 +108,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time"
 webrtc = "0.21.1"
 wgpu = { version = "=31.0.1", default-features = false, features = ["std", "vulkan", "metal", "dx12"] }
 rtc = { version = "0.21.1", default-features = false }
+goog_cc = "0.1.4"
 rand = "0.10"
 opus = "0.4"
 portable-pty = "0.9"

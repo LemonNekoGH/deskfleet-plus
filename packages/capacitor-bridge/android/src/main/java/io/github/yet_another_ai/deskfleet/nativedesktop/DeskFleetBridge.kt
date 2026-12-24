@@ -4,9 +4,13 @@ import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ComponentCallbacks2
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Rect
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.ConnectivityManager
@@ -15,10 +19,13 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Base64
 import android.view.HapticFeedbackConstants
+import android.view.PixelCopy
 import android.view.Surface
 import android.view.SurfaceView
 import android.view.View
+import android.webkit.MimeTypeMap
 import androidx.activity.result.ActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
@@ -31,6 +38,7 @@ import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
 import com.getcapacitor.annotation.Permission
 import com.getcapacitor.annotation.PermissionCallback
+import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -57,11 +65,13 @@ class DeskFleetBridge : Plugin() {
     private var stopDaemonStateListener: (() -> Unit)? = null
     private var memoryCallbacks: ComponentCallbacks2? = null
     private val portsExecutor = Executors.newCachedThreadPool()
+    private val shareExecutor = Executors.newSingleThreadExecutor()
 
     override fun load() {
         super.load()
         appContext = context.applicationContext
         liveBridges.add(this)
+        shareExecutor.execute { runCatching { ShareInbox.sweepStale(ShareInbox.inboxRoot(context)) } }
         Handler(Looper.getMainLooper()).post {
             relayAuthCallback(activity?.intent)
             (bridge?.webView as? DeskFleetWebView)?.onSelectionMenuAction = { action, selectedText ->
@@ -118,6 +128,76 @@ class DeskFleetBridge : Plugin() {
             }
             call.resolve(response)
         }
+    }
+
+    @PluginMethod
+    fun getAppIcon(call: PluginCall) {
+        call.resolve(currentAppIconState())
+    }
+
+    @PluginMethod
+    fun setAppIcon(call: PluginCall) {
+        val icon = call.getString("icon")?.trim()
+        if (icon != "default" && icon != "christmas") {
+            call.reject("Unsupported app icon variant")
+            return
+        }
+        val pkg = context.packageName
+        val pm = context.packageManager
+        val defaultAlias = ComponentName(pkg, LAUNCHER_DEFAULT_ALIAS)
+        val christmasAlias = ComponentName(pkg, LAUNCHER_CHRISTMAS_ALIAS)
+        if (!hasLauncherAliases(pm, defaultAlias, christmasAlias)) {
+            call.resolve(JSObject().put("supported", false).put("current", "default").put("mayRestart", true))
+            return
+        }
+        runCatching {
+            val enableTarget = if (icon == "christmas") christmasAlias else defaultAlias
+            val disableOther = if (icon == "christmas") defaultAlias else christmasAlias
+            pm.setComponentEnabledSetting(
+                enableTarget,
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                PackageManager.DONT_KILL_APP,
+            )
+            pm.setComponentEnabledSetting(
+                disableOther,
+                PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                PackageManager.DONT_KILL_APP,
+            )
+        }.fold(
+            {
+                call.resolve(
+                    JSObject()
+                        .put("supported", true)
+                        .put("current", icon)
+                        .put("mayRestart", true),
+                )
+            },
+            { call.reject(it.message ?: "Failed to update app icon") },
+        )
+    }
+
+    private fun hasLauncherAliases(pm: PackageManager, defaultAlias: ComponentName, christmasAlias: ComponentName): Boolean {
+        val flags = PackageManager.MATCH_DISABLED_COMPONENTS
+        return runCatching {
+            pm.getActivityInfo(defaultAlias, flags)
+            pm.getActivityInfo(christmasAlias, flags)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun currentAppIconState(): JSObject {
+        val pkg = context.packageName
+        val pm = context.packageManager
+        val defaultAlias = ComponentName(pkg, LAUNCHER_DEFAULT_ALIAS)
+        val christmasAlias = ComponentName(pkg, LAUNCHER_CHRISTMAS_ALIAS)
+        if (!hasLauncherAliases(pm, defaultAlias, christmasAlias)) {
+            return JSObject().put("supported", false).put("current", "default").put("mayRestart", true)
+        }
+        val christmasEnabled = pm.getComponentEnabledSetting(christmasAlias) == PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+        return JSObject()
+            .put("supported", true)
+            .put("current", if (christmasEnabled) "christmas" else "default")
+            .put("mayRestart", true)
     }
 
     @PluginMethod
@@ -403,6 +483,82 @@ class DeskFleetBridge : Plugin() {
     }
 
     @PluginMethod
+    fun capturePage(call: PluginCall) {
+        val cssX = call.getDouble("x")
+        val cssY = call.getDouble("y")
+        val cssWidth = call.getDouble("width")
+        val cssHeight = call.getDouble("height")
+        Handler(Looper.getMainLooper()).post {
+            val window = activity?.window
+            val webView = bridge?.webView
+            val decor = window?.decorView
+            if (window == null || webView == null || decor == null) {
+                call.resolve(JSObject().put("pngBase64", JSONObject.NULL))
+                return@post
+            }
+            val location = IntArray(2)
+            webView.getLocationInWindow(location)
+            val crop = clampPageCaptureRectPx(
+                cssX = cssX,
+                cssY = cssY,
+                cssWidth = cssWidth,
+                cssHeight = cssHeight,
+                density = webView.resources.displayMetrics.density,
+                webViewLeft = location[0],
+                webViewTop = location[1],
+                webViewWidth = webView.width,
+                webViewHeight = webView.height,
+                windowWidth = decor.width,
+                windowHeight = decor.height,
+            )
+            if (crop == null) {
+                call.resolve(JSObject().put("pngBase64", JSONObject.NULL))
+                return@post
+            }
+            val bitmap = Bitmap.createBitmap(crop.width, crop.height, Bitmap.Config.ARGB_8888)
+            val sourceRect = Rect(crop.left, crop.top, crop.right, crop.bottom)
+            try {
+                PixelCopy.request(
+                    window,
+                    sourceRect,
+                    bitmap,
+                    { result ->
+                        if (result != PixelCopy.SUCCESS) {
+                            bitmap.recycle()
+                            call.resolve(JSObject().put("pngBase64", JSONObject.NULL))
+                            return@request
+                        }
+                        try {
+                            portsExecutor.execute {
+                                try {
+                                    val output = ByteArrayOutputStream()
+                                    if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {
+                                        call.resolve(JSObject().put("pngBase64", JSONObject.NULL))
+                                        return@execute
+                                    }
+                                    val encoded = Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
+                                    call.resolve(JSObject().put("pngBase64", encoded))
+                                } catch (_: Exception) {
+                                    call.resolve(JSObject().put("pngBase64", JSONObject.NULL))
+                                } finally {
+                                    bitmap.recycle()
+                                }
+                            }
+                        } catch (_: Exception) {
+                            bitmap.recycle()
+                            call.resolve(JSObject().put("pngBase64", JSONObject.NULL))
+                        }
+                    },
+                    Handler(Looper.getMainLooper()),
+                )
+            } catch (_: Exception) {
+                bitmap.recycle()
+                call.resolve(JSObject().put("pngBase64", JSONObject.NULL))
+            }
+        }
+    }
+
+    @PluginMethod
     fun filesOpen(call: PluginCall) = files().open(call)
 
     @PluginMethod
@@ -410,6 +566,43 @@ class DeskFleetBridge : Plugin() {
 
     @PluginMethod
     fun filesClose(call: PluginCall) = files().close(call)
+
+    @PluginMethod
+    fun shareImport(call: PluginCall) {
+        val rawFiles = call.getArray("files") ?: return call.reject("Missing shared files")
+        val inputs = buildList {
+            for (index in 0 until rawFiles.length()) {
+                val entry = rawFiles.optJSONObject(index) ?: continue
+                val uri = entry.optString("uri").trim()
+                if (uri.isEmpty()) continue
+                add(SharedFileInput(uri = uri, name = entry.optString("name"), mimeType = entry.optString("mimeType").takeIf { it.isNotEmpty() }))
+            }
+        }
+        shareExecutor.execute {
+            runCatching {
+                ShareInbox.importFiles(
+                    inputs = inputs,
+                    sourceCacheRoot = ShareInbox.sourceCacheRoot(context),
+                    inboxRoot = ShareInbox.inboxRoot(context),
+                    extensionForMime = { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) },
+                )
+            }.fold(
+                { share -> call.resolve(JSObject().put("share", JSObject.fromJSONObject(share))) },
+                { call.reject(it.message ?: "Could not import shared files") },
+            )
+        }
+    }
+
+    @PluginMethod
+    fun shareDiscard(call: PluginCall) {
+        val shareId = call.getString("shareId")?.trim() ?: return call.reject("Missing share identifier")
+        shareExecutor.execute {
+            runCatching { ShareInbox.discard(shareId, ShareInbox.inboxRoot(context)) }.fold(
+                { call.resolve() },
+                { call.reject(it.message ?: "Could not discard shared files") },
+            )
+        }
+    }
 
     @PluginMethod
     fun filesChooseDirectory(call: PluginCall) {
@@ -747,6 +940,7 @@ class DeskFleetBridge : Plugin() {
             }
         }
         portsExecutor.shutdown()
+        shareExecutor.shutdown()
         super.handleOnDestroy()
     }
 
@@ -771,6 +965,8 @@ class DeskFleetBridge : Plugin() {
         }
 
         private const val SESSION_WINDOW_CLASS = "ai.yetanother.deskfleet.SessionWindowActivity"
+        private const val LAUNCHER_DEFAULT_ALIAS = "ai.yetanother.deskfleet.MainActivityDefault"
+        private const val LAUNCHER_CHRISTMAS_ALIAS = "ai.yetanother.deskfleet.MainActivityChristmas"
         private const val EXTRA_SESSION_ID = "ai.yetanother.deskfleet.extra.SESSION_ID"
         private const val EXTRA_TEAM_ID = "ai.yetanother.deskfleet.extra.TEAM_ID"
         private const val EXTRA_MACHINE_ID = "ai.yetanother.deskfleet.extra.MACHINE_ID"
@@ -833,9 +1029,7 @@ class DeskFleetBridge : Plugin() {
         @JvmStatic external fun nativeControlsOwnFocus(handle: Long): Boolean
         @JvmStatic external fun nativeControlEffects(state: String, action: String): String
         @JvmStatic external fun nativeMountViewer(activity: Activity, keyboard: View, overlay: NshView): SurfaceView
-        @JvmStatic external fun nativeDismissPanel(handle: Long): Boolean
-        @JvmStatic external fun nativeControlsHit(handle: Long, x: Float, y: Float, grip: Boolean): Boolean
-        @JvmStatic external fun nativeDragToolbar(handle: Long, dx: Float, dy: Float)
+        @JvmStatic external fun nativeControlsHit(handle: Long, x: Float, y: Float): Boolean
         @JvmStatic external fun nativeAttachControls(view: NshView, callback: Any, stateJson: String): Long
         @JvmStatic external fun nativeUpdateControls(handle: Long, stateJson: String)
         @JvmStatic external fun nativeDetachControls(handle: Long)

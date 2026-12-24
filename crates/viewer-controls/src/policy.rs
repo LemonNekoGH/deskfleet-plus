@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{Action, CodecPreference, Status};
+use crate::{Action, CodecPreference, Status, VideoRotation};
 
 pub const MODIFIERS: [&str; 4] = ["ControlLeft", "AltLeft", "ShiftLeft", "MetaLeft"];
 
@@ -42,13 +42,14 @@ pub struct ControlState {
     pub paused: bool,
     pub relative_mouse: bool,
     pub dragging: bool,
-    pub hacker_open: bool,
     pub keyboard_open: bool,
     #[serde(default = "default_true")]
     pub auto_keyboard: bool,
     pub text_focus: TextFocusState,
     pub modifiers: [bool; 4],
     pub fullscreen: bool,
+    pub can_drawer: bool,
+    pub drawer: bool,
 }
 
 impl Default for ControlState {
@@ -59,12 +60,13 @@ impl Default for ControlState {
             paused: false,
             relative_mouse: false,
             dragging: false,
-            hacker_open: false,
             keyboard_open: false,
             auto_keyboard: true,
             text_focus: TextFocusState::default(),
             modifiers: [false; 4],
             fullscreen: false,
+            can_drawer: false,
+            drawer: false,
         }
     }
 }
@@ -93,11 +95,11 @@ pub enum Effect {
     RelativeMouse(bool),
     DragButton(bool),
     ResetPointer,
-    HackerOpen(bool),
     Modifiers([bool; 4]),
     /// A single ordered input batch, beginning with release-all.
     Chord(Vec<String>),
     Fullscreen(bool),
+    Drawer(bool),
     Keyboard(bool),
     KeyboardSecure(bool),
     TextFocus(TextFocusState),
@@ -108,6 +110,7 @@ pub enum Effect {
     SyncClipboard,
     PinchZoom(bool),
     ResetZoom,
+    Rotation(VideoRotation),
     SecureAttention,
     Emit(HostEvent),
     Close,
@@ -128,7 +131,7 @@ impl ControlState {
             } => {
                 let mut effects = Vec::new();
                 if (*was_enabled && !enabled) || *display_changed {
-                    effects.extend([E::Release(false), E::Keyboard(false), E::HackerOpen(false)]);
+                    effects.extend([E::Release(false), E::Keyboard(false)]);
                     if self.text_focus != TextFocusState::default() {
                         effects.extend([
                             E::TextFocus(TextFocusState::default()),
@@ -144,10 +147,11 @@ impl ControlState {
                 }
                 effects
             }
+            Action::ReleaseInput => vec![E::Release(false)],
             Action::ToggleControl if available => {
                 let mut effects = vec![E::Release(false), E::Paused(!self.paused)];
                 if !self.paused {
-                    effects.extend([E::HackerOpen(false), E::Keyboard(false)]);
+                    effects.push(E::Keyboard(false));
                 }
                 effects
             }
@@ -214,9 +218,6 @@ impl ControlState {
                 *activated,
                 *hardware_keyboard,
             ),
-            Action::ToggleHackerKeyboard if enabled => {
-                vec![E::Release(false), E::HackerOpen(!self.hacker_open)]
-            }
             Action::ToggleModifier(code) if enabled => {
                 let mut selected = self.modifiers;
                 if let Some(index) = MODIFIERS.iter().position(|key| *key == code.as_ref()) {
@@ -253,6 +254,14 @@ impl ControlState {
             }
             Action::SyncClipboard if enabled => vec![E::SyncClipboard],
             Action::ToggleFullscreen => vec![E::Fullscreen(!self.fullscreen)],
+            Action::ToggleDrawer if self.mobile && self.can_drawer => {
+                let mut effects = vec![E::Release(false)];
+                if self.keyboard_open {
+                    effects.push(E::Keyboard(false));
+                }
+                effects.push(E::Drawer(!self.drawer));
+                effects
+            }
             Action::SetReverseScroll(on) if enabled => vec![E::ReverseScroll(*on)],
             Action::SetAutoKeyboard(on) if self.mobile => vec![E::AutoKeyboard(*on)],
             Action::SetPasteShift(on) if self.mobile && enabled => vec![E::PasteShift(*on)],
@@ -276,6 +285,13 @@ impl ControlState {
                 E::Release(false),
                 E::Emit(HostEvent::SelectCodec { codec: *codec }),
             ],
+            Action::SetRotation(rotation) => {
+                let mut effects = vec![E::Release(false), E::Rotation(*rotation)];
+                if self.mobile {
+                    effects.push(E::ResetZoom);
+                }
+                effects
+            }
             Action::SetControl(control) => {
                 let mut effects = vec![E::Release(false)];
                 if self.paused {
@@ -290,12 +306,8 @@ impl ControlState {
                 } else {
                     HostEvent::Disconnect
                 };
-                vec![E::Release(false), E::HackerOpen(false), E::Emit(event)]
+                vec![E::Release(false), E::Emit(event)]
             }
-            Action::TogglePanel(_) | Action::ToggleCollapsed => {
-                vec![E::Release(false), E::HackerOpen(false)]
-            }
-            Action::FocusHandle | Action::SelectOpen(true) => vec![E::Release(false)],
             Action::Close => vec![E::Close],
             _ => vec![],
         }

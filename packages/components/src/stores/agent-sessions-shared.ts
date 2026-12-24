@@ -12,8 +12,23 @@ export interface AgentSessionView {
   syncing?: boolean
   error: string | null
   relayDeniedReason?: RelayDeniedReason
+  /** A gap-free durable suffix (historyAfter, historySeq]. A detached reader
+   * may be displaying older events while this suffix follows live commits. */
+  historyAfter?: string
   historySeq: string
+  hasEarlier?: boolean
+  hasLater?: boolean
+  paging?: boolean
+  printing?: boolean
+  pageError?: string
   snapshotSeq: string
+}
+
+/** An attached reader can show older pages before its contiguous live suffix. */
+export function readerPrefixLength(view: AgentSessionView): number {
+  const first = view.events[0]?.seq
+  if (!first || !view.historyAfter || sequenceCompare(first, view.historyAfter) > 0) return 0
+  return Number(BigInt(view.historyAfter) + 1n - BigInt(first))
 }
 
 export interface PendingAgentOperation {
@@ -34,7 +49,7 @@ export interface SubmittedAgentDraft {
 }
 
 /** Methods sent through the Agent channel without tracking a pending operation. */
-type AgentReadMethod = "_deskfleet/session/list" | "_deskfleet/session/subscribe" | "_deskfleet/session/history" | "_deskfleet/session/verify-history" | "_deskfleet/command/get" | "_deskfleet/agent/configuration" | "_deskfleet/agent/usage" | "_deskfleet/session-defaults/get" | "_deskfleet/session-defaults/set" | "_deskfleet/session-defaults/coordinator-options" | "_deskfleet/session/configuration" | "_deskfleet/git/branches" | "_deskfleet/git/prepare" | "_deskfleet/git/status" | "_deskfleet/git/diff" | "_deskfleet/git/subscribe" | "_deskfleet/git/unsubscribe" | "_deskfleet/session/attend" | "_deskfleet/session/leave" | "_deskfleet/composer/references" | "_deskfleet/composer/resolve"
+type AgentReadMethod = "_deskfleet/session/list" | "_deskfleet/session/subscribe" | "_deskfleet/session/unsubscribe" | "_deskfleet/session/history" | "_deskfleet/session/verify-history" | "_deskfleet/command/get" | "_deskfleet/agent/configuration" | "_deskfleet/agent/usage" | "_deskfleet/session-defaults/get" | "_deskfleet/session-defaults/set" | "_deskfleet/session-defaults/coordinator-options" | "_deskfleet/session/configuration" | "_deskfleet/git/branches" | "_deskfleet/git/prepare" | "_deskfleet/git/status" | "_deskfleet/git/diff" | "_deskfleet/git/subscribe" | "_deskfleet/git/unsubscribe" | "_deskfleet/session/attend" | "_deskfleet/session/leave" | "_deskfleet/composer/references" | "_deskfleet/composer/resolve"
 export type AgentMutationMethod = Exclude<AgentMethod, AgentReadMethod>
 export type AgentCall = <M extends AgentMethod>(method: M, params: AgentMethods[M]["params"]) => Promise<AgentMethods[M]["result"]>
 export type AgentMutation = <M extends AgentMutationMethod>(method: M, params: Omit<AgentMethods[M]["params"], "operationId">) => Promise<AgentMethods[M]["result"]>

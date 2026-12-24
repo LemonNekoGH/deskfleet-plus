@@ -1,10 +1,14 @@
 import { App as CapApp } from "@capacitor/app"
 import { Capacitor, SystemBars, SystemBarsStyle } from "@capacitor/core"
 import { Keyboard, KeyboardStyle } from "@capacitor/keyboard"
+import { CapacitorShareTarget } from "@capgo/capacitor-share-target"
 import {
   DeskFleetBridge,
   attachLocalEnrollment,
+  createCapacitorAppIconApi,
+  createCapacitorCapturePageApi,
   createCapacitorFilesApi,
+  createCapacitorIncomingShareApi,
   createCapacitorIosScreenShareApi,
   createCapacitorLocalDaemonControl,
   createCapacitorNativeDesktopApi,
@@ -25,8 +29,8 @@ import type { HttpCentralClient } from "@deskfleet/client/http-central"
 import { browserClient } from "@deskfleet/client/browser"
 import { createClientContainer } from "@deskfleet/client/core/container"
 import { configureClient } from "@deskfleet/client/platform"
-import { createStaticPortsClientPlugin } from "@deskfleet/client/plugins/index"
-import type { PluginDefinition } from "@deskfleet/client/sdk/index"
+import { createStaticIncomingShareClientPlugin, createStaticPortsClientPlugin } from "@deskfleet/client/plugins/index"
+import { appIconApiKey, provideClientStaticApi, type PluginDefinition } from "@deskfleet/client/sdk/index"
 import { sessionWindowHash } from "@deskfleet/client/session-window"
 import { useFeatureGate } from "@deskfleet/components/services/analytics.ts"
 import { captureCentralRequestError, initializeErrorReporting } from "@deskfleet/components/services/error-reporting.ts"
@@ -63,6 +67,10 @@ if (Capacitor.isNativePlatform()) {
   const mobileLocalDaemon = createCapacitorLocalDaemonControl()
   adapter.settings = { ...adapter.settings, ...mobileLocalDaemon.settings }
   adapter.localDaemon = mobileLocalDaemon.control
+  adapter.application = {
+    restart: async () => { location.reload() },
+    capturePage: createCapacitorCapturePageApi(),
+  }
   const windowBootstrap = await DeskFleetBridge.windowBootstrap().catch(
     (): WindowBootstrapResult => ({ supportsMultipleWindows: false }),
   )
@@ -83,9 +91,20 @@ if (Capacitor.getPlatform() === "ios") {
   adapter.iosScreenShare = createCapacitorIosScreenShareApi()
 }
 const clientPlugins: PluginDefinition[] = []
+if (nativePlatform === "ios" || nativePlatform === "android") {
+  clientPlugins.push(provideClientStaticApi("app-icon", appIconApiKey, createCapacitorAppIconApi()))
+}
+if (nativePlatform === "ios" || nativePlatform === "android") {
+  clientPlugins.push(
+    createStaticIncomingShareClientPlugin(createCapacitorIncomingShareApi(CapacitorShareTarget, DeskFleetBridge)),
+  )
+}
 if (Capacitor.isNativePlatform() && adapter.central) {
+  const platform = Capacitor.getPlatform()
   clientPlugins.push(createStaticPortsClientPlugin(createCapacitorPortsApi(adapter.central)))
-  adapter.nativeDesktop = createCapacitorNativeDesktopApi(adapter.central)
+  adapter.nativeDesktop = createCapacitorNativeDesktopApi(adapter.central, DeskFleetBridge, {
+    multiSession: platform === "ios",
+  })
   adapter.networkDiagnostics = createCapacitorNetworkDiagnosticsApi(
     adapter.central as HttpCentralClient,
     undefined,
@@ -94,7 +113,6 @@ if (Capacitor.isNativePlatform() && adapter.central) {
       return i18n.global.t("developerSettings.noStunServer")
     },
   )
-  const platform = Capacitor.getPlatform()
   if (platform === "ios" || platform === "android") {
     const pushNotificationsEnabled = useFeatureGate("mobile_push_notifications")
     const pushNotifications = createCapacitorPushNotifications({

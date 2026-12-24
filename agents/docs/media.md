@@ -657,22 +657,52 @@ mutual support.
 
 ### Congestion-driven bitrate
 
-Sending desktop peers install GCC/TWCC and a desktop pacer before the default
-NACK/report/TWCC-receiver interceptors. Standard codecs start at 1.5 Mb/s.
-The pacer caps initial video at 550 kb/s for up to 400 ms or until feedback
-changes the target. It then follows 1.15 times the transport target with a
-4,800-byte burst limit. PyroWave retains its verified LAN budget and 2.5 times
-pacing multiplier.
+Each desktop video sender runs one [Rust port of GoogCC](https://docs.rs/goog_cc/0.1.4/goog_cc/)
+in packet-feedback mode. Its delay, throughput, loss and probe estimators own
+the transport target. The capture worker subscribes to that target and the
+pacer consumes the controller's separate pacing rate and probe requests.
+Receive-only and DataChannel-only peers do not start a controller. The Rust
+port owns a non-Send estimator, so the transport hands off ordered batches
+through a bounded channel to a dedicated thread. A full channel skips the
+measurement batch so ICE, input and RTP keep flowing. Closing that peer drops
+the only producer and ends its worker. On Windows the worker requests a 1 ms
+timer period from the first media batch until it exits. A coarse timer tick
+can otherwise exceed the 10 ms lateness limit between probe bursts.
 
-`ReportingEstimator` publishes the same transport target to the pacer and the
-capture worker. During startup, TWCC packet spacing can identify a bottleneck
-before a full window arrives. Every 400 ms the standard-codec controller
-compares acknowledged bytes, missing packets, arrival order, feedback age
-and the GCC estimate. It cuts the target when a queue builds. After a hold
-period it probes with real media when the stream is busy and the queue has
-drained. An idle screen generates no padding. Feedback age includes the
-receiver reporting timer. Its excess over the observed minimum estimates
-queueing delay. ICE pair RTT is measured separately.
+The pacer releases RTP before TWCC numbering. The transport then records the
+final RTP size and actual departure time. Feedback uses the receiver's own
+unwrapped clock for interarrival deltas. The local feedback round trip also
+informs NACK deadlines. A later report releases earlier bytes in flight.
+Send history retains two seconds of timestamps across 16-bit sequence wraps.
+Receiver timing associates each feedback range with a send cycle, including
+missing statuses. Ambiguous untimed reports cannot mark a reused number lost.
+A gap between feedback datagrams provides no evidence of forward loss.
+Same-SSRC repairs count against send budgets. A duplicate may be rejected
+before TWCC sees it, so only an acknowledged repair supplies a second delivery
+observation.
+
+Standard codecs start at 550 kb/s with a 100 kb/s to 100 Mb/s transport range
+and 1.1 times pacing. Using the same start rate for capture and GoogCC leaves
+room for the first probe on narrow links. PyroWave starts at 200 Mb/s with a 50–500 Mb/s range
+and 2.5 times pacing. The pacer charges actual sends to a time-based budget
+with a 40 ms burst window capped at 63,000 bytes. It carries up to 500 ms of
+debt. The queue admission rules below handle backpressure. Congestion-window
+pushback is disabled because the port's periodic update substitutes the
+window size for actual outstanding data and can cut the target while idle.
+
+GoogCC requests one initial probe at three times the starting rate and can
+request further clusters after feedback. This avoids consecutive startup
+bursts that block subsequent frames while their pacing debt drains. A sender
+using less than its transport allocation can qualify for application-limited
+region (ALR) probing at two-second intervals and three times the estimate.
+The controller decides whether the network state permits probing. Pending
+requests retain the five newest clusters in order. Each cluster starts its
+own burst schedule on its first departure. The pacer requires enough media
+in one sample for a cluster. For clusters up to 20
+packets the codec can produce up to 16 extra fragments and the pacer can add
+RFC 8285 extension padding to real RTP packets. Larger clusters require
+original media bytes. No synthetic media or independent padding stream runs
+while the screen is idle.
 
 Each standard-codec subscriber reserves 10% plus 4 kb/s for transport and
 control. Active audio also reserves 24 kb/s for packet overhead and 16–128 kb/s
@@ -721,7 +751,7 @@ RTCP bypasses pacing, and TWCC/send history still record actual release times.
 Capture timestamp gaps are preserved in RTP across skipped raw frames.
 Sends taking at least 150 ms emit a debug diagnostic with media kind, encoded
 byte count and elapsed send time. Structured debug logs record transport
-targets, delivery rate, queue delay, original and retransmitted bytes, rejected
+targets, feedback RTT, loss, queue delay, original and retransmitted bytes, rejected
 repairs and receiver timing. Viewer progress events distinguish freezes with
 incoming video from a silent desktop and record recovery duration. These
 diagnostics exclude screen contents, input payloads and clipboard text.
@@ -836,6 +866,31 @@ including server-provided STUN/TURN configuration. The daemon checks the
 to authorized Team members currently carry both actions; a stream-only grant
 cannot inject input.
 
+## Host privacy screen
+
+The desktop client can cover its local displays while a non-preview remote
+desktop viewer is connected. The cover identifies DeskFleet and offers a local
+emergency shortcut (`⌘⌥⇧Esc` on macOS, `Ctrl+Alt+Shift+Esc` elsewhere). Pressing
+it calls the local daemon's `desktopDisconnect` control method to close every
+remote desktop peer, then locks the local OS session through the native
+`lockScreen` binding (`SACLockScreenImmediate` on macOS, `LockWorkStation` on
+Windows, and `loginctl lock-session` with an `xdg-screensaver lock` fallback on
+Linux). The shortcut is registered only while covers are visible, and covers
+hide while Electron reports the OS screen locked; normal cover behavior resumes
+after unlock if a remote desktop session is still active. See the
+[desktop privacy screen guide](../../apps/desktop/README.md#privacy-screen) for
+the preference and window behavior.
+
+The cover windows are excluded from capture so the remote viewer still receives
+the desktop: Windows applies Chromium's `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` through
+`setContentProtection`, while macOS capture filters out on-screen
+`SCWindow`s titled `DeskFleet Privacy Screen` when building the
+`SCContentFilter`. The daemon counts only started desktop peers whose start
+options omit `preview`, so thumbnail previews never activate the cover. The
+count is delivered with the local control handshake and through
+`desktopViewersChanged` events; closing a peer, stopping capture on a terminal
+stream error, or revoking it decrements the count.
+
 ## Native desktop window
 
 The Linux, Windows, and macOS Electron clients and native Android/iOS clients
@@ -847,9 +902,10 @@ it does not navigate through the embedded desktop page. Preview cards display
 native startup progress and retryable launch errors independently of preview
 stream errors. Browser and PWA clients keep the embedded viewer. Team
 authorization applies to both paths.
-Electron opens `deskfleet-viewer`, a Rust executable whose thin entry
+Electron opens `deskfleet-native-ui viewer`, a Rust executable whose thin entry
 point calls the reusable `deskfleet-desktop-viewer` library. The desktop UI uses
-a GPUI Fast window with a pure-Rust NSH floating toolbar.
+a GPUI Fast window with shared NSH floating controls authored declaratively in
+`crates/desktop-viewer/ui/*.tsx` and compiled at build time by `nsh-bundler`.
 The viewer owns its window, receive-only WebRTC peer, decoder, and GPU
 presentation. The native receive path supports AV1 Main, HEVC Main,
 H.264 constrained baseline, PyroWave, optional mouse/keyboard control, and a receive-only Opus track
@@ -913,9 +969,10 @@ handled locally before remote input; entering the controls, pausing control,
 losing window focus, or closing the
 window releases remote keys and mouse buttons. Video coordinates exclude
 letterboxing and use the window's logical coordinate space. NSH exchanges only
-control state and actions with the host: decoded frames stay in Rust and never
-cross the NSH engine as UI props or JavaScript data. This UI does not enable
-NSH's JavaScript, WebView, or built-in video runtimes.
+control state and actions with the host through the `deskfleet/viewer` native
+module (`ViewerBridge` and `ViewerIcon`): decoded frames stay in Rust and never
+cross the NSH engine as UI props or JavaScript data. The viewer enables only
+NSH's `js-core` TSX runtime, without WebView or built-in video runtimes.
 On Linux compositors requiring client-side decorations, the host provides a
 local title bar and resize borders; these regions are excluded from remote
 video input. On every platform, points outside the GPUI client content remain
@@ -949,13 +1006,16 @@ sends one ordered chord. The optional NSH module entry exposes
 `ViewerControls.effects(stateJson, actionJson)` to NSH consumers. DeskFleet links
 the crate through Cargo in each of its existing host builds.
 
-The pure-Rust `nsh_controls` component tree and `nsh_keyboard` panel are shared by
-desktop, Android, and iOS. `nsh_toolbar` mounts them in GPUI; `nsh_android` and
-`ios_controls` mount them in NSH's native Android and UIKit backends. Each view
-owns its state subscription and action callback. Mobile hosts supply safe-area
-and keyboard-adjusted bounds, route controls locally, and retain their existing
-video surfaces and system IME editors. NSH does not own the video pipeline or
-the receiving peer. These native viewers do not enable NSH's JavaScript runtime.
+The declarative TSX control tree under `crates/desktop-viewer/ui/` is bundled at
+build time by `nsh-bundler` and shared across desktop (GPUI), Android, iOS, and
+HarmonyOS. `nsh_tsx` provides the thin `deskfleet/viewer` native UI set
+(`ViewerBridge` and `ViewerIcon`); `nsh_toolbar`, `nsh_android`, `ios_controls`,
+and `nsh_ohos` mount the bundle on each platform's NSH backend. Pure UI state and
+layout—including `<Popover>` panel anchoring and dismissal, toolbar collapse and
+dragging, Hacker Keyboard visibility, and safe-area/IME inset avoidance—live
+entirely in TSX, while hosts retain ownership of video surfaces, system IME
+editors, and `deskfleet-viewer-controls` session/input effects. NSH does not own
+the video pipeline or the receiving peer.
 
 Electron's main process owns Team authorization, capability discovery, peer
 grants, signaling, and remote capture startup. It exchanges only control,
@@ -1175,10 +1235,10 @@ latency by themselves.
 
 ### Build and validation
 
-`mise run desktop:dev` builds the native viewer alongside the native addon.
-Linux, Windows, and macOS packaging stage the release viewer executable outside ASAR
-(`native/deskfleet-viewer.exe` on Windows). On macOS it lives at
-`Contents/Resources/native/deskfleet-viewer` and is included in application
+`mise run desktop:dev` builds the native UI host alongside the native addon.
+Linux, Windows, and macOS packaging stage the release `deskfleet-native-ui` executable outside ASAR
+(`native/deskfleet-native-ui.exe` on Windows). On macOS it lives at
+`Contents/Resources/native/deskfleet-native-ui` and is included in application
 signing. The Linux client also
 needs the GStreamer app, RTP, matching codec parser, video conversion, and hardware decoder
 plugins on the receiving machine.
@@ -1203,7 +1263,7 @@ an attached UI Automation client. The smoke test uses the same launch function
 as Electron so these process options are covered by runtime checks.
 
 ```sh
-mise run viewer:build
+mise run native-ui:build
 mise run desktop:smoke-native-viewer
 DESKFLEET_SMOKE_CODEC=h265 mise run desktop:smoke-native-viewer
 DESKFLEET_SMOKE_CODEC=av1 mise run desktop:smoke-native-viewer
@@ -1317,7 +1377,7 @@ mise run desktop:smoke-native-viewer
 ```
 
 `DESKFLEET_SMOKE_VIEWER` can select the executable inside a packaged app instead
-of `target/debug/deskfleet-viewer`, allowing the same WebRTC/decode/window/cleanup
+of `target/debug/deskfleet-native-ui`, allowing the same WebRTC/decode/window/cleanup
 smoke to validate the packaged binary.
 
 On the macOS ARM64 implementation host, all 14 viewer tests passed, including

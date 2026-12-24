@@ -2,9 +2,10 @@
 //! order on its UI thread, against the same window that supplied the snapshot.
 
 mod action;
+pub mod icons;
 mod policy;
 
-pub use action::{Action, CodecPreference, Panel, Status, ToolbarAction};
+pub use action::{Action, CodecPreference, Status, ToolbarAction, VideoRotation};
 pub use policy::{ControlState, Effect, HostEvent, InputAvailability, MODIFIERS, TextFocusState};
 
 use nsh_core::prelude::*;

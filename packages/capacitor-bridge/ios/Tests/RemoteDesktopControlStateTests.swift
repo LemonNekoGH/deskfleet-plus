@@ -10,13 +10,14 @@ final class RemoteDesktopControlStateTests: XCTestCase {
         for flag in ["control", "inputReady", "secureAttention"] {
             XCTAssertEqual(ui[flag] as? Bool, false, flag)
         }
-        for flag in ["relativeMouse", "paused", "dragging", "keyboardOpen", "hackerOpen", "pasteShift", "reverseScroll"] {
+        for flag in ["relativeMouse", "paused", "dragging", "keyboardOpen", "pasteShift", "reverseScroll", "drawer"] {
             XCTAssertEqual(snapshot[flag] as? Bool, false, flag)
         }
-        for flag in ["mobile", "autoKeyboard", "clipboardSharing", "fullscreen", "pinchZoom"] {
+        for flag in ["mobile", "autoKeyboard", "clipboardSharing", "fullscreen", "canDrawer", "pinchZoom"] {
             XCTAssertEqual(snapshot[flag] as? Bool, true, flag)
         }
         XCTAssertEqual(snapshot["modifiers"] as? [Bool], [false, false, false, false])
+        XCTAssertEqual(snapshot["insets"] as? [Double], [0, 0, 0, 0])
     }
 
     func testSnapshotUsesCurrentSessionAndFlagsWithoutALayoutPass() throws {
@@ -30,11 +31,12 @@ final class RemoteDesktopControlStateTests: XCTestCase {
         state.dragging = true
         state.keyboardOpen = true
         state.autoKeyboard = false
-        state.hackerOpen = true
         state.pasteShift = true
         state.reverseScroll = true
         state.clipboardSharing = false
         state.fullscreen = false
+        state.drawer = true
+        state.insets = [0, 14, 0, 0]
         state.pinchZoom = false
         state.modifiers.apply([true, true, false, true])
 
@@ -44,13 +46,14 @@ final class RemoteDesktopControlStateTests: XCTestCase {
         XCTAssertEqual(ui["control"] as? Bool, true)
         XCTAssertEqual(ui["inputReady"] as? Bool, false)
         XCTAssertEqual(ui["displayId"] as? Int, 9)
-        for flag in ["relativeMouse", "paused", "dragging", "keyboardOpen", "hackerOpen", "pasteShift", "reverseScroll"] {
+        for flag in ["relativeMouse", "paused", "dragging", "keyboardOpen", "pasteShift", "reverseScroll", "drawer", "canDrawer"] {
             XCTAssertEqual(snapshot[flag] as? Bool, true, flag)
         }
         for flag in ["autoKeyboard", "clipboardSharing", "fullscreen", "pinchZoom"] {
             XCTAssertEqual(snapshot[flag] as? Bool, false, flag)
         }
         XCTAssertEqual(snapshot["modifiers"] as? [Bool], [true, true, false, true])
+        XCTAssertEqual(snapshot["insets"] as? [Double], [0, 14, 0, 0])
         XCTAssertEqual((previous["ui"] as? [String: Any])?["inputReady"] as? Bool, true)
         XCTAssertEqual(previous["paused"] as? Bool, false)
     }

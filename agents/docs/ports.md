@@ -39,7 +39,7 @@ association. A Worktree does not provide a separate network namespace.
 An Agent running on another enrolled Machine can start a forward when the
 target host explicitly enables **Allow Agents on other machines to forward
 ports on this computer**. Headless hosts use
-`deskfleet-daemon settings set remoteAgents.allowPortForwarding true`.
+`deskfleet-daemon settings set remoteAgents.allowPortForwarding true --global`.
 The switch defaults to off across all registrations and is independent of
 read, operate and Super Agent access. Enabling it permits access to any
 loopback TCP service, including those that rely on local-only access.
@@ -159,6 +159,10 @@ queue ahead of bulk `Data`/`Fin` frames (preserving per-connection `Data` before
 non-blocking `try_send` and wait on `writable` only while still draining the
 control queue, so a soft capacity wake that is spent on `Window` credits cannot
 leave a blocking `Data`/`Fin` send holding the sender without returning credits.
+When outstanding sits below the soft send cap but still cannot fit the next
+chunk, the sender yields (and only sleeps if outstanding stops decreasing)
+instead of re-awaiting `writable`, which would return immediately and throttle
+Windows transfers to the timer quantum.
 For `localhost` targets, the responder probes `[::1]` and `127.0.0.1` concurrently
 with a 15 ms Happy Eyeballs stagger on first connect and caches the winning
 loopback family per bridge, automatically falling back to the other family if a

@@ -287,7 +287,7 @@ test("pinned iOS unkernel + V8 TXM artifacts, build.rs, CI workflow, Xcode wirin
   assert.match(pbxproj, /StikJIT\.xcframework.*platformFilter = ios;/)
   assert.doesNotMatch(pbxproj, /unkernel\.wasm|libqemu|iSHJITHelper|fw_payload\.bin|arm64emu/i)
   const provMatches = pbxproj.match(/PROVISIONING_PROFILE_SPECIFIER/g) ?? []
-  assert.equal(provMatches.length, 2)
+  assert.equal(provMatches.length, 3)
 
   const notices = readFileSync(join(repoRoot, "THIRD_PARTY_NOTICES.md"), "utf8")
   assert.match(notices, /V8/i)

@@ -7,6 +7,7 @@ import {
   type PluginDefinition,
 } from "@deskfleet/client/core/plugin-host"
 import { getClientContainer } from "@deskfleet/client/platform"
+import { resolveActiveThemeEntry } from "@deskfleet/client/seasonal"
 import { CLIENT_SYSTEM_SDK_KEYS } from "@deskfleet/client/sdk/system/index"
 import {
   createContainer,
@@ -31,6 +32,11 @@ import {
   type CommentOriginContribution,
   type CommentsSdk,
 } from "../sdk/comments.ts"
+import {
+  themeSdkKey,
+  type ThemeSdk,
+  type UiThemeContribution,
+} from "../sdk/themes.ts"
 import {
   systemWindowsKey,
   UI_SYSTEM_SDK_KEYS,
@@ -76,7 +82,6 @@ export interface UiShellHandle {
 export const uiShellInjectionKey: InjectionKey<UiShellHandle> = Symbol("deskfleet.uiShell")
 
 let defaultUiShell: UiShellHandle | undefined
-let ownedFallbackUiShell: UiShellHandle | undefined
 const scopedUiShellStack: UiShellHandle[] = []
 
 function matchesWindowTarget(
@@ -98,6 +103,7 @@ function createRegistryState(): UiShellRegistryState {
     activeWindowHosts: shallowRef<readonly ActiveWindowHostRecord[]>([]),
     lastWindowOpenRequest: shallowRef<DispatchedCustomWindowRequest | undefined>(),
     commentOrigins: shallowRef<readonly CommentOriginContribution[]>([]),
+    themes: shallowRef<readonly UiThemeContribution[]>([]),
   }
 }
 
@@ -227,6 +233,29 @@ export function createUiShellContainer(options: CreateUiShellOptions = {}): UiSh
     },
   })
 
+  provide(container, themeSdkKey, {
+    dependsOn: { state: uiShellStateCoreKey },
+    build({ dependsOn }): ThemeSdk {
+      return {
+        themes: dependsOn.state.themes,
+        registerTheme(contribution) {
+          assertValidPluginId(contribution.id)
+          dependsOn.state.themes.value = [
+            ...dependsOn.state.themes.value.filter(entry => entry.id !== contribution.id),
+            contribution,
+          ]
+          return () => {
+            dependsOn.state.themes.value =
+              dependsOn.state.themes.value.filter(entry => entry !== contribution)
+          }
+        },
+        resolveActive(preference, date) {
+          return resolveActiveThemeEntry(dependsOn.state.themes.value, preference, date)
+        },
+      }
+    },
+  })
+
   // Defer the builtin plugin module graph (ports UI → recoverable async → spring)
   // until `start()` so renderer test setup can import this container without
   // evaluating real Vue ahead of vapor directive mocks.
@@ -262,10 +291,6 @@ export function provideUiShell(app: App, handle: UiShellHandle): void {
 }
 
 export function configureDefaultUiShell(handle: UiShellHandle | undefined): void {
-  if (ownedFallbackUiShell && ownedFallbackUiShell !== handle) {
-    void ownedFallbackUiShell.dispose()
-    ownedFallbackUiShell = undefined
-  }
   defaultUiShell = handle
 }
 
@@ -287,12 +312,8 @@ export function getActiveUiShell(): UiShellHandle | undefined {
 
 export function useUiShell(): UiShellHandle {
   const active = getActiveUiShell()
-  if (active) return active
-  const fallback = createUiShellContainer()
-  ownedFallbackUiShell = fallback
-  defaultUiShell = fallback
-  void fallback.start()
-  return fallback
+  if (!active) throw new Error("The DeskFleet UI shell container has not been configured")
+  return active
 }
 
 export function getActiveCommentsSdk(
@@ -300,5 +321,13 @@ export function getActiveCommentsSdk(
 ): CommentsSdk | undefined {
   if (!shell) return undefined
   const resolved = peek(shell.container, commentsSdkKey)
+  return resolved.kind === "resolved" ? resolved.value : undefined
+}
+
+export function getActiveThemeSdk(
+  shell: UiShellHandle | undefined = getActiveUiShell(),
+): ThemeSdk | undefined {
+  if (!shell) return undefined
+  const resolved = peek(shell.container, themeSdkKey)
   return resolved.kind === "resolved" ? resolved.value : undefined
 }
