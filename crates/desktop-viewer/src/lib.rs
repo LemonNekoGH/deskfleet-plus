@@ -62,10 +62,6 @@ mod ios_pointer;
 mod ios_window;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod macos_decoder;
-#[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos", test))]
-mod mobile_layout;
-#[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos", test))]
-mod mobile_overlay;
 #[cfg(target_os = "android")]
 mod nsh_android;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
@@ -74,14 +70,13 @@ mod nsh_controls;
 mod nsh_keyboard;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
 mod nsh_keyboard_focus;
-#[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
-mod nsh_layout;
 #[cfg(target_env = "ohos")]
 mod nsh_ohos;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
 mod nsh_session_state;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
 mod nsh_toolbar;
+mod nsh_tsx;
 mod nsh_ui;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
 mod nsh_video;
@@ -99,6 +94,7 @@ mod queue;
 mod receive_health;
 #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
 mod renderer;
+mod rotation;
 #[cfg(any(
     target_os = "windows",
     target_os = "macos",
@@ -112,7 +108,7 @@ mod session;
 mod session_manager;
 mod stream_stats;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
-mod window_branding;
+pub mod window_branding;
 #[cfg(target_os = "windows")]
 mod windows_decoder;
 mod yuv_pipeline;

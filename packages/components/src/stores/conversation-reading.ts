@@ -2,12 +2,19 @@ import { defineStore } from "pinia"
 import { computed, inject, reactive, type InjectionKey } from "vue"
 
 export interface ConversationReading {
-  scroll?: { top: number; bottom: boolean }
+  scroll?: { top: number; bottom: boolean; anchor?: { row: string; seq?: string; offset: number } }
   rowHeights: Map<string, number>
   disclosures: Record<string, boolean | null>
+  textLimits?: Map<string, number>
 }
 export function createConversationReading(): ConversationReading {
   return { disclosures: {}, rowHeights: new Map() }
+}
+
+/** Keep Vue's reactive Map and retain measurements in first-seen order. */
+export function rememberRowHeight(heights: Map<string, number>, id: string, height: number): void {
+  heights.set(id, height)
+  if (heights.size > 512) heights.delete(heights.keys().next().value!)
 }
 
 export const conversationReadingKey: InjectionKey<() => ConversationReading> = Symbol("conversation reading")

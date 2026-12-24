@@ -2,7 +2,7 @@ import type { ManagementMethod, ManagementMethods } from "@deskfleet/protocol/ma
 import type { RelayDeniedReason } from "./relay.ts"
 import type { PeerTelemetryEvent } from "./peer-telemetry.ts"
 import type { ProviderDisplaySnapshot } from "./providers.ts"
-import type { BillingInterval, BillingPlan, CreditRates, HostedPlan, PlanQuota, TeamBilling, TrialSettings, AdminTeamBillingPage, AdminTeamBillingQuery } from "./billing.ts"
+import type { BillingPlan, CheckoutRequest, CreditRates, HostedPlan, PlanQuota, TeamBilling, TrialSettings, AdminTeamBillingPage, AdminTeamBillingQuery } from "./billing.ts"
 import type { AccountDeletionRequestPage, AccountDeletionRequestQuery } from "./account-deletion.ts"
 import type { AiUsageQuery, TeamAiUsage, TeamAiUsageSessions } from "./ai-usage.ts"
 import type { RegisterSuperAgentMachineSessionInput, SuperAgentConclusion, SuperAgentConfig, SuperAgentConfigUpdate, SuperAgentHistory, SuperAgentMessageContent, SuperAgentSession, SuperAgentUsage } from "./super-agent.ts"
@@ -43,6 +43,8 @@ export interface GithubRepositoryItemsQuery {
   cursor?: string
 }
 export interface GithubRepositoryItemsPage { items: GithubRepositoryItem[]; nextCursor: string | null }
+export interface PromptSnippet { id: string; command: string; description: string; content: string }
+export interface PromptSnippetsSnapshot { snippets: PromptSnippet[]; revision: number; updatedAt: string | null }
 export interface AccountState { serverUrl: string; user?: AccountUser; siteAdmin: boolean }
 export type { SiteSettings, MarketingAttribution, TelemetryConsentUpdate, TurnSettings, CloudflareTurnSettings, CloudflareTurnSettingsUpdate, TeamTurnAvailability, TeamTurnSettings, TeamTurnSettingsUpdate } from "@deskfleet/protocol/generated/central-control"
 export type TeamRole = "owner" | "admin" | "member"
@@ -139,8 +141,10 @@ export interface CentralApi {
   setGithubActAsYou(enabled: boolean): Promise<GithubAppSettings>
   githubPullRequest(query: GithubPullRequestQuery): Promise<{ pullRequest: GithubPullRequest | null }>
   githubRepositoryItems(query: GithubRepositoryItemsQuery): Promise<GithubRepositoryItemsPage>
+  promptSnippets(): Promise<PromptSnippetsSnapshot>
+  updatePromptSnippets(snippets: PromptSnippet[]): Promise<PromptSnippetsSnapshot>
   billing(teamId: string): Promise<TeamBilling>
-  checkout(teamId: string, plan: "go" | "pro", requestId: string, interval?: BillingInterval): Promise<void>
+  checkout(teamId: string, request: CheckoutRequest): Promise<void>
   billingPortal(teamId: string): Promise<void>
   site(): Promise<SiteSettings>
   updateTelemetryConsent(update: TelemetryConsentUpdate): Promise<void>

@@ -142,6 +142,33 @@ test("snapshot compression is opt-in and preserves the subscription fence", asyn
   assert.deepEqual((await h.subscribe("plain")).result, large)
 })
 
+test("compact subscribers receive outline labels on attach and read receipts without changing other viewers", async t => {
+  const sessions = new Sessions()
+  const viewer = attach(sessions)
+  const legacy = attach(sessions)
+  t.after(() => { viewer.channel.close(); legacy.channel.close() })
+  const initialized = await viewer.initialize()
+  assert.equal(initialized.result.agentCapabilities._meta.deskfleet.historyRanges, true)
+  await legacy.initialize()
+  const full: AgentSnapshot = { ...snapshot, inputs: Array.from({ length: 7 }, (_, i) => ({
+    id: String(i + 1), sessionId: "1", submissionCommandId: String(i + 1), author: actor,
+    content: [{ type: "text", text: "🔍".repeat(150) }, { type: "image", mimeType: "image/png", data: "x".repeat(4096) }],
+    acceptedSeq: String(i + 1), state: i === 1 ? "pending" : "delivered", requestedDelivery: "backlog", createdAt: now,
+  })) }
+  sessions.handler = async () => full
+  viewer.request("compact", "_deskfleet/session/subscribe", { sessionId: "1", compact: true, responseEncoding: "gzip" })
+  const encoded = (await viewer.waitFor(message => message.id === "compact")).result
+  const compact = JSON.parse(gunzipSync(Buffer.from(encoded.data, "base64")).toString())
+  assert.equal(compact.compact, true)
+  assert.deepEqual(compact.inputs[0], { ...full.inputs[0], contentPreview: true, content: [{ type: "text", text: "🔍".repeat(120) }] })
+  assert.deepEqual(compact.inputs[1], full.inputs[1])
+  assert.deepEqual(compact.inputs.slice(-4), full.inputs.slice(-4))
+  viewer.request("read", "_deskfleet/session/read", { sessionId: "1", throughSeq: "7" })
+  assert.deepEqual((await viewer.waitFor(message => message.id === "read")).result, compact)
+  assert.deepEqual((await legacy.subscribe()).result, full)
+  assert.equal(full.inputs[0]!.content.length, 2)
+})
+
 test("history pages count UTF-8 NDJSON bytes before gzip and still advance across an indivisible event", async t => {
   const h = attach()
   t.after(() => h.channel.close())
@@ -779,4 +806,105 @@ test("rejected subscriptions do not read auth snapshots or publish live auth and
   live.auth("1", 2, null)
   await delay(1)
   assert.equal(h.messages.some(message => message.method === "_deskfleet/session/live"), false)
+})
+
+test("unsubscribe detaches the Session, cancels mirrored permissions, and allows re-subscribing", async t => {
+  const live = new AgentLiveState()
+  const attached: string[] = []
+  const detached: string[] = []
+  const sessions = new Sessions() as Sessions & Pick<AgentChannelSessions, "onLive" | "live" | "subscribed" | "unsubscribed">
+  sessions.onLive = listener => live.onUpdate(listener)
+  sessions.live = id => live.current(id)
+  sessions.subscribed = sessionId => attached.push(sessionId)
+  sessions.unsubscribed = sessionId => detached.push(sessionId)
+  sessions.handler = async () => ({ ...snapshot, permissions: [permission("perm-1")] })
+  const h = attach(sessions)
+  t.after(() => h.channel.close())
+  await h.initialize()
+  await h.subscribe()
+  const prompt = await h.waitFor(message => message.method === "session/request_permission")
+  assert.deepEqual(attached, ["1"])
+
+  h.request("unsub", "_deskfleet/session/unsubscribe", { sessionId: "1" })
+  assert.equal((await h.waitFor(message => message.id === "unsub")).result, null)
+  const cancelled = await h.waitFor(message => message.method === "$/cancel_request")
+  assert.equal(cancelled.params.requestId, prompt.id)
+  assert.deepEqual(detached, ["1"])
+
+  const countBefore = h.messages.length
+  sessions.emit({ sessionId: "1", seq: "1", kind: "acp", createdAt: now, payload: { sessionId: "provider", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ignored" } } } })
+  sessions.emit(event("2", permission("perm-2")))
+  for (const listener of sessions.previewListeners) {
+    listener({ sessionId: "1", streamId: "s1", baseSeq: "2", offset: 0, events: [{ sessionId: "1", kind: "acp", createdAt: now, payload: { sessionId: "provider", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "draft" } } } }] })
+  }
+  live.auth("1", 1, { kind: "api_key", label: "Later" })
+  await nextTurn()
+  await delay(1)
+  assert.equal(h.messages.length, countBefore)
+
+  // Re-subscribing restores streaming on the same channel.
+  sessions.handler = async () => snapshot
+  await h.subscribe("resub")
+  sessions.emit({ sessionId: "1", seq: "3", kind: "acp", createdAt: now, payload: { sessionId: "provider", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "restored" } } } })
+  await h.waitFor(message => message.method === "_deskfleet/session/event" && message.params.seq === "3")
+  assert.deepEqual(attached, ["1", "1"])
+})
+
+test("transcript-only unsubscribe drops ACP, preview, and live traffic while keeping control events and attachment", async t => {
+  const live = new AgentLiveState()
+  const detached: string[] = []
+  const sessions = new Sessions() as Sessions & Pick<AgentChannelSessions, "onLive" | "live" | "unsubscribed">
+  sessions.onLive = listener => live.onUpdate(listener)
+  sessions.live = id => live.current(id)
+  sessions.unsubscribed = sessionId => detached.push(sessionId)
+  const h = attach(sessions)
+  t.after(() => h.channel.close())
+  await h.initialize()
+  await h.subscribe()
+  await h.waitFor(message => message.method === "_deskfleet/session/live")
+
+  h.request("mute", "_deskfleet/session/unsubscribe", { sessionId: "1", mode: "transcript" })
+  assert.equal((await h.waitFor(message => message.id === "mute")).result, null)
+  assert.deepEqual(detached, [])
+
+  sessions.emit({ sessionId: "1", seq: "1", kind: "acp", createdAt: now, payload: { sessionId: "provider", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "muted" } } } })
+  for (const listener of sessions.previewListeners) {
+    listener({ sessionId: "1", streamId: "s1", baseSeq: "1", offset: 0, events: [{ sessionId: "1", kind: "acp", createdAt: now, payload: { sessionId: "provider", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "draft" } } } }] })
+  }
+  live.auth("1", 1, { kind: "api_key", label: "Muted" })
+  sessions.emit(event("2", permission("perm-2")))
+  await h.waitFor(message => message.method === "_deskfleet/session/event" && message.params.seq === "2")
+  assert.equal(h.messages.some(message => message.method === "_deskfleet/session/event" && message.params.seq === "1"), false)
+  assert.equal(h.messages.some(message => message.method === "_deskfleet/session/preview"), false)
+  assert.equal(h.messages.some(message => message.method === "_deskfleet/session/live" && message.params?.auth?.label === "Muted"), false)
+})
+
+test("unsubscribe during an in-flight subscribe suppresses buffered events, live status, and previews", async t => {
+  const detached: string[] = []
+  const sessions = new Sessions() as Sessions & Pick<AgentChannelSessions, "unsubscribed">
+  sessions.unsubscribed = sessionId => detached.push(sessionId)
+  sessions.pendingPreview = {
+    sessionId: "1", streamId: "s1", baseSeq: "0", offset: 0,
+    events: [{ sessionId: "1", kind: "acp", createdAt: now, payload: { sessionId: "provider", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "draft" } } } }],
+  }
+  const reading = deferred<AgentSnapshot>()
+  sessions.handler = async () => reading.promise
+  const h = attach(sessions)
+  t.after(() => h.channel.close())
+  await h.initialize()
+
+  h.request("sub", "_deskfleet/session/subscribe", { sessionId: "1" })
+  sessions.emit(event("1", permission("perm-1")))
+  h.request("unsub", "_deskfleet/session/unsubscribe", { sessionId: "1" })
+  assert.equal((await h.waitFor(message => message.id === "unsub")).result, null)
+  assert.deepEqual(detached, ["1"])
+
+  reading.resolve({ ...snapshot, permissions: [permission("perm-1")] })
+  assert.ok((await h.waitFor(message => message.id === "sub")).result)
+  await nextTurn()
+  await delay(1)
+  assert.equal(h.messages.some(message => message.method === "_deskfleet/session/event"), false)
+  assert.equal(h.messages.some(message => message.method === "_deskfleet/session/preview"), false)
+  assert.equal(h.messages.some(message => message.method === "_deskfleet/session/live"), false)
+  assert.equal(h.messages.some(message => message.method === "session/request_permission"), false)
 })

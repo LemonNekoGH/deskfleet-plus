@@ -121,7 +121,8 @@ impl NativeWindow {
     }
 }
 
-use crate::yuv_pipeline::YuvPipeline;
+use crate::rotation::{VideoRotation, rotated_dimensions};
+use crate::yuv_pipeline::{YuvPipeline, build_rotation_pipelines};
 use crate::zoom::Zoom;
 use crate::{Error, Frame, FramePixels, GpuTarget};
 
@@ -144,15 +145,15 @@ enum Image {
 
 pub(crate) struct Renderer {
     instance: wgpu::Instance,
-    surface: wgpu::Surface<'static>,
+    target: Option<(wgpu::Surface<'static>, NativeWindow)>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    pipeline: wgpu::RenderPipeline,
+    pipelines: [wgpu::RenderPipeline; 4],
+    packed_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     yuv: YuvPipeline,
     image: Option<Image>,
-    window: NativeWindow,
     pub(crate) video_size: (u32, u32),
 }
 
@@ -197,19 +198,68 @@ fn create_surface(
     }
 }
 
+/// Kept solely for `target_abi = "sim"` builds so automated iOS Simulator E2E acceptance
+/// tests can render live remote desktop video without physical device hardware.
+/// `wgpu 31` probes `MTLSimDevice` via `newIndirectCommandBufferWithDescriptor:maxCommandCount:options:`,
+/// which aborts inside `MTLReportFailure` on Simulator instead of returning `nil`.
+#[cfg(all(target_os = "ios", target_abi = "sim"))]
+#[allow(unsafe_code)]
+fn disable_simulator_icb_abort() {
+    use std::ffi::c_void;
+    use std::sync::Once;
+    static INIT: Once = Once::new();
+    extern "C" fn nil_icb(
+        _this: *mut objc2::runtime::AnyObject,
+        _cmd: objc2::runtime::Sel,
+        _desc: *mut c_void,
+        _max_count: usize,
+        _options: usize,
+    ) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+    INIT.call_once(|| {
+        // SAFETY: iOS Simulator's `MTLSimDevice` aborts inside `MTLReportFailure` when wgpu 31
+        // probes `newIndirectCommandBufferWithDescriptor:maxCommandCount:options:`. Returning
+        // nil makes wgpu's probe cleanly fall back to its per-draw indirect loop.
+        unsafe {
+            let cls = objc2::ffi::objc_getClass(c"MTLSimDevice".as_ptr());
+            if !cls.is_null() {
+                let sel =
+                    objc2::sel!(newIndirectCommandBufferWithDescriptor:maxCommandCount:options:);
+                let imp: objc2::runtime::Imp = std::mem::transmute::<
+                    extern "C" fn(
+                        *mut objc2::runtime::AnyObject,
+                        objc2::runtime::Sel,
+                        *mut c_void,
+                        usize,
+                        usize,
+                    ) -> *mut c_void,
+                    unsafe extern "C-unwind" fn(),
+                >(nil_icb);
+                objc2::ffi::class_replaceMethod(cls.cast_mut(), sel, imp, c"@@:@QQ".as_ptr());
+            }
+        }
+    });
+}
+
 impl Renderer {
     pub(crate) async fn new(window: NativeWindow, size: PhysicalSize<u32>) -> Result<Self, Error> {
-        let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        disable_simulator_icb_abort();
+        #[cfg(not(target_env = "ohos"))]
+        let instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
         #[cfg(target_env = "ohos")]
-        {
+        let instance_desc = {
             // Use OpenHarmony's universal EGL/GLES3 backend (`OHNativeWindow` + `libEGL.so`).
             // Probing Vulkan on HarmonyOS emulators aborts inside `libvulkan.so` loader
             // terminators (such as `terminator_GetPhysicalDeviceCooperativeMatrixPropertiesKHR`)
             // when virtualized ICDs advertise host extensions without guest entry points,
             // and `InstanceFlags::DEBUG` dereferences NULL in `libdgles.z.so`.
-            instance_desc.backends = wgpu::Backends::GL;
-            instance_desc.flags = wgpu::InstanceFlags::empty();
-        }
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            desc.backends = wgpu::Backends::GL;
+            desc.flags = wgpu::InstanceFlags::empty();
+            desc
+        };
         let instance = wgpu::Instance::new(instance_desc);
         let surface = create_surface(&instance, &window)?;
         Self::init(instance, surface, window, size).await
@@ -256,27 +306,14 @@ impl Renderer {
             label: Some("desktop pixels"),
             source: wgpu::ShaderSource::Wgsl(include_str!("video.wgsl").into()),
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("desktop video"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vertex"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fragment"),
-                compilation_options: Default::default(),
-                targets: &[Some(config.format.into())],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let (pipelines, packed_layout) = build_rotation_pipelines(
+            &device,
+            &shader,
+            "fragment",
+            config.format,
+            &[0],
+            "desktop video",
+        );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("desktop scale"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -287,17 +324,39 @@ impl Renderer {
         tracing::info!(adapter = ?adapter.get_info(), "native viewer GPU");
         Ok(Self {
             instance,
-            surface,
+            target: Some((surface, window)),
             device,
             queue,
             config,
-            pipeline,
+            pipelines,
+            packed_layout,
             sampler,
             yuv,
             image: None,
-            window,
             video_size: (0, 0),
         })
+    }
+
+    pub(crate) fn has_surface(&self) -> bool {
+        self.target.is_some()
+    }
+
+    pub(crate) fn detach_surface(&mut self) {
+        self.target = None;
+    }
+
+    pub(crate) fn attach_surface(
+        &mut self,
+        window: NativeWindow,
+        size: PhysicalSize<u32>,
+    ) -> Result<(), Error> {
+        self.target = None;
+        let surface = create_surface(&self.instance, &window)?;
+        self.config.width = size.width.max(1);
+        self.config.height = size.height.max(1);
+        surface.configure(&self.device, &self.config);
+        self.target = Some((surface, window));
+        Ok(())
     }
 
     pub(crate) fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -306,7 +365,9 @@ impl Renderer {
         }
         self.config.width = size.width;
         self.config.height = size.height;
-        self.surface.configure(&self.device, &self.config);
+        if let Some((surface, _)) = &self.target {
+            surface.configure(&self.device, &self.config);
+        }
     }
 
     pub(crate) fn surface_size(&self) -> PhysicalSize<u32> {
@@ -314,8 +375,12 @@ impl Renderer {
     }
 
     fn current_size(&self) -> PhysicalSize<u32> {
-        let width = u32::try_from(self.window.width().max(0)).unwrap_or(self.config.width);
-        let height = u32::try_from(self.window.height().max(0)).unwrap_or(self.config.height);
+        let (raw_w, raw_h) = self
+            .target
+            .as_ref()
+            .map_or((0, 0), |(_, window)| (window.width(), window.height()));
+        let width = u32::try_from(raw_w.max(0)).unwrap_or(self.config.width);
+        let height = u32::try_from(raw_h.max(0)).unwrap_or(self.config.height);
         PhysicalSize::new(
             if width > 0 { width } else { self.config.width },
             if height > 0 {
@@ -328,7 +393,10 @@ impl Renderer {
 
     pub(crate) fn acquire(&mut self) -> Result<Option<wgpu::SurfaceTexture>, Error> {
         use wgpu::CurrentSurfaceTexture as Current;
-        match self.surface.get_current_texture() {
+        let Some((surface, _)) = &self.target else {
+            return Ok(None);
+        };
+        match surface.get_current_texture() {
             Current::Success(texture) | Current::Suboptimal(texture) => Ok(Some(texture)),
             Current::Timeout | Current::Occluded => Ok(None),
             Current::Outdated => {
@@ -336,8 +404,11 @@ impl Renderer {
                 Ok(None)
             }
             Current::Lost => {
-                self.surface = create_surface(&self.instance, &self.window)?;
-                self.resize(self.current_size());
+                if let Some((_, window)) = self.target.take() {
+                    let surface = create_surface(&self.instance, &window)?;
+                    self.target = Some((surface, window));
+                    self.resize(self.current_size());
+                }
                 Ok(None)
             }
             Current::Validation => Err("GPU surface validation failed".into()),
@@ -388,7 +459,7 @@ impl Renderer {
             let view = texture.create_view(&Default::default());
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("desktop image"),
-                layout: &self.pipeline.get_bind_group_layout(0),
+                layout: &self.packed_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -427,7 +498,12 @@ impl Renderer {
         f64::from(self.device.limits().max_texture_dimension_2d)
     }
 
-    pub(crate) fn draw(&self, output: wgpu::SurfaceTexture, zoom: &Zoom) -> Result<(), Error> {
+    pub(crate) fn draw(
+        &self,
+        output: wgpu::SurfaceTexture,
+        zoom: &Zoom,
+        rotation: VideoRotation,
+    ) -> Result<(), Error> {
         let view = output.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
@@ -449,13 +525,14 @@ impl Renderer {
             });
             if let Some(image) = &self.image {
                 let (pipeline, group) = match image {
-                    Image::Packed(_, group) => (&self.pipeline, group),
-                    Image::Yuv(group) => (self.yuv.pipeline(), group),
+                    Image::Packed(_, group) => (&self.pipelines[rotation.quarter_turns()], group),
+                    Image::Yuv(group) => (self.yuv.pipeline(rotation), group),
                 };
                 let size = self.current_size();
                 let surface = (f64::from(size.width), f64::from(size.height));
+                let display_size = rotated_dimensions(self.video_size, rotation);
                 // A zoomed rect may start off-screen; wgpu clips it to the target.
-                let (x, y, width, height) = zoom.rect(surface, viewport(size, self.video_size));
+                let (x, y, width, height) = zoom.rect(surface, viewport(size, display_size));
                 pass.set_viewport(x as f32, y as f32, width as f32, height as f32, 0., 1.);
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, group, &[]);

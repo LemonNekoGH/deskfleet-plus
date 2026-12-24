@@ -75,8 +75,9 @@ DEB/RPM validation also runs after packaging builds in `ci.yml`.
   tests run in parallel. Linux uses `mise run test`, including the renderer Vitest
   project. macOS and Windows use `mise run ci:test:platform`: the same Rust, daemon,
   script, and desktop main/shared/client checks, without repeating the happy-dom renderer
-  project. Windows tests have a 45-minute job deadline to accommodate cold Rust
-  builds and cache upload. Linux and macOS tests have a 30-minute deadline.
+  project.   Windows tests have a 75-minute job deadline to accommodate cold Rust
+  builds after large dependency updates, the remaining desktop suites, smoke
+  steps, and cache upload. Linux and macOS tests have a 30-minute deadline.
   The Windows job exercises the release key generator and signer with a
   temporary ML-DSA-65 key. Rust verifies the resulting desktop service manifest
   and checks that tampering is rejected. Run it locally with
@@ -284,6 +285,7 @@ Configure these environment variables:
 | `SENTRY_URL` | Optional self-hosted Sentry URL; defaults to `https://sentry.io/`. |
 | `IOS_APP_PROFILE_NAME` | Exact name of the existing App Store Connect provisioning profile for `ai.yetanother.deskfleet`. |
 | `IOS_BROADCAST_PROFILE_NAME` | Exact name of the existing App Store Connect provisioning profile for `ai.yetanother.deskfleet.BroadcastUpload`. |
+| `IOS_SHARE_PROFILE_NAME` | Exact name of the existing App Store Connect provisioning profile for `ai.yetanother.deskfleet.ShareExtension`. |
 | `DESKFLEET_WINDOWS_SERVICE_PUBLIC_KEYS` | Comma-separated `<keyId>:<base64 DER SPKI>` ML-DSA-65 public keys compiled into the maintenance service. Required when signing Windows desktop service updates. |
 | `WINDOWS_SERVICE_SIGNING_KEY_ID` | Optional key ID matching `WINDOWS_SERVICE_SIGNING_KEY` (defaults to `v1`). |
 
@@ -384,7 +386,7 @@ architecture. nix-darwin installations use the matching arm64 or x64 ZIP and
 follow the instructions in the guide. DEB, RPM, Linux Nix, and Linux desktop
 archives appear only when the published release contains their assets. The Nix command
 uses that release's versioned flake URL. Homebrew uses the official tap for the
-desktop cask and, once the companion tap packaging lands, the daemon formula.
+desktop cask and the daemon formula.
 AUR links to the `deskfleet-bin` package page and remains available independently of
 GitHub release assets. Neither Homebrew nor AUR displays GitHub's release
 version as its own. Headless downloads remain separate server/daemon archives
@@ -429,13 +431,13 @@ action in Settings.
 ### iOS distribution signing and TestFlight
 
 Tagged iOS releases and signed rehearsals reuse one Apple Distribution identity
-and two existing App Store Connect provisioning profiles. The main app and
-BroadcastUpload extension each have their own profile; both profiles must contain
-the certificate in `IOS_DIST_CERT_P12` and the
+and three existing App Store Connect provisioning profiles. The main app,
+BroadcastUpload extension, and ShareExtension each have their own profile; all
+profiles must contain the certificate in `IOS_DIST_CERT_P12` and the
 `group.ai.yetanother.deskfleet` entitlement. In Apple Developer's Certificates,
 Identifiers & Profiles, an Admin or Account Holder creates these profiles once,
 selecting the explicit Bundle ID and the same distribution certificate for each.
-Set the two profile names in the production variables above. No profile file
+Set the three profile names in the production variables above. No profile file
 Secrets, Development certificates, device UDIDs, or development profiles are
 needed for this release path.
 
@@ -568,12 +570,6 @@ exposes `brew services`. Install with:
 brew install --cask yet-another-ai/tap/deskfleet
 brew install yet-another-ai/tap/deskfleet-daemon
 ```
-
-Intel desktop cask support and the daemon formula require the companion tap
-packaging in
-[`yet-another-ai/homebrew-tap#8`](https://github.com/yet-another-ai/homebrew-tap/pull/8).
-Merge that tap PR before relying on those install paths. The published tap
-already serves the Apple Silicon desktop cask.
 
 Packaging synchronization lives only in the tap. It runs on a schedule and by
 manual dispatch there; DeskFleet does not notify the tap and does not need a

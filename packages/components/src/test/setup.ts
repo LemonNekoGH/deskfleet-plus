@@ -13,6 +13,10 @@ if (document.compatMode !== "CSS1Compat") {
 const api: DeskfleetDesktopApi = {
   platform: "linux",
   locale: "en-US",
+  application: {
+    restart: async () => {},
+    capturePage: async () => null,
+  },
   providers: {
     list: async () => ({
       revision: "test-settings",
@@ -56,6 +60,7 @@ const api: DeskfleetDesktopApi = {
     getLaunchAtStartup: async () => ({ available: false, enabled: false }),
     setLaunchAtStartup: async (enabled) => ({ available: true, enabled }),
     getKeepAwake: async () => ({ enabled: false }),
+    getPrivacyScreen: async () => ({ enabled: false }),
     getHostSettings: async () => ({
       values: defaultHostSettings(),
       context: {
@@ -80,6 +85,7 @@ const api: DeskfleetDesktopApi = {
     }),
     chooseHostSettingDirectory: async () => null,
     setKeepAwake: async (enabled) => ({ enabled }),
+    setPrivacyScreen: async (enabled) => ({ enabled }),
     getAutoDownloadUpdates: async () => ({ enabled: true, pauseOnMetered: true, installOnQuit: true, installSource: "desktop_installer" }),
     setAutoDownloadUpdates: async (enabled) => ({ enabled, pauseOnMetered: true, installOnQuit: true, installSource: "desktop_installer" }),
     setPauseUpdatesOnMetered: async (pauseOnMetered) => ({ enabled: true, pauseOnMetered, installOnQuit: true, installSource: "desktop_installer" }),
@@ -140,6 +146,13 @@ vi.stubGlobal("Image", class {
 })
 // Keep accidental renderer fetches local; avatars no longer use fetch for Gravatar.
 vi.stubGlobal("fetch", vi.fn(async () => new Response("404 Not Found", { status: 404, headers: { "content-type": "text/html" } })))
+// Happy DOM has no 2D canvas; @git-diff-view measures monospace text with it.
+const canvasGetContext = HTMLCanvasElement.prototype.getContext
+HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, contextId: string, ...args: unknown[]) {
+  return canvasGetContext.call(this, contextId as "2d", ...args as []) ?? (contextId === "2d" ? {
+    font: "", measureText: (text: string) => ({ width: String(text).length * 7 }),
+  } : null)
+} as typeof canvasGetContext
 // Icon chunks are hundreds of SVG modules. Finish that import before a worker exits.
 await loadProviderIcons()
 

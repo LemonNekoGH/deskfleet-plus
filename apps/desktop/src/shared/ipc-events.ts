@@ -1,6 +1,6 @@
 import { defineEventa, defineInvokeEventa, type InvokeEventa } from "@moeru/eventa"
 import type { AppearanceApi, AppearanceSettings } from "@deskfleet/client/appearance"
-import type { ApplicationEditAction, ApplicationExitDecision, ApplicationExitPrompt } from "@deskfleet/client/application"
+import type { ApplicationCaptureRect, ApplicationEditAction } from "@deskfleet/client/application"
 import type { LocalApplicationsApi } from "@deskfleet/client/applications"
 import type { CentralApi, CentralEvent } from "@deskfleet/client/central"
 import { CENTRAL_METHODS } from "@deskfleet/client/central-bridge"
@@ -10,6 +10,7 @@ import type {
   FileResourceRequest, FilesApi, FileTransfer, TransferMiniApi,
 } from "@deskfleet/client/files"
 import type { GoogleTagMessage } from "@deskfleet/client/google-tag"
+import type { IncomingShare } from "@deskfleet/client/incoming-share"
 import type { LocalAgentState } from "@deskfleet/client/local-agent"
 import type { LocalChannelEvent, LocalChannelOpen } from "@deskfleet/client/local-channels"
 import type { NativeDesktopRequest } from "@deskfleet/client/native-desktop"
@@ -58,14 +59,12 @@ export const appearanceChangedEvent = defineEventa<AppearanceSettings>("deskflee
 export const applicationEvents = {
   restart: defineInvokeEventa<void, []>("deskfleet:application:restart"),
   edit: defineInvokeEventa<void, [ApplicationEditAction]>("deskfleet:application:edit"),
+  capturePage: defineInvokeEventa<Uint8Array | null, [ApplicationCaptureRect?]>("deskfleet:application:capturePage"),
   devtoolsIsOpen: defineInvokeEventa<boolean, []>("deskfleet:application:devtools:isOpen"),
   devtoolsToggle: defineInvokeEventa<boolean, [{ x: number; y: number }?]>("deskfleet:application:devtools:toggle"),
   devtoolsInspect: defineInvokeEventa<void, [{ x: number; y: number }]>("deskfleet:application:devtools:inspect"),
-  exitGetPrompt: defineInvokeEventa<ApplicationExitPrompt | null, []>("deskfleet:application:exit:getPrompt"),
-  exitRespond: defineInvokeEventa<void, [ApplicationExitDecision]>("deskfleet:application:exit:respond"),
 }
 export const applicationDevtoolsChangedEvent = defineEventa<boolean>("deskfleet:application:devtools:changed")
-export const applicationExitPromptChangedEvent = defineEventa<ApplicationExitPrompt | null>("deskfleet:application:exit:changed")
 export const googleTagEvents = { send: defineInvokeEventa<void, [GoogleTagMessage]>("deskfleet:google-tag:send") }
 export const applicationsEvents = defineApiEvents<LocalApplicationsApi, ["scan", "openWorkspace"]>("deskfleet:applications", ["scan", "openWorkspace"])
 export const networkDiagnosticsEvents = defineApiEvents<NetworkDiagnosticsApi, ["testNat"]>("deskfleet:network-diagnostics", ["testNat"])
@@ -83,12 +82,14 @@ export const speechEvent = defineEventa<SpeechEvent>("deskfleet:speech:event")
 export const settingsEvents = defineApiEvents<SettingsApi, [
   "get", "setLocalAgentEnabled", "getHostSettings", "patchHostSettings", "chooseHostSettingDirectory",
   "getLaunchAtStartup", "setLaunchAtStartup", "getKeepAwake", "setKeepAwake",
+  "getPrivacyScreen", "setPrivacyScreen",
   "getLinuxKeyring", "setLinuxKeyring", "getAutoDownloadUpdates", "setAutoDownloadUpdates",
   "setPauseUpdatesOnMetered", "setInstallUpdatesOnQuit",
   "getNotifications", "setNotifications", "getNotificationPermission", "requestNotificationPermission",
 ]>("deskfleet:settings", [
   "get", "setLocalAgentEnabled", "getHostSettings", "patchHostSettings", "chooseHostSettingDirectory",
   "getLaunchAtStartup", "setLaunchAtStartup", "getKeepAwake", "setKeepAwake",
+  "getPrivacyScreen", "setPrivacyScreen",
   "getLinuxKeyring", "setLinuxKeyring", "getAutoDownloadUpdates", "setAutoDownloadUpdates",
   "setPauseUpdatesOnMetered", "setInstallUpdatesOnQuit",
   "getNotifications", "setNotifications", "getNotificationPermission", "requestNotificationPermission",
@@ -124,3 +125,8 @@ export const centralEvents = defineApiEvents<CentralApi, typeof CENTRAL_METHODS>
 export const centralContextEvent = defineInvokeEventa<DesktopErrorReportingContext, []>("deskfleet:central:context")
 export const centralEvent = defineEventa<CentralEvent>("deskfleet:central:event")
 export const openNotificationSessionEvent = defineEventa<NotificationSessionTarget>("deskfleet:open-notification-session")
+export const incomingShareEvents = {
+  takePending: defineInvokeEventa<IncomingShare | null, []>("deskfleet:incoming-share:take"),
+  discard: defineInvokeEventa<void, [string]>("deskfleet:incoming-share:discard"),
+}
+export const incomingShareEvent = defineEventa<null>("deskfleet:incoming-share:changed")

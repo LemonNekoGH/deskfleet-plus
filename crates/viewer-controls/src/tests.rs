@@ -50,7 +50,7 @@ fn pause_clears_held_input_and_resume_requires_a_ready_peer() {
             effects(&state, ToolbarAction::ToggleControl),
             json!([
                 {"type":"release","value":false}, {"type":"paused","value":true},
-                {"type":"hackerOpen","value":false}, {"type":"keyboard","value":false}
+                {"type":"keyboard","value":false}
             ])
         );
         state["paused"] = json!(true);
@@ -109,7 +109,7 @@ fn drag_lock_and_display_changes_release_before_addressing_the_next_display() {
             }
         ),
         json!([{"type":"release","value":false}, {"type":"keyboard","value":false},
-               {"type":"hackerOpen","value":false}, {"type":"resetPointer"}])
+               {"type":"resetPointer"}])
     );
 }
 
@@ -176,6 +176,25 @@ fn queued_actions_use_the_current_capabilities_and_local_zoom_still_works_view_o
         effects(&state, ToolbarAction::SetControl(true))[1],
         json!({"type":"emit","value":{"type":"setControl","control":true}})
     );
+}
+
+#[test]
+fn rotation_works_view_only_and_resets_mobile_zoom() {
+    for mobile in [false, true] {
+        let mut state = window(mobile);
+        state["ui"]["control"] = json!(false);
+        let mut expected = vec![
+            json!({"type":"release","value":false}),
+            json!({"type":"rotation","value":"90"}),
+        ];
+        if mobile {
+            expected.push(json!({"type":"resetZoom"}));
+        }
+        assert_eq!(
+            effects(&state, ToolbarAction::SetRotation(VideoRotation::Deg90)),
+            json!(expected)
+        );
+    }
 }
 
 #[test]
@@ -279,6 +298,40 @@ fn remote_text_input_focus_auto_opens_respects_dismissal_and_auto_closes() {
         effects(&manual, focus(false, false, false, false)),
         json!([
             {"type":"textFocus","value":{"remoteFocused":false,"secure":false,"autoOpened":false,"dismissed":false}}
+        ])
+    );
+}
+
+#[test]
+fn drawer_toggle_requires_mobile_capability_and_releases_input_and_keyboard() {
+    assert_eq!(
+        effects(&window(false), ToolbarAction::ToggleDrawer),
+        json!([])
+    );
+    assert_eq!(
+        effects(&window(true), ToolbarAction::ToggleDrawer),
+        json!([])
+    );
+
+    let mut state = window(true);
+    state["canDrawer"] = json!(true);
+    state["keyboardOpen"] = json!(true);
+    assert_eq!(
+        effects(&state, ToolbarAction::ToggleDrawer),
+        json!([
+            {"type":"release","value":false},
+            {"type":"keyboard","value":false},
+            {"type":"drawer","value":true}
+        ])
+    );
+
+    state["drawer"] = json!(true);
+    state["keyboardOpen"] = json!(false);
+    assert_eq!(
+        effects(&state, ToolbarAction::ToggleDrawer),
+        json!([
+            {"type":"release","value":false},
+            {"type":"drawer","value":false}
         ])
     );
 }

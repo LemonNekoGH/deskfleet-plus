@@ -48,6 +48,7 @@ export function isPackagingPath(path: string): boolean {
     path.startsWith("patches/") ||
     /^apps\/desktop\/electron-builder(?:\.release)?\.yml$/u.test(path) ||
     path.startsWith("apps/desktop/build/") ||
+    path.startsWith("apps/desktop/native/macos-share/") ||
     /^apps\/desktop\/scripts\/stage-/u.test(path)
 }
 
@@ -142,7 +143,7 @@ export function hasMatchingChanges(raw: string, matcher: (path: string) => boole
 export function isPlatformPath(path: string): boolean {
   // Native app sources and resources already run on the corresponding mobile
   // platform. Project settings, build scripts and shared bridges stay broad.
-  if (/^apps\/web\/ios\/App\/(?:App|BroadcastUpload)\/.+\.(?:swift|plist|storyboard|entitlements)$/u.test(path) ||
+  if (/^apps\/web\/ios\/App\/(?:App|BroadcastUpload|ShareExtension)\/.+\.(?:swift|plist|storyboard|entitlements)$/u.test(path) ||
       /^apps\/web\/android\/app\/src\/[^/]+\/(?:(?:java|kotlin)\/.+\.(?:kt|java)|res\/.+\.(?:xml|png|webp))$/u.test(path) ||
       /^apps\/web\/ohos\/(?:entry\/src|AppScope\/resources)\/.+\.(?:ets|json|json5|png|webp|svg)$/u.test(path)) return false
   return path.endsWith(".rs") ||

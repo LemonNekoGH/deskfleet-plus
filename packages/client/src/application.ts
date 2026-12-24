@@ -22,17 +22,6 @@ export interface ApplicationExitPrompt {
   sessions: ExitRunningSession[]
 }
 
-export interface ApplicationExitDecision {
-  confirmed: boolean
-  autoContinue?: boolean
-}
-
-export interface ApplicationExitApi {
-  getPrompt(): Promise<ApplicationExitPrompt | null>
-  respond(decision: ApplicationExitDecision): Promise<void>
-  onPromptChanged(listener: (prompt: ApplicationExitPrompt | null) => void): () => void
-}
-
 export interface ApplicationDevToolsApi {
   isOpen(): Promise<boolean>
   toggle(point?: { x: number; y: number }): Promise<boolean>
@@ -40,9 +29,18 @@ export interface ApplicationDevToolsApi {
   onChanged(listener: (open: boolean) => void): () => void
 }
 
+export interface ApplicationCaptureRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
 export interface ApplicationApi {
   restart(): Promise<void>
   edit?: (action: ApplicationEditAction) => Promise<void>
+  capturePage?: (rect?: ApplicationCaptureRect) => Promise<Uint8Array | null>
+  /** Native browser/OS eyedropper returning `#RRGGBB`, or `null` when dismissed. */
+  pickScreenColor?: (signal?: AbortSignal) => Promise<string | null>
   devtools?: ApplicationDevToolsApi
-  exit?: ApplicationExitApi
 }

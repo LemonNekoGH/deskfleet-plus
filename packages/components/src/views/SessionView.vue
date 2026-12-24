@@ -10,11 +10,11 @@ import LocalDaemonRecoveryDialog from "../components/account/LocalDaemonRecovery
 import { Archive, ArchiveRestore, ArrowLeft, Bot, Ellipsis, ExternalLink, GitFork, Laptop, LoaderCircle, Monitor, Pencil, Search, Square, SquareTerminal, Unplug } from "@lucide/vue"
 import { storeToRefs } from "pinia"
 import { watchImmediate } from "@vueuse/core"
-import { computed, inject, onScopeDispose, ref, shallowRef, useTemplateRef } from "vue"
+import { computed, inject, onScopeDispose, ref, shallowRef, useTemplateRef, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { useRoute, useRouter } from "vue-router"
 import type { LocalAgentState } from "@deskfleet/client/local-agent"
-import type { AgentSessionContext, AgentSnapshot } from "@deskfleet/protocol/agent"
+import type { AgentInput, AgentSessionContext, AgentSnapshot } from "@deskfleet/protocol/agent"
 import type { GitPreparationSnapshot } from "@deskfleet/protocol/git"
 import SessionHeader from "../components/session/SessionHeader.vue"
 import McpActorBadge from "../components/session/McpActorBadge.vue"
@@ -52,10 +52,13 @@ import { useSessionFaces } from "../composables/useSessionFaces.ts"
 import UserAvatarStack from "../components/common/UserAvatarStack.vue"
 import { liveTurnStates, promotedPendingInputs } from "../services/agent-conversation.ts"
 import { useConversationProjection } from "../composables/useConversationProjection.ts"
+import { createConversationProjector } from "../services/conversation-projector.ts"
 import { createAgentUsageSelector } from "../services/agent-usage.ts"
 import { hasPendingSentMessageOrigin } from "../services/message-sent-transition.ts"
 import { useWorkspaceAgentMode, isPrivateAgentWorkspace, workspaceAgentRoute, workspaceSessionRoute } from "../services/workspace-agent-navigation.ts"
 import { useWorkspaceAgentSummary } from "../composables/useWorkspaceAgentSummary.ts"
+import { incomingShareApiKey, useOptionalPluginService } from "../sdk/index.ts"
+import { pendingSessionShare, takePendingSessionShare } from "../services/incoming-share.ts"
 
 const client = usePlatformClient()
 const props = defineProps<{ sessionId?: string }>()
@@ -122,9 +125,11 @@ function dismissFirstTaskHandoff(): void {
   const current = router.currentRoute.value
   if (showFirstTaskHandoff.value) void router.replace({ query: { ...current.query, firstTask: undefined } })
 }
-const projection = useConversationProjection(() => view.value?.events ?? [], snapshot)
+const project = createConversationProjector()
+const projection = useConversationProjection(() => view.value?.events ?? [], snapshot, project)
 const selectUsage = createAgentUsageSelector()
-const usage = computed(() => selectUsage(view.value?.events ?? []))
+const liveEvents = computed(() => props.sessionId ? agents.liveEvents(props.sessionId) : [])
+const usage = computed(() => selectUsage(liveEvents.value))
 const run = computed(() => snapshot.value?.runs.at(-1))
 const activeTurn = computed(() => snapshot.value?.turns.find(turn => liveTurnStates.includes(turn.state)))
 const archiveState = computed(() => snapshot.value?.session.archiveState ?? location.value?.session?.archiveState)
@@ -139,7 +144,7 @@ const canResume = computed(() => !snapshot.value?.session.providerSessionId || !
 const canSteer = computed(() => !!snapshot.value?.session.capabilities?.steering && activeTurn.value?.state === "running")
 const runActive = computed(() => !!run.value && ["starting", "running"].includes(run.value.state))
 const canStop = computed(() => active.value && (runActive.value || snapshot.value?.session.lifecycle === "provisioning"))
-const promotedInputIds = computed(() => promotedPendingInputs(snapshot.value, view.value?.events).map(input => input.id))
+const promotedInputIds = computed(() => promotedPendingInputs(snapshot.value, liveEvents.value).map(input => input.id))
 const forkWorkspaceId = computed(() => snapshot.value?.session.workspaceId ?? location.value?.workspace?.id)
 const canFork = computed(() => active.value && snapshot.value?.session.lifecycle === "ready" && !!snapshot.value.session.capabilities?.fork && !activeTurn.value
   && !snapshot.value.permissions.some(permission => permission.state === "pending")
@@ -206,7 +211,8 @@ const showLocalDaemonWarning = computed(() => Boolean(
 const actionError = shallowRef<unknown>(null)
 const draftError = computed(() => actionError.value ?? openWithMenu.value?.launchError ?? (props.sessionId ? agents.draftErrors[props.sessionId] : undefined))
 const draftErrorMessage = computed(() => draftError.value instanceof Error ? draftError.value.message : draftError.value ? String(draftError.value) : undefined)
-const scrollRevision = computed(() => [view.value?.events.length, view.value?.syncing])
+const history = computed(() => view.value ? { view: view.value, store: agents, prepare: project.prepare } : undefined)
+const scrollRevision = computed(() => [view.value?.events[0]?.seq, view.value?.events.length, view.value?.syncing])
 const faces = useSessionFaces(() => props.sessionId)
 const composerDisabled = computed(() => props.sessionId
   ? !connected.value || !!view.value?.syncing || !!view.value?.error || snapshot.value?.session.lifecycle !== "ready" || unresolvedSubmission.value || (run.value?.state !== "running" && !canResume.value)
@@ -216,7 +222,7 @@ const paneMotion = computed(() => {
   if (!current || (compact.value && props.sessionId)) return undefined
   return hasPendingSentMessageOrigin() ? { key: current.key, motion: "none" as const } : current
 })
-watchImmediate(() => props.sessionId, id => {
+watchImmediate(() => props.sessionId, (id, _, onCleanup) => {
   busy.value = false
   forkOpen.value = false
   expectedForkTurn.value = undefined
@@ -225,6 +231,7 @@ watchImmediate(() => props.sessionId, id => {
   actionError.value = null
   if (id) {
     baseRevisions.value = undefined
+    onCleanup(() => agents.releaseHistory(id))
     void agents.open(id)
   }
 })
@@ -338,6 +345,48 @@ function openInNewWindow(): void {
     ...(machineId ? { machineId } : {}),
   }, client)
 }
+const incomingShare = useOptionalPluginService(incomingShareApiKey)
+let consumingIncomingShare = false
+async function consumeIncomingShare(): Promise<void> {
+  if (consumingIncomingShare || busy.value || !props.sessionId) return
+  const target = takePendingSessionShare(account?.teamId.value, fleet.targetId, props.sessionId)
+  if (!target) return
+  consumingIncomingShare = true
+  busy.value = true
+  actionError.value = null
+  try {
+    const files = client.files
+    if (!incomingShare || !files?.uploadAttachment) throw new Error(t("share.unavailable"))
+    const machineTarget = { kind: "machine" as const, machineId: target.machineId, teamId: target.teamId }
+    const blocks: AgentInput["content"] = []
+    for (const file of target.files) {
+      const uploaded = await files.uploadAttachment({
+        target: machineTarget,
+        sessionId: target.sessionId,
+        name: file.name,
+        source: { target: { kind: "local" }, path: file.path },
+      })
+      blocks.push({
+        type: "resource_link",
+        uri: uploaded.uri,
+        name: uploaded.name,
+        ...(file.mimeType ? { mimeType: file.mimeType } : {}),
+        size: uploaded.size,
+      })
+    }
+    if (target.message.trim()) blocks.push({ type: "text", text: target.message.trim() })
+    await agents.submit(target.sessionId, blocks, "backlog", undefined, null)
+  } catch (reason) {
+    if (!disposed && props.sessionId === target.sessionId) actionError.value = reason
+  } finally {
+    await incomingShare?.discard(target.shareId).catch(() => {})
+    if (!disposed && props.sessionId === target.sessionId) busy.value = false
+    consumingIncomingShare = false
+  }
+}
+watch([pendingSessionShare, () => props.sessionId, () => fleet.targetId, () => account?.teamId.value, busy], () => {
+  if (pendingSessionShare.value && !consumingIncomingShare && !busy.value) void consumeIncomingShare()
+}, { immediate: true })
 const sessionActionsDisabled = computed(() => !location.value?.machine.online || busy.value || !!pendingFork.value)
 function confirmSessionAction(): void {
   const kind = confirmingAction.value
@@ -422,6 +471,7 @@ function restoreSessionMenuFocus(event: Event): void { event.preventDefault(); s
     :loading="!!sessionId && view?.loading"
     :ready="!sessionId || !!snapshot"
     :revision="scrollRevision"
+    :history="history"
     :show-composer="!sessionId || !!location"
     :composer-active="active"
   >
@@ -431,7 +481,7 @@ function restoreSessionMenuFocus(event: Event): void { event.preventDefault(); s
         <ErrorNotice v-if="draftError && !location" :error="draftError" />
         <p v-if="view?.loading" class="m-auto flex items-center gap-2 text-sm text-ui-text-muted" role="status"><LoaderCircle :size="16" :stroke-width="2" class="animate-spin" aria-hidden="true" />{{ t('agent.loading') }}</p>
         <template v-else-if="snapshot">
-          <AgentConversation :events="view!.events" :snapshot="snapshot" :projection="projection" :optimistic-input="agents.optimisticInputs[sessionId]" :resource-target="resourceTarget" :notices="agents.notices[sessionId]" :disabled="!active || !connected || busy || !!view?.syncing || !!view?.error" :can-fork="canFork" :fork-disabled="forkDisabled || !location?.machine.online || busy || !!pendingFork" :locate-entry="focusedEntry" @fork="forkOpen = true" @dismiss-notice="agents.dismissNotice(sessionId!, $event)">
+          <AgentConversation :events="view!.events" :snapshot="snapshot" :projection="projection" :optimistic-input="agents.optimisticInputs[sessionId]" :resource-target="resourceTarget" :notices="agents.notices[sessionId]" :disabled="!active || !connected || busy || !!view?.syncing || !!view?.error" :can-fork="canFork && !view?.hasLater" :fork-disabled="forkDisabled || !location?.machine.online || busy || !!pendingFork" :locate-entry="focusedEntry" @fork="forkOpen = true" @dismiss-notice="agents.dismissNotice(sessionId!, $event)">
             <template #live><AgentAuthStatus v-if="agents.authStatuses[sessionId]" :status="agents.authStatuses[sessionId]!" /></template>
           </AgentConversation>
           <p v-if="empty" class="m-auto text-sm text-ui-text-muted">{{ t('agent.empty') }}</p>
@@ -439,7 +489,7 @@ function restoreSessionMenuFocus(event: Event): void { event.preventDefault(); s
       </template>
     </template>
     <template #outline="{ activeEntry, locateEntry }">
-      <AgentOutline v-if="sessionId && snapshot" :events="view!.events" :snapshot="snapshot" :projection="projection" :active="activeEntry" class="absolute left-1 top-1/2 z-20 max-h-[calc(100%-2rem)] -translate-y-1/2" @select="locateEntry" />
+      <AgentOutline v-if="sessionId && snapshot" :paged="view?.hasEarlier || view?.hasLater" :events="view!.events" :snapshot="snapshot" :projection="projection" :active="activeEntry" class="absolute left-1 top-1/2 z-20 max-h-[calc(100%-2rem)] -translate-y-1/2" @select="locateEntry" />
     </template>
     <template #notices>
       <ErrorNotice v-if="sessionId && !view?.syncing && !view?.loading && (!connected || view?.error)" :title="t('agent.disconnected')" :description="view?.error || agents.error ? undefined : ''" :error="view?.error || agents.error" :relay-denied-reason="view?.error ? view.relayDeniedReason : agents.error ? agents.relayDeniedReason : undefined">

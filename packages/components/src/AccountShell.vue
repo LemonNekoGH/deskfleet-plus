@@ -7,8 +7,8 @@ import { useEventListener, useStorage, useTitle } from "@vueuse/core"
 import { useI18n } from "vue-i18n"
 import { RouterView } from "vue-router"
 import { Monitor, Orbit } from "@lucide/vue"
-import type { ApplicationExitPrompt } from "@deskfleet/client/application"
 import type { HostApi } from "@deskfleet/client/desktop-api"
+import type { IncomingShare } from "@deskfleet/client/incoming-share"
 import type { OnboardingState } from "@deskfleet/client/onboarding"
 import { getBrowserNotificationPermission } from "@deskfleet/client/browser-notifications"
 import AddMachineDialog from "./components/account/AddMachineDialog.vue"
@@ -17,9 +17,10 @@ import MachineOnboarding from "./components/account/MachineOnboarding.vue"
 import WelcomePage from "./components/account/WelcomePage.vue"
 import AppContextMenu from "./components/common/AppContextMenu.vue"
 import BrandLogo from "./components/common/BrandLogo.vue"
+import SeasonalAppIconPrompt from "./components/common/SeasonalAppIconPrompt.vue"
 import TeamAccessDialog from "./components/account/TeamAccessDialog.vue"
 import TeamOnboarding from "./components/account/TeamOnboarding.vue"
-import ExitRunningSessionsDialog from "./components/session/ExitRunningSessionsDialog.vue"
+import ShareTargetDialog from "./components/share/ShareTargetDialog.vue"
 import AccountFooter from "./components/sidebar/AccountFooter.vue"
 import AccountNotices from "./components/sidebar/AccountNotices.vue"
 import AppUpdateNotice from "./components/sidebar/AppUpdateNotice.vue"
@@ -44,6 +45,7 @@ import { useAppearanceStore } from "./stores/appearance.ts"
 import { machineBatteriesKey, useMachineBatteriesStore } from "./stores/machine-batteries.ts"
 import { useOutlineAudioStore } from "./stores/outline-audio.ts"
 import { platformClientKey } from "./composables/usePlatformClient.ts"
+import { incomingShareApiKey, useOptionalPluginService } from "./sdk/index.ts"
 
 const loadMachineSurface = () => import("./components/account/MachineSurface.vue")
 const MachineSurface = defineAsyncComponent(loadMachineSurface)
@@ -160,13 +162,6 @@ if (props.host.onOpenNotificationSession) {
   onBeforeUnmount(stopNotificationNavigation)
   watch([ready, account, teams, notificationsEnabled], () => { void navigateToNotificationSession() }, { immediate: true })
 }
-const exitPrompt = ref<ApplicationExitPrompt | null>(null)
-if (props.host.application?.exit) {
-  const exitApi = props.host.application.exit
-  const stopExitPrompt = exitApi.onPromptChanged(prompt => { exitPrompt.value = prompt })
-  onBeforeUnmount(stopExitPrompt)
-  void exitApi.getPrompt().then(prompt => { if (prompt && !exitPrompt.value) exitPrompt.value = prompt }).catch(() => {})
-}
 const machineScopeKey = computed(() => JSON.stringify([account.value.serverUrl, account.value.user?.id, session.teamId.value, machine.value?.id]))
 const route = router.currentRoute
 const returnParams = new URLSearchParams(location.search)
@@ -206,6 +201,37 @@ async function loadOnboarding(): Promise<void> {
   catch (reason) { onboardingError.value = reason instanceof Error ? reason.message : String(reason) }
 }
 if (props.host.onboarding) void loadOnboarding()
+const incomingShare = useOptionalPluginService(incomingShareApiKey)
+const activeIncomingShare = ref<IncomingShare | undefined>()
+let readingIncomingShare = false
+let shellDisposed = false
+onBeforeUnmount(() => { shellDisposed = true })
+async function pullIncomingShare(): Promise<void> {
+  if (!incomingShare || shellDisposed || readingIncomingShare || activeIncomingShare.value || !ready.value || !account.value.user || onboarding.value?.step !== "complete") return
+  readingIncomingShare = true
+  try {
+    const share = await incomingShare.takePending()
+    if (!share) return
+    if (shellDisposed) {
+      await incomingShare.discard(share.id).catch(() => {})
+      return
+    }
+    if (!activeIncomingShare.value) activeIncomingShare.value = share
+  } catch (reason) {
+    console.error("Could not read incoming share", reason)
+  } finally {
+    readingIncomingShare = false
+  }
+}
+if (incomingShare) {
+  const stopIncomingShare = incomingShare.onPending(() => { void pullIncomingShare() })
+  onBeforeUnmount(stopIncomingShare)
+  watch([ready, account, onboarding], () => { void pullIncomingShare() }, { immediate: true })
+}
+function closeIncomingShare(): void {
+  activeIncomingShare.value = undefined
+  void pullIncomingShare()
+}
 </script>
 
 <template>
@@ -258,13 +284,8 @@ if (props.host.onboarding) void loadOnboarding()
     </div>
     <TeamAccessDialog v-if="dialog === 'create-team' || dialog === 'join-team'" :mode="dialog === 'create-team' ? 'create' : 'join'" @close="dialog = undefined" />
     <AddMachineDialog v-if="dialog === 'add-machine' && team" @close="dialog = undefined" />
-      <ExitRunningSessionsDialog
-        v-if="exitPrompt && host.application?.exit"
-        :prompt="exitPrompt"
-        :confirm="autoContinue => host.application!.exit!.respond({ confirmed: true, autoContinue })"
-        :cancel="() => { exitPrompt = null; return host.application!.exit!.respond({ confirmed: false }) }"
-        @open-session="openTargetSession"
-      />
+    <ShareTargetDialog v-if="activeIncomingShare && incomingShare" :share="activeIncomingShare" @close="closeIncomingShare" />
+    <SeasonalAppIconPrompt />
     </div>
   </AppContextMenu>
 </template>

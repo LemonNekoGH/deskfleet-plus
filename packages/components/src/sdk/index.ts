@@ -3,7 +3,9 @@ import { createUiPluginViewHelper, type UiPluginSetup } from "./vue.ts"
 
 export type { PluginDefinition }
 export {
+  appIconApiKey,
   assertValidPluginId,
+  incomingShareApiKey,
   pluginClientEventaKey,
   pluginEventPrefix,
   pluginStorageKey,
@@ -40,6 +42,11 @@ export {
   type PreviewSdk,
   type PreviewViewerPluginProps,
 } from "./preview.ts"
+export {
+  themeSdkKey,
+  type ThemeSdk,
+  type UiThemeContribution,
+} from "./themes.ts"
 export {
   windowsSdkKey,
   type CustomWindowContribution,

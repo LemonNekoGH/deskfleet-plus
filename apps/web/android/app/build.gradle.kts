@@ -85,6 +85,7 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
+            signingConfig = signingConfigs.getByName("debug")
         }
         release {
             isMinifyEnabled = true
@@ -124,4 +125,9 @@ apply(from = "capacitor.build.gradle")
 
 if (file("google-services.json").isFile) {
     apply(plugin = "com.google.gms.google-services")
+    if (!file("google-services.json").readText().contains("\"moe.remon.deskfleet.plus.debug\"")) {
+        tasks.configureEach {
+            if (name == "processDebugGoogleServices") enabled = false
+        }
+    }
 }

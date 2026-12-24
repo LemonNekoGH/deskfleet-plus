@@ -282,6 +282,31 @@ export const storybookCatalog: CatalogSnapshot = {
   sessions: [],
 }
 
+const storybookBeforeLines = Array.from({ length: 27 }, (_, index) => `// context line ${index + 1}`)
+storybookBeforeLines[9] = '    variant: { type: String as PropType<"default" | "primary" | "danger" | "ghost">, default: "default" },'
+storybookBeforeLines[10] = '    size: { type: String as PropType<"default" | "sm" | "icon">, default: "default" },'
+storybookBeforeLines[11] = "    disabled: Boolean,"
+storybookBeforeLines[12] = "  },"
+storybookBeforeLines[13] = "})"
+storybookBeforeLines[14] = "</script>"
+storybookBeforeLines[19] = '  const note = "hello"'
+
+const storybookAfterLines = [
+  ...storybookBeforeLines.slice(0, 12),
+  "    loading: Boolean,",
+  ...storybookBeforeLines.slice(12, 19),
+  '    const note = "hello"',
+  ...storybookBeforeLines.slice(20),
+]
+
+const storybookWhitespaceHunk = [
+  "@@ -19,3 +20,3 @@",
+  " // context line 19",
+  '-  const note = "hello"',
+  '+    const note = "hello"',
+  " // context line 21",
+].join("\n")
+
 export const storybookPatch = `diff --git a/packages/components/src/components/common/UiButton.vue b/packages/components/src/components/common/UiButton.vue
 index 12a4b8c..89e1f20 100644
 --- a/packages/components/src/components/common/UiButton.vue
@@ -640,6 +665,8 @@ export function createStorybookCentral(): CentralApi & SiteAdministrationApi {
     githubSettings: async () => ({ configured: false, manageUrl: null, authorized: false, login: null, actAsYou: false }),
     githubPullRequest: async () => ({ pullRequest: null }),
     githubRepositoryItems: async () => ({ items: [], nextCursor: null }),
+    promptSnippets: async () => ({ snippets: [], revision: 0, updatedAt: null }),
+    updatePromptSnippets: async snippets => ({ snippets, revision: 1, updatedAt: "2026-12-19T00:00:00.000Z" }),
     search: async () => ({ results: [] }),
     scheduleSnapshot: async () => ({ tasks: structuredClone(schedules), lastObservedAt: "2026-10-31T12:00:00Z" }),
     manageGithub: async () => {},
@@ -939,6 +966,7 @@ export function createStorybookDesktopApi(): DeskfleetDesktopApi {
   const subscribe = () => () => {}
   const profiles = structuredClone(storybookProviderProfiles)
   let keepAwake = false
+  let privacyScreen = false
   let autoDownloadUpdates = true
   let pauseUpdatesOnMetered = true
   let installUpdatesOnQuit = true
@@ -1021,6 +1049,8 @@ export function createStorybookDesktopApi(): DeskfleetDesktopApi {
       setLaunchAtStartup: async (enabled) => ({ available: true, enabled: (launchAtStartup = enabled) }),
       getKeepAwake: async () => ({ enabled: keepAwake }),
       setKeepAwake: async (enabled) => ({ enabled: (keepAwake = enabled) }),
+      getPrivacyScreen: async () => ({ enabled: privacyScreen }),
+      setPrivacyScreen: async (enabled) => ({ enabled: (privacyScreen = enabled) }),
       getAutoDownloadUpdates: async () => ({ enabled: autoDownloadUpdates, pauseOnMetered: pauseUpdatesOnMetered, installOnQuit: installUpdatesOnQuit, installSource: "desktop_installer" }),
       setAutoDownloadUpdates: async (enabled) => ({ enabled: (autoDownloadUpdates = enabled), pauseOnMetered: pauseUpdatesOnMetered, installOnQuit: installUpdatesOnQuit, installSource: "desktop_installer" }),
       setPauseUpdatesOnMetered: async (enabled) => ({ enabled: autoDownloadUpdates, pauseOnMetered: (pauseUpdatesOnMetered = enabled), installOnQuit: installUpdatesOnQuit, installSource: "desktop_installer" }),
@@ -1100,7 +1130,7 @@ export function createStorybookDesktopApi(): DeskfleetDesktopApi {
         path: `/workspace/.deskfleet/uploads/${name}`,
         uri: `file:///workspace/.deskfleet/uploads/${encodeURIComponent(name)}`,
         name,
-        size: data.byteLength,
+        size: data?.byteLength ?? 0,
       }),
     },
     providers: {
@@ -1312,9 +1342,12 @@ export function createSeededStorybookState() {
   })
   agents.gitDiff = async (request) => ({
     ...request,
-    patch: storybookPatch,
+    patch: request.ignoreWhitespace ? storybookPatch : `${storybookPatch}\n${storybookWhitespaceHunk}`,
     binary: false,
     truncated: false,
+    ...(request.includeContext
+      ? { oldContent: `${storybookBeforeLines.join("\n")}\n`, newContent: `${storybookAfterLines.join("\n")}\n` }
+      : {}),
   })
   agents.watchGit = async () => () => {}
   agents.composerReferences = async () => ({

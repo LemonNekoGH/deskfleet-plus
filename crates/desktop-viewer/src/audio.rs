@@ -402,30 +402,64 @@ mod ohos_audio {
             }
 
             let mut renderer: *mut OH_AudioRenderer = std::ptr::null_mut();
+            let check = |name: &str, rc: i32| -> Result<(), Error> {
+                if rc == AUDIOSTREAM_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(format!("{name} failed ({rc})").into())
+                }
+            };
             // SAFETY: `builder` is valid until `OH_AudioStreamBuilder_Destroy`.
-            let gen_rc = unsafe {
-                let _ = OH_AudioStreamBuilder_SetSamplingRate(builder, RATE as i32);
-                let _ = OH_AudioStreamBuilder_SetChannelCount(builder, 2);
-                let _ = OH_AudioStreamBuilder_SetSampleFormat(builder, AUDIOSTREAM_SAMPLE_S16LE);
-                let _ =
-                    OH_AudioStreamBuilder_SetEncodingType(builder, AUDIOSTREAM_ENCODING_TYPE_RAW);
-                let _ = OH_AudioStreamBuilder_SetRendererInfo(builder, AUDIOSTREAM_USAGE_GAME);
-                let _ = OH_AudioStreamBuilder_SetRendererWriteDataCallback(
-                    builder,
-                    on_write_data,
-                    ctx.cast::<c_void>(),
-                );
-                let rc = OH_AudioStreamBuilder_GenerateRenderer(builder, &mut renderer);
+            let build_result: Result<(), Error> = unsafe {
+                let res = (|| {
+                    check(
+                        "OH_AudioStreamBuilder_SetSamplingRate",
+                        OH_AudioStreamBuilder_SetSamplingRate(builder, RATE as i32),
+                    )?;
+                    check(
+                        "OH_AudioStreamBuilder_SetChannelCount",
+                        OH_AudioStreamBuilder_SetChannelCount(builder, 2),
+                    )?;
+                    check(
+                        "OH_AudioStreamBuilder_SetSampleFormat",
+                        OH_AudioStreamBuilder_SetSampleFormat(builder, AUDIOSTREAM_SAMPLE_S16LE),
+                    )?;
+                    check(
+                        "OH_AudioStreamBuilder_SetEncodingType",
+                        OH_AudioStreamBuilder_SetEncodingType(
+                            builder,
+                            AUDIOSTREAM_ENCODING_TYPE_RAW,
+                        ),
+                    )?;
+                    check(
+                        "OH_AudioStreamBuilder_SetRendererInfo",
+                        OH_AudioStreamBuilder_SetRendererInfo(builder, AUDIOSTREAM_USAGE_GAME),
+                    )?;
+                    check(
+                        "OH_AudioStreamBuilder_SetRendererWriteDataCallback",
+                        OH_AudioStreamBuilder_SetRendererWriteDataCallback(
+                            builder,
+                            on_write_data,
+                            ctx.cast::<c_void>(),
+                        ),
+                    )?;
+                    let gen_rc = OH_AudioStreamBuilder_GenerateRenderer(builder, &mut renderer);
+                    if gen_rc != AUDIOSTREAM_SUCCESS || renderer.is_null() {
+                        return Err(format!(
+                            "OH_AudioStreamBuilder_GenerateRenderer failed ({gen_rc})"
+                        )
+                        .into());
+                    }
+                    Ok(())
+                })();
                 let _ = OH_AudioStreamBuilder_Destroy(builder);
-                rc
+                res
             };
 
-            if gen_rc != AUDIOSTREAM_SUCCESS || renderer.is_null() {
+            if let Err(error) = build_result {
                 // SAFETY: No renderer was generated, so `on_write_data` will never run.
                 unsafe { drop(Box::from_raw(ctx)) };
-                return Err(
-                    format!("OH_AudioStreamBuilder_GenerateRenderer failed ({gen_rc})").into(),
-                );
+                return Err(error);
             }
 
             // SAFETY: `renderer` is a valid generated `OH_AudioRenderer`.
@@ -529,10 +563,37 @@ mod tests {
         assert!(matches!(buffer.pop(), Block::Packet(_))); // 2
         buffer.push(1, data.clone());
         assert!(matches!(buffer.pop(), Block::Missing));
-        buffer.push(40, data);
+        buffer.push(4 + WINDOW as u16, data); // Exactly one window ahead of the next packet.
         assert!(matches!(buffer.pop(), Block::Silence));
         assert!(matches!(buffer.pop(), Block::Silence));
         assert!(matches!(buffer.pop(), Block::Packet(_)));
+    }
+
+    #[test]
+    fn late_packets_cannot_overwrite_reused_slots_across_sequence_wrap() {
+        let mut buffer = JitterBuffer::default();
+        let window = WINDOW as u16;
+        let push = |buffer: &mut JitterBuffer, offset: u16| {
+            let sequence = (u16::MAX - 2).wrapping_add(offset);
+            buffer.push(sequence, Bytes::copy_from_slice(&offset.to_be_bytes()));
+        };
+        push(&mut buffer, 0);
+        for offset in (1..window).rev() {
+            push(&mut buffer, offset);
+        }
+        for _ in 0..PREFILL {
+            assert!(matches!(buffer.pop(), Block::Silence));
+        }
+        for offset in 0..2 * window {
+            let Block::Packet(data) = buffer.pop() else {
+                panic!("expected packet at offset {offset}");
+            };
+            assert_eq!(data.as_ref(), offset.to_be_bytes());
+            if offset < window {
+                push(&mut buffer, offset + window);
+                push(&mut buffer, offset); // Late duplicate maps to the same slot.
+            }
+        }
     }
 
     /// Run together with deskfleet-capture's runtime_records_stereo_tone_from_default_monitor.

@@ -26,3 +26,7 @@ export interface LocalDaemonControlApi {
   /** Subscribes to live ANSI startup output chunks from the embedded local daemon. */
   onOutput?: (listener: (chunk: string) => void) => () => void
 }
+
+export interface PrivacyScreenState {
+  enabled: boolean
+}

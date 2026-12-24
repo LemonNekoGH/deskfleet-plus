@@ -70,12 +70,11 @@ fn read_config_no_includes(path: &Path, source: Source) -> Result<File, Error> {
 }
 
 fn is_prohibited_key(section: &str, subsection: Option<&str>, key: &str) -> bool {
+    // Unknown settings are accepted. Filters, fsmonitor, and hooksPath are
+    // overridden by the CLI wrapper, so their presence must not reject a repo.
     match section {
         "include" | "includeif" => true,
         "credential" => key == "helper",
-        "filter" => {
-            subsection.is_some() && matches!(key, "clean" | "smudge" | "process" | "required")
-        }
         "hook" => subsection.is_some() && matches!(key, "command" | "event"),
         "gpg" => {
             key == "program"
@@ -111,12 +110,7 @@ fn is_prohibited_key(section: &str, subsection: Option<&str>, key: &str) -> bool
             subsection.is_none()
                 && matches!(
                     key,
-                    "fsmonitor"
-                        | "hookspath"
-                        | "sshcommand"
-                        | "gitproxy"
-                        | "askpass"
-                        | "alternaterefscommand"
+                    "sshcommand" | "gitproxy" | "askpass" | "alternaterefscommand"
                 )
         }
         "remote" => {
@@ -141,34 +135,67 @@ fn is_prohibited_key(section: &str, subsection: Option<&str>, key: &str) -> bool
     }
 }
 
+fn canonical_if_exists(path: &Path) -> Result<Option<PathBuf>, Error> {
+    match dunce::canonicalize(path) {
+        Ok(resolved) => Ok(Some(resolved)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(Error::Io(format!("{}: {err}", path.display()))),
+    }
+}
+
+fn find_io_error<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a io::Error> {
+    let mut current: Option<&'a (dyn std::error::Error + 'static)> = Some(err);
+    while let Some(source) = current {
+        if let Some(io_err) = source.downcast_ref::<io::Error>() {
+            return Some(io_err);
+        }
+        current = source.source();
+    }
+    None
+}
+
 fn check_worktree_redirect(
     git_dir: &Path,
     value: &str,
     expected_checkout: Option<&Path>,
 ) -> Result<(), Error> {
-    let matches = (|| -> Option<bool> {
-        let target = canonical(&git_dir.join(value)).ok()?;
-        if let Some(checkout) = expected_checkout
-            && target != checkout
-        {
-            return Some(false);
-        }
-        let dot_git = target.join(".git");
-        let meta = fs::metadata(&dot_git).ok()?;
-        if meta.is_dir() {
-            return Some(canonical(&dot_git).ok()? == git_dir);
-        }
-        if meta.is_file() {
-            let linked = gix_discover::path::from_gitdir_file(&dot_git).ok()?;
-            return Some(canonical(&linked).ok()? == git_dir);
-        }
-        Some(false)
-    })()
-    .unwrap_or(false);
-    if !matches {
-        return Err(Error::Policy(
-            "Repository-local core.worktree redirects outside its checkout".to_owned(),
-        ));
+    let policy_err = || {
+        Error::Policy("Repository-local core.worktree redirects outside its checkout".to_owned())
+    };
+    let Some(target) = canonical_if_exists(&git_dir.join(value))? else {
+        return Err(policy_err());
+    };
+    if let Some(checkout) = expected_checkout
+        && target != checkout
+    {
+        return Err(policy_err());
+    }
+    let dot_git = target.join(".git");
+    let meta = match fs::metadata(&dot_git) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(policy_err()),
+        Err(err) => return Err(Error::Io(format!("{}: {err}", dot_git.display()))),
+    };
+    let resolved_git_dir = if meta.is_dir() {
+        canonical_if_exists(&dot_git)?
+    } else if meta.is_file() {
+        let linked = match gix_discover::path::from_gitdir_file(&dot_git) {
+            Ok(linked) => linked,
+            Err(err) => {
+                if let Some(io_err) = find_io_error(&err)
+                    && io_err.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(Error::Io(format!("{}: {io_err}", dot_git.display())));
+                }
+                return Err(policy_err());
+            }
+        };
+        canonical_if_exists(&linked)?
+    } else {
+        None
+    };
+    if resolved_git_dir.as_deref() != Some(git_dir) {
+        return Err(policy_err());
     }
     Ok(())
 }
@@ -210,7 +237,7 @@ fn validate_config_policy(
     Ok(())
 }
 
-fn load_host_globals(home: Option<&Path>, git_dir: &Path) -> File {
+fn load_host_globals(home: Option<&Path>, git_dir: &Path) -> Result<File, Error> {
     let mut paths = Vec::new();
     for source in [
         Source::GitInstallation,
@@ -222,6 +249,14 @@ fn load_host_globals(home: Option<&Path>, git_dir: &Path) -> File {
             paths.push(Metadata::from(source).at(path));
         }
     }
+    load_host_config_files(paths, home, git_dir)
+}
+
+fn load_host_config_files(
+    paths: Vec<Metadata>,
+    home: Option<&Path>,
+    git_dir: &Path,
+) -> Result<File, Error> {
     let options = init::Options {
         includes: includes::Options::follow(
             interpolate_context(home),
@@ -231,13 +266,12 @@ fn load_host_globals(home: Option<&Path>, git_dir: &Path) -> File {
             },
         ),
         lossy: true,
-        ignore_io_errors: true,
+        ignore_io_errors: false,
     };
     let mut buf = Vec::with_capacity(512);
     File::from_paths_metadata_buf(&mut paths.into_iter(), &mut buf, false, options)
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+        .map(Option::unwrap_or_default)
+        .map_err(|err| Error::BadConfig(err.to_string()))
 }
 
 pub(crate) fn validate_single_repo(layout: RepoLayout) -> Result<ValidatedRepo, Error> {
@@ -279,7 +313,7 @@ pub(crate) fn validate_single_repo(layout: RepoLayout) -> Result<ValidatedRepo, 
     );
 
     let home = host_home_dir();
-    let mut effective = load_host_globals(home.as_deref(), &layout.git_dir);
+    let mut effective = load_host_globals(home.as_deref(), &layout.git_dir)?;
     effective
         .append(local_config)
         .map_err(|err| Error::Io(err.to_string()))?;
@@ -343,6 +377,7 @@ fn validate_submodules(
     git_dir: &Path,
     object_hash: HashKind,
     seen: &mut HashSet<PathBuf>,
+    disabled_filters: &mut BTreeSet<String>,
 ) -> Result<(), Error> {
     if !seen.insert(workdir.to_path_buf()) {
         return Ok(());
@@ -353,17 +388,24 @@ fn validate_submodules(
     let (_, submodules) = read_index_paths(git_dir, object_hash)?;
     for rel in submodules {
         let sub_root = workdir.join(&rel);
-        if fs::symlink_metadata(sub_root.join(".git")).is_ok() {
-            let sub_layout = resolve_checkout_layout(&sub_root)?;
-            let validated = validate_single_repo(sub_layout)?;
-            if let Some(sub_workdir) = validated.layout.workdir.as_deref() {
-                validate_submodules(
-                    sub_workdir,
-                    &validated.layout.git_dir,
-                    validated.object_hash,
-                    seen,
-                )?;
+        let dot_git = sub_root.join(".git");
+        match fs::symlink_metadata(&dot_git) {
+            Ok(_) => {
+                let sub_layout = resolve_checkout_layout(&sub_root)?;
+                let validated = validate_single_repo(sub_layout)?;
+                collect_filter_names(&validated.effective_config, disabled_filters)?;
+                if let Some(sub_workdir) = validated.layout.workdir.as_deref() {
+                    validate_submodules(
+                        sub_workdir,
+                        &validated.layout.git_dir,
+                        validated.object_hash,
+                        seen,
+                        disabled_filters,
+                    )?;
+                }
             }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(Error::Io(format!("{}: {err}", dot_git.display()))),
         }
     }
     Ok(())
@@ -379,15 +421,46 @@ fn read_head_symref(git_dir: &Path, ref_storage: &str) -> Option<String> {
 }
 
 struct ConfigMetadata {
-    disabled_filters: Vec<String>,
+    disabled_filters: BTreeSet<String>,
     remotes: Vec<GitRemote>,
     remote_push_default: Option<String>,
     push_default: Option<String>,
     branch_configs: Vec<GitBranchConfig>,
 }
 
-fn extract_config_metadata(effective: &File) -> ConfigMetadata {
+fn collect_filter_names(effective: &File, filters: &mut BTreeSet<String>) -> Result<(), Error> {
+    for section in effective.sections() {
+        let header = section.header();
+        if header.name().eq_ignore_ascii_case(b"filter")
+            && let Some(subsection) = header.subsection_name()
+        {
+            if !section.body().value_names().any(|key| {
+                matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "clean" | "smudge" | "process" | "required"
+                )
+            }) {
+                continue;
+            }
+            // Names must survive the JS string and process-environment boundary
+            // exactly; replacement characters would configure a different driver.
+            let name = std::str::from_utf8(subsection.as_ref()).map_err(|_| {
+                Error::Policy("Git filter names must be valid UTF-8 for automation".to_owned())
+            })?;
+            if name.contains('\0') {
+                return Err(Error::Policy(
+                    "Git filter names cannot contain NUL bytes for automation".to_owned(),
+                ));
+            }
+            filters.insert(name.to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn extract_config_metadata(effective: &File) -> Result<ConfigMetadata, Error> {
     let mut disabled_filters = BTreeSet::new();
+    collect_filter_names(effective, &mut disabled_filters)?;
     let mut remotes: BTreeMap<String, GitRemote> = BTreeMap::new();
     let mut branches: BTreeMap<String, GitBranchConfig> = BTreeMap::new();
 
@@ -400,16 +473,6 @@ fn extract_config_metadata(effective: &File) -> ConfigMetadata {
         let subsection = String::from_utf8_lossy(sub_bstr.as_ref()).into_owned();
         let body = section.body();
         match section_name.as_str() {
-            "filter" => {
-                for key in body.value_names() {
-                    if matches!(
-                        key.to_ascii_lowercase().as_str(),
-                        "clean" | "smudge" | "process" | "required"
-                    ) {
-                        disabled_filters.insert(subsection.clone());
-                    }
-                }
-            }
             "remote" => {
                 let entry = remotes
                     .entry(subsection.clone())
@@ -467,13 +530,13 @@ fn extract_config_metadata(effective: &File) -> ConfigMetadata {
         .string("push.default")
         .map(|val| String::from_utf8_lossy(val.as_ref()).into_owned());
 
-    ConfigMetadata {
-        disabled_filters: disabled_filters.into_iter().collect(),
+    Ok(ConfigMetadata {
+        disabled_filters,
         remotes: remotes.into_values().collect(),
         remote_push_default,
         push_default,
         branch_configs: branches.into_values().collect(),
-    }
+    })
 }
 
 /// Validate repository policy and return metadata needed for safe CLI execution and branch projection.
@@ -484,6 +547,8 @@ pub fn inspect_policy(path: &Path, git_dir_only: bool) -> Result<PolicyPreflight
         resolve_checkout_layout(path)?
     };
     let validated = validate_single_repo(layout)?;
+    let metadata = extract_config_metadata(&validated.effective_config)?;
+    let mut disabled_filters = metadata.disabled_filters;
     if !git_dir_only && let Some(workdir) = validated.layout.workdir.as_deref() {
         let mut seen = HashSet::new();
         validate_submodules(
@@ -491,17 +556,17 @@ pub fn inspect_policy(path: &Path, git_dir_only: bool) -> Result<PolicyPreflight
             &validated.layout.git_dir,
             validated.object_hash,
             &mut seen,
+            &mut disabled_filters,
         )?;
     }
 
-    let metadata = extract_config_metadata(&validated.effective_config);
     let head_ref = read_head_symref(&validated.layout.git_dir, &validated.ref_storage);
 
     Ok(PolicyPreflight {
         workdir: validated.layout.workdir.as_deref().map(path_to_string),
         git_directory: path_to_string(&validated.layout.git_dir),
         common_directory: path_to_string(&validated.layout.common_dir),
-        disabled_filters: metadata.disabled_filters,
+        disabled_filters: disabled_filters.into_iter().collect(),
         remotes: metadata.remotes,
         ref_storage: validated.ref_storage,
         head_ref,
@@ -545,18 +610,61 @@ pub fn watch_state(root: &Path) -> Result<Option<WatchState>, Error> {
 mod tests {
     use super::*;
 
+    fn config_from_bytes(bytes: &[u8]) -> File {
+        File::from_bytes_owned(
+            &mut bytes.to_vec(),
+            Metadata::from(Source::Local),
+            init::Options::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn filter_names_preserve_unicode_and_equals_signs() {
+        let config = config_from_bytes(
+            "[filter \"asset=日本語\"]\nrequired = true\n[filter \"asset=日本語\"]\nclean =\n"
+                .as_bytes(),
+        );
+        let mut filters = BTreeSet::new();
+        collect_filter_names(&config, &mut filters).unwrap();
+        assert_eq!(filters, BTreeSet::from(["asset=日本語".to_owned()]));
+    }
+
+    #[test]
+    fn filter_names_reject_lossy_or_unrepresentable_environment_keys() {
+        for bytes in [
+            b"[filter \"legacy-\xff\"]\nrequired = true\n".as_slice(),
+            b"[filter \"legacy-\0\"]\nrequired = true\n".as_slice(),
+        ] {
+            let config = config_from_bytes(bytes);
+            let result = collect_filter_names(&config, &mut BTreeSet::new());
+            assert!(matches!(result, Err(Error::Policy(_))));
+        }
+    }
+
+    #[test]
+    fn filter_metadata_does_not_require_an_override() {
+        let config = config_from_bytes(b"[filter \"legacy-\xff\"]\ndescription = metadata\n");
+        let mut filters = BTreeSet::new();
+        collect_filter_names(&config, &mut filters).unwrap();
+        assert!(filters.is_empty());
+    }
+
     #[test]
     fn prohibited_key_matches_security_policy() {
         assert!(is_prohibited_key("include", None, "path"));
         assert!(is_prohibited_key("includeif", Some("gitdir:/tmp"), "path"));
-        assert!(is_prohibited_key("core", None, "fsmonitor"));
+        assert!(!is_prohibited_key("core", None, "fsmonitor"));
+        assert!(!is_prohibited_key("core", None, "hookspath"));
         assert!(is_prohibited_key("credential", None, "helper"));
         assert!(is_prohibited_key(
             "credential",
             Some("https://example.com"),
             "helper"
         ));
-        assert!(is_prohibited_key("filter", Some("lfs"), "smudge"));
+        for key in ["clean", "smudge", "process", "required"] {
+            assert!(!is_prohibited_key("filter", Some("lfs"), key));
+        }
         assert!(is_prohibited_key("gpg", Some("ssh"), "defaultkeycommand"));
         assert!(is_prohibited_key("http", None, "sslverify"));
         assert!(is_prohibited_key("remote", Some("origin"), "uploadpack"));
@@ -568,5 +676,63 @@ mod tests {
             "vscode-merge-base"
         ));
         assert!(!is_prohibited_key("core", None, "autocrlf"));
+    }
+
+    #[test]
+    fn host_config_loader_skips_missing_files_but_reports_malformed_ones() {
+        let dir =
+            std::env::temp_dir().join(format!("deskfleet-git-host-cfg-{}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let missing = dir.join("missing.gitconfig");
+        let empty = load_host_config_files(
+            vec![Metadata::from(Source::User).at(missing.clone())],
+            Some(&dir),
+            &dir,
+        )
+        .unwrap();
+        assert!(empty.sections().next().is_none());
+
+        let broken = dir.join("broken.gitconfig");
+        fs::write(&broken, b"[core\n\tbroken = true\n").unwrap();
+        let err = load_host_config_files(
+            vec![
+                Metadata::from(Source::System).at(missing),
+                Metadata::from(Source::User).at(broken),
+            ],
+            Some(&dir),
+            &dir,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::BadConfig(_)),
+            "unexpected error: {err:?}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn worktree_redirect_allows_matching_checkout_and_rejects_outside_or_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "deskfleet-git-wt-redirect-{}",
+            rand::random::<u64>()
+        ));
+        let repo = dir.join("repo");
+        let git_dir = repo.join(".git");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let canonical_repo = canonical(&repo).unwrap();
+        let canonical_git = canonical(&git_dir).unwrap();
+        assert!(check_worktree_redirect(&canonical_git, "..", Some(&canonical_repo)).is_ok());
+        assert!(matches!(
+            check_worktree_redirect(&canonical_git, "../../outside", Some(&canonical_repo)),
+            Err(Error::Policy(_))
+        ));
+        assert!(matches!(
+            check_worktree_redirect(&canonical_git, "../../nonexistent", Some(&canonical_repo)),
+            Err(Error::Policy(_))
+        ));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

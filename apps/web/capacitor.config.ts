@@ -15,8 +15,8 @@ const signingType = env.ANDROID_SIGNING_TYPE === "apksigner"
       : undefined
 
 const isRelease = env.DESKFLEET_ANDROID_RELEASE === "1" || env.DESKFLEET_IOS_RELEASE === "1"
-const appId = isRelease ? "moe.remon.deskfleet.plus" : "moe.remon.deskfleet.plus.debug"
-const appName = isRelease ? "DeskFleet+" : "DeskFleet+ Debug"
+const appId = env.DESKFLEET_IOS_APP_ID ?? (isRelease ? "moe.remon.deskfleet.plus" : "moe.remon.deskfleet.plus.debug")
+const appName = env.DESKFLEET_IOS_DISPLAY_NAME ?? (isRelease ? "DeskFleet+" : "DeskFleet+ Debug")
 
 const config: CapacitorConfig = {
   appId,
@@ -46,6 +46,9 @@ const config: CapacitorConfig = {
   plugins: {
     CapacitorHttp: {
       enabled: true,
+    },
+    CapacitorShareTarget: {
+      appGroupId: `group.${appId}`,
     },
     Keyboard: {
       resize: KeyboardResize.None,
