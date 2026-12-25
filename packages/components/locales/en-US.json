@@ -410,6 +410,9 @@
       "all": "Keeps edits, untracked files, and ignored files, including .env.",
       "none": "Deletes local edits, untracked files, and ignored files, including .env. Only committed changes can be restored."
     },
+    "removableArtifacts": "Removable build artifacts",
+    "removableArtifactsDescription": "Repository-relative paths (such as target or node_modules) that may be deleted to reclaim disk space when archiving a worktree kept for local changes. .gitignore is never used as deletion consent.",
+    "removableArtifactsPlaceholder": "target, node_modules, dist",
     "days": "days",
     "cleanupNote": "Cleanup runs while the local Agent is running and skips Sessions in use. Only generated worktrees are removed; Workspace directories stay in place. Retained Sessions can restore their committed files when reopened.",
     "storage": "Storage"
@@ -1777,7 +1780,7 @@
     "systemKeyboard": "System keyboard",
     "autoKeyboard": "Auto-open keyboard",
     "inputBoxPlaceholder": "Type to send to remote desktop…",
-    "passwordInputPlaceholder": "Password input (sent immediately)…",
+    "passwordInputPlaceholder": "Password input…",
     "hackerKeyboard": "Hacker Keyboard",
     "dragMouse": "Drag lock",
     "collapseControls": "Collapse controls",
@@ -1935,6 +1938,9 @@
     "truncatedDiff": "This diff is large. Only the first part is shown.",
     "contextTruncated": "This file is too large to expand surrounding context lines.",
     "addLineComment": "Comment on line {line}",
+    "sendReview": "Send {count} review comment to the Agent | Send {count} review comments to the Agent",
+    "sendReviewAction": "Send review ({count})",
+    "reviewSubmitFailed": "Could not send review comments: {error}",
     "changeKind": {
       "branch": "Branch",
       "staged": "Staged",
@@ -1980,7 +1986,9 @@
     "moveDirectoryUp": "Move directory {number} up",
     "moveDirectoryDown": "Move directory {number} down",
     "newWorkspace": "Create workspace on {machine}",
-    "duplicateDirectory": "This directory is already included."
+    "duplicateDirectory": "This directory is already included.",
+    "trustWorkspace": "Trust this workspace",
+    "trustWorkspaceHint": "Allow repository-local Git hooks (such as pre-commit or Husky) to run when committing or pushing from Source Control."
   },
   "workspace": {
     "notFound": "This workspace does not exist.",
@@ -3322,6 +3330,51 @@
       "draft": "Pending",
       "submitted": "Sent",
       "resolved": "Resolved"
+    }
+  },
+  "sourceControl": {
+    "title": "Source Control",
+    "selectRepository": "Select Git repository",
+    "commitMessageLabel": "Commit message",
+    "commitPlaceholder": "Message (Ctrl+Enter to commit)",
+    "amend": "Amend",
+    "commit": "Commit",
+    "amendCommit": "Amend Commit",
+    "stageAndCommit": "Stage All & Commit",
+    "commitAndPush": "Commit & Push",
+    "moreCommitActions": "More commit actions",
+    "push": "Push",
+    "pushAhead": "Push ({count})",
+    "publishBranch": "Publish Branch",
+    "noChangesToCommit": "No changes to commit.",
+    "commitSuccess": "Committed {oid}",
+    "pushSuccess": "Pushed {branch} to {remote}",
+    "stageFile": "Stage {path}",
+    "unstageFile": "Unstage {path}",
+    "stageGroup": "Stage all in section",
+    "unstageAll": "Unstage all changes",
+    "commitTree": "Commit Graph",
+    "commitScope": "Commit history scope",
+    "logScope": {
+      "head": "Branch",
+      "all": "All"
+    },
+    "refreshCommits": "Refresh commit graph",
+    "loadingCommits": "Loading commit graph…",
+    "loadMoreCommits": "Load more commits",
+    "resizeCommitTree": "Resize commit graph",
+    "agentWorkingNotice": "An agent is currently working in this session. Review staged files before committing.",
+    "untrustedWorkspaceHint": "Workspace is not trusted yet. Trust it to run local Git hooks when committing or pushing.",
+    "noWorkspaceTrustHint": "Sessions without a workspace cannot run local Git hooks.",
+    "trustAction": "Trust",
+    "trustDialogTitle": "Trust this workspace?",
+    "trustDialogBody": "Committing or pushing from DeskFleet will run repository-local Git hooks configured in \"{name}\" on this machine. Only trust repositories whose hooks you trust.",
+    "trustAndContinue": "Trust & Continue",
+    "operationState": {
+      "merge": "A Git merge is in progress.",
+      "rebase": "A Git rebase is in progress.",
+      "cherry-pick": "A Git cherry-pick is in progress.",
+      "revert": "A Git revert is in progress."
     }
   }
 }

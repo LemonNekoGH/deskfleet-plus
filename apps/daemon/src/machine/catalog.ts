@@ -20,6 +20,7 @@ export class DaemonCatalog {
   readonly #listeners = new Set<(event: CatalogEvent) => void>()
   readonly #releasing = new Set<(worktreeId: string) => Promise<void>>()
   readonly #github = new GitHubBranches(() => this.changed())
+  #snapshotRevision = 0
   #catalog: NativeCatalog | undefined
   #sessions: ManagedSessionWorktrees | undefined
 
@@ -69,6 +70,15 @@ export class DaemonCatalog {
       ?? snapshot.sessions.find(worktree => worktree.sessionId === sessionId)
   }
 
+  /** Whether the owning Workspace trusts local Git hooks on this machine. */
+  async isSessionWorkspaceTrusted(sessionId: string): Promise<boolean> {
+    const snapshot = await this.native.snapshot()
+    const worktree = snapshot.workspaces.flatMap(workspace => workspace.worktrees).find(entry => entry.sessionId === sessionId)
+    if (!worktree?.workspaceId) return false
+    const workspace = snapshot.workspaces.find(entry => entry.id === worktree.workspaceId)
+    return Boolean(workspace?.trusted)
+  }
+
   /** A Session-owned Worktree by its catalog ID, including machine-scoped Sessions without a Workspace. */
   async sessionWorktreeById(worktreeId: string) {
     const snapshot = await this.native.snapshot()
@@ -83,6 +93,7 @@ export class DaemonCatalog {
   }
 
   async snapshot(): Promise<CatalogSnapshot> {
+    const revision = ++this.#snapshotRevision
     const [snapshot, records] = await Promise.all([this.native.snapshot(), this.native.agentList()])
     const sessions = JSON.parse(records) as AgentSessionRecord[]
     const inactive = new Set(sessions
@@ -96,7 +107,7 @@ export class DaemonCatalog {
       ...snapshot,
       sessionIds: sessions.map(session => session.id),
       sessionArchiveStates,
-      ...await this.#github.snapshot(snapshot, inactive),
+      ...this.#github.snapshot(snapshot, inactive, revision),
     }
   }
 
@@ -156,6 +167,17 @@ export class DaemonCatalog {
       if (await this.#sessions.cleanup(sessionId, cleanup.keepLocalChanges)) return
     }
     await this.#sessions.retainArchive(sessionId)
+    if (cleanup.archived) {
+      const results = await this.#sessions.cleanupRemovableArtifacts(sessionId, async worktreePath => {
+        const effective = await this.getWorktreePreferences(worktreePath)
+        return effective.cleanup.archived ? effective.cleanup.removableArtifacts : []
+      })
+      for (const result of results) {
+        for (const failure of result.failed) {
+          console.warn(`Could not remove artifact ${failure.path} in Session ${sessionId}: ${failure.error}`)
+        }
+      }
+    }
   }
 
   async restoreSessionWorktree(sessionId: string): Promise<void> {
@@ -177,11 +199,11 @@ export class DaemonCatalog {
         return this.snapshot()
       case "workspaceCreate":
         await checkDirectories(request.params.directories)
-        result = await catalog.createWorkspace(request.params.name, request.params.directories)
+        result = await catalog.createWorkspace(request.params.name, request.params.directories, request.params.trusted)
         break
       case "workspaceUpdate":
         await checkDirectories(request.params.directories)
-        result = await catalog.updateWorkspace(request.params.workspaceId, request.params.name, request.params.directories)
+        result = await catalog.updateWorkspace(request.params.workspaceId, request.params.name, request.params.directories, request.params.trusted)
         break
       case "workspaceDelete":
         await catalog.deleteWorkspace(request.params.workspaceId)

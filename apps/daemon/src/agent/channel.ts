@@ -55,7 +55,10 @@ const METHODS = new Set<AgentMethod>([
   "_deskfleet/turn/cancel", "_deskfleet/permission/respond", "_deskfleet/session/resume", "_deskfleet/session/stop",
   "_deskfleet/elicitation/respond",
   "_deskfleet/session/archive", "_deskfleet/session/restore", "_deskfleet/session/rename", "_deskfleet/session/yolo", "_deskfleet/session/delete", "_deskfleet/command/get",
-  "_deskfleet/git/branches", "_deskfleet/git/prepare", "_deskfleet/git/status", "_deskfleet/git/diff", "_deskfleet/git/subscribe", "_deskfleet/git/unsubscribe",
+  "_deskfleet/git/branches", "_deskfleet/git/prepare", "_deskfleet/git/status", "_deskfleet/git/diff",
+  "_deskfleet/git/stage", "_deskfleet/git/unstage", "_deskfleet/git/commit", "_deskfleet/git/push",
+  "_deskfleet/git/log", "_deskfleet/git/commit-detail", "_deskfleet/git/commit-diff",
+  "_deskfleet/git/subscribe", "_deskfleet/git/unsubscribe",
   "_deskfleet/session/attend", "_deskfleet/session/leave",
 ])
 const MAX_PENDING_REQUESTS = 128
@@ -232,7 +235,7 @@ export class AgentChannel {
         this.#initialized = true
         this.#queue({ jsonrpc: "2.0", id, result: {
           protocolVersion: 1,
-          agentInfo: { name: "deskfleet", title: "DeskFleet", version: "0.36.0" },
+          agentInfo: { name: "deskfleet", title: "DeskFleet", version: "0.37.0" },
           agentCapabilities: { _meta: { deskfleet: { sessions: true, historyRestore: true, historyRanges: true, maxMessageBytes: AGENT_MESSAGE_BYTES } } },
           _meta: { deskfleet: { identity: this.#sessions.journal.identity } },
         } })
