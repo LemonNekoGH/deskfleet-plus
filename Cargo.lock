@@ -411,7 +411,6 @@ checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -2111,7 +2110,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2964,7 +2963,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-capture"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "block2 0.6.2",
  "deskfleet-gstreamer-media",
@@ -2991,7 +2990,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-control-store"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "chrono",
  "deskfleet-protocol",
@@ -3007,7 +3006,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-desktop-service"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "deskfleet-native",
  "deskfleet-windows-desktop",
@@ -3015,7 +3014,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-desktop-viewer"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
@@ -3077,7 +3076,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-encoder"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "deskfleet-capture",
  "deskfleet-gstreamer-media",
@@ -3097,7 +3096,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-gstreamer-media"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "libloading 0.9.1",
  "thiserror 2.0.21",
@@ -3106,7 +3105,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-input"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "deskfleet-linux-desktop",
  "deskfleet-wayland",
@@ -3127,18 +3126,18 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-linux-desktop"
-version = "0.36.0"
+version = "0.37.0"
 
 [[package]]
 name = "deskfleet-maintenance-service"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "deskfleet-windows-desktop",
 ]
 
 [[package]]
 name = "deskfleet-migration"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "sea-orm-migration",
  "tokio",
@@ -3146,7 +3145,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-model"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3155,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-native"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3197,7 +3196,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-native-ui"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "async-channel",
  "deskfleet-desktop-viewer",
@@ -3215,7 +3214,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-node"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "deskfleet-model",
  "deskfleet-native",
@@ -3231,7 +3230,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-nvenc"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "deskfleet-nvenc-sys",
  "tracing",
@@ -3239,7 +3238,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-nvenc-sys"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "bindgen 0.73.2",
  "libloading 0.9.1",
@@ -3247,7 +3246,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-protocol"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "deskfleet-model",
  "prost-build",
@@ -3258,7 +3257,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-server"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "actix-cors",
  "actix-files",
@@ -3300,7 +3299,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-store"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "deskfleet-migration",
  "deskfleet-model",
@@ -3314,7 +3313,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-viewer-controls"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "nsh-core",
  "serde",
@@ -3323,7 +3322,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-viewer-storybook-web"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "deskfleet-viewer-controls",
  "nsh-base",
@@ -3334,7 +3333,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-wayland"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "futures-util",
  "parking_lot 0.13.0",
@@ -3344,12 +3343,17 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
+ "xkbcommon",
  "zbus 6.8.0",
 ]
 
 [[package]]
 name = "deskfleet-windows-desktop"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -3366,7 +3370,7 @@ dependencies = [
 
 [[package]]
 name = "deskfleet-x11"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "memmap2",
  "parking_lot 0.13.0",
@@ -10469,7 +10473,7 @@ checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
 
 [[package]]
 name = "pyrowave"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "ash",
  "objc2 0.6.5",
@@ -10484,7 +10488,7 @@ dependencies = [
 
 [[package]]
 name = "pyrowave-sys"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "cc",
 ]
@@ -12701,7 +12705,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8050abb251097357e24aff63ba2c52a6309ecb7d23a5474023df960a02694d8"
 dependencies = [
  "annotate-snippets",
- "base64 0.21.7",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -13783,7 +13787,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -15087,6 +15091,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "wayland-protocols-misc"
+version = "0.3.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e9567599ef23e09b8dad6e429e5738d4509dfc46b3b21f32841a304d16b29c8"
+dependencies = [
+ "bitflags 2.13.2",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-scanner",
+]
+
+[[package]]
 name = "wayland-protocols-plasma"
 version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -15549,7 +15566,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

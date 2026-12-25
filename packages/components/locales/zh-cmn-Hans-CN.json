@@ -410,6 +410,9 @@
       "all": "保留修改、未跟踪的文件及忽略的文件（包括 .env）。",
       "none": "删除本地修改、未跟踪的文件及忽略的文件（包括 .env）。只能恢复已提交的内容。"
     },
+    "removableArtifacts": "可清理的构建产物",
+    "removableArtifactsDescription": "当工作树因本地改动受保护而保留时，允许删除以回收磁盘空间的仓库内相对路径（如 target、node_modules）。不会将 .gitignore 视为删除授权。",
+    "removableArtifactsPlaceholder": "target, node_modules, dist",
     "days": "天",
     "cleanupNote": "本地 Agent 运行时执行清理，跳过正在使用的会话。仅移除自动生成的工作树，工作区目录保持原样。再次打开保留的会话时，可以恢复已提交的文件。",
     "storage": "存储"
@@ -1777,7 +1780,7 @@
     "systemKeyboard": "系统键盘",
     "autoKeyboard": "自动弹出键盘",
     "inputBoxPlaceholder": "输入内容将实时发送到远程桌面…",
-    "passwordInputPlaceholder": "密码输入（实时发送）…",
+    "passwordInputPlaceholder": "密码输入…",
     "hackerKeyboard": "Hacker Keyboard",
     "dragMouse": "拖拽锁定",
     "collapseControls": "收起控制栏",
@@ -1935,6 +1938,9 @@
     "truncatedDiff": "差异内容较大，仅显示开头部分。",
     "contextTruncated": "文件过大，无法展开上下文行。",
     "addLineComment": "评论第 {line} 行",
+    "sendReview": "向 Agent 发送 {count} 条审阅评论",
+    "sendReviewAction": "发送审阅 ({count})",
+    "reviewSubmitFailed": "无法发送审阅评论：{error}",
     "changeKind": {
       "branch": "分支变更",
       "staged": "已暂存",
@@ -1980,7 +1986,9 @@
     "moveDirectoryUp": "上移目录 {number}",
     "moveDirectoryDown": "下移目录 {number}",
     "newWorkspace": "在 {machine} 上创建工作区",
-    "duplicateDirectory": "此目录已添加。"
+    "duplicateDirectory": "此目录已添加。",
+    "trustWorkspace": "信任此工作区",
+    "trustWorkspaceHint": "允许在源代码管理面板提交或推送时运行仓库本地 Git hooks（如 pre-commit、Husky 等）。"
   },
   "workspace": {
     "notFound": "该工作区不存在。",
@@ -3322,6 +3330,51 @@
       "draft": "待发送",
       "submitted": "已发送",
       "resolved": "已解决"
+    }
+  },
+  "sourceControl": {
+    "title": "源代码管理",
+    "selectRepository": "选择 Git 仓库",
+    "commitMessageLabel": "提交信息",
+    "commitPlaceholder": "输入提交信息（Ctrl+Enter 提交）",
+    "amend": "修改上次提交 (Amend)",
+    "commit": "提交",
+    "amendCommit": "修改提交",
+    "stageAndCommit": "全部暂存并提交",
+    "commitAndPush": "提交并推送",
+    "moreCommitActions": "更多提交操作",
+    "push": "推送",
+    "pushAhead": "推送 ({count})",
+    "publishBranch": "发布分支",
+    "noChangesToCommit": "当前没有可提交的更改。",
+    "commitSuccess": "已提交 {oid}",
+    "pushSuccess": "已推送 {branch} 到 {remote}",
+    "stageFile": "暂存 {path}",
+    "unstageFile": "取消暂存 {path}",
+    "stageGroup": "暂存此分组全部文件",
+    "unstageAll": "取消暂存全部文件",
+    "commitTree": "提交图",
+    "commitScope": "提交历史范围",
+    "logScope": {
+      "head": "当前分支",
+      "all": "全部"
+    },
+    "refreshCommits": "刷新提交图",
+    "loadingCommits": "正在加载提交图…",
+    "loadMoreCommits": "加载更多提交",
+    "resizeCommitTree": "调整提交图高度",
+    "agentWorkingNotice": "当前会话有 Agent 正在运行，提交前请确认暂存区文件。",
+    "untrustedWorkspaceHint": "尚未信任此工作区。信任后才能在提交或推送时执行本地 Git hooks。",
+    "noWorkspaceTrustHint": "未关联工作区的会话无法运行本地 Git hooks。",
+    "trustAction": "信任",
+    "trustDialogTitle": "信任此工作区？",
+    "trustDialogBody": "从 DeskFleet 提交或推送将会在此机器上运行“{name}”仓库中配置的本地 Git hooks。请仅信任你确认安全的仓库。",
+    "trustAndContinue": "信任并继续",
+    "operationState": {
+      "merge": "当前仓库正在进行 Git 合并（merge）。",
+      "rebase": "当前仓库正在进行 Git 变基（rebase）。",
+      "cherry-pick": "当前仓库正在进行 Git 拣选（cherry-pick）。",
+      "revert": "当前仓库正在进行 Git 回退（revert）。"
     }
   }
 }
