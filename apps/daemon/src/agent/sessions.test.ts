@@ -24,7 +24,7 @@ import { AgentChannel } from "./channel.ts"
 import { AgentSessions } from "./sessions.ts"
 import { CentralSync } from "../central/sync.ts"
 import type { AgentConfiguration, AgentConfigurationSelection } from "@deskfleet/protocol/agent-configuration"
-import type { AgentActor, AgentCommand, AgentElicitation, AgentEvent, AgentReceipt, AgentSnapshot, AgentTurn } from "@deskfleet/protocol/agent"
+import type { AgentActor, AgentCommand, AgentElicitation, AgentEvent, AgentInput, AgentReceipt, AgentSessionUpdate, AgentSnapshot, AgentTurn } from "@deskfleet/protocol/agent"
 import type { ComposerReferenceResult } from "@deskfleet/protocol/composer-reference"
 import type { GitFileDiff, GitStatusSnapshot } from "@deskfleet/protocol/git"
 import { MAX_GENERATED_TITLE_LENGTH } from "@deskfleet/protocol/titles"
@@ -142,7 +142,7 @@ async function setup(t: { after(callback: () => Promise<void>): void }, selectio
   await execute("git", ["-C", repository, "config", "core.autocrlf", "false"])
   await writeFile(join(repository, "README.md"), "fixture\n")
   await execute("git", ["-C", repository, "add", "."])
-  await execute("git", ["-C", repository, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture"])
+  await execute("git", ["-C", repository, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--no-gpg-sign", "-m", "fixture"])
   const daemon = join(directory, "daemon")
   await mkdir(daemon)
   await writeWorktreePreferences(daemon, { ...defaultWorktreePreferences(), branchNaming: "session" })
@@ -216,6 +216,113 @@ test("streamed updates, receipt persistence, and history pages use session metad
   } finally { f.catalog.native.agentSnapshot = snapshot }
 })
 
+for (const bytes of [0, 1024 * 1024]) {
+  test(`turn dispatch, approval and cancellation read bounded native state (${bytes} historical bytes)`, async t => {
+    const f = await setup(t)
+    const { sessionId, service: { journal }, catalog: { native } } = f
+    const current = await journal.session(sessionId)
+    const input: AgentInput = {
+      id: await journal.id(), sessionId, submissionCommandId: (await journal.command(f.create.operationId))!.id,
+      acceptedSeq: String(BigInt(current.lastEventSeq) + 1n), author: f.actor, state: "delivered",
+      content: [{ type: "text", text: "x".repeat(bytes) }], requestedDelivery: "backlog", createdAt: new Date().toISOString(),
+    }
+    await journal.commit(current, { inputs: [input], events: [journal.event(sessionId, "input", input)] })
+    const runtime = native.agentRuntime.bind(native)
+    const original = native.agentSnapshot.bind(native)
+    let queries = 0, nativeBytes = 0
+    native.agentSnapshot = async () => { throw new Error("Runtime operation requested the whole transcript") }
+    native.agentRuntime = async (id, options) => {
+      const json = await runtime(id, options)
+      queries++
+      nativeBytes += Buffer.byteLength(json)
+      return json
+    }
+    try {
+      const read = async () => JSON.parse(await runtime(sessionId, '{"includeLatestTurn":true}')) as AgentSnapshot
+      await f.submit("approve this").result
+      const active = await until(read, value => value.turns.length === 1 && !!f.provider.active)
+      const answer = f.provider.askPermission()
+      const waiting = await until(read, value => value.permissions.length === 1)
+      await f.service.handle("_deskfleet/permission/respond", {
+        sessionId, operationId: randomUUID(), permissionId: waiting.permissions[0]!.id, optionId: "allow",
+      }, f.actor)
+      assert.equal((await answer).outcome.outcome, "selected")
+      await f.service.handle("_deskfleet/turn/cancel", {
+        sessionId, operationId: randomUUID(), turnId: active.turns[0]!.id, requireUnshared: true,
+      }, f.actor)
+      await until(read, value => value.turns[0]?.state === "cancelled")
+      await f.submit("finish this").result
+      await until(read, () => f.provider.prompts.length === 2)
+      f.provider.finish()
+      await until(read, value => value.turns[0]?.state === "completed")
+      t.diagnostic(`${queries} runtime reads returned ${nativeBytes} bytes with ${bytes} bytes of prior input`)
+      assert.ok(queries > 0 && queries < 32)
+      assert.ok(nativeBytes < 128 * 1024)
+    } finally {
+      native.agentSnapshot = original
+      native.agentRuntime = runtime
+    }
+  })
+
+  test(`metadata mutations and uploads skip acknowledged content (${bytes} bytes)`, async t => {
+    const f = await setup(t)
+    const { sessionId, service: { journal }, catalog: { native } } = f
+    const current = await journal.session(sessionId)
+    const input: AgentInput = {
+      id: await journal.id(), sessionId, submissionCommandId: (await journal.command(f.create.operationId))!.id,
+      acceptedSeq: String(BigInt(current.lastEventSeq) + 1n), author: f.actor, state: "delivered",
+      content: [{ type: "text", text: "x".repeat(bytes) }], requestedDelivery: "backlog", createdAt: new Date().toISOString(),
+    }
+    await journal.commit(current, { inputs: [input], events: [journal.event(sessionId, "input", input)] })
+    let ack = "0"
+    const sync = new HistorySync(journal, async (_route, body) => {
+      const { snapshot, baseSeq } = body as { snapshot: AgentSnapshot; baseSeq?: string }
+      if (ack === "0") assert.deepEqual(snapshot.inputs, [input])
+      else {
+        assert.equal(baseSeq, ack)
+        assert.deepEqual(Object.keys(snapshot).sort(), ["runs", "session", "turns"])
+        const size = Buffer.byteLength(JSON.stringify(body))
+        t.diagnostic(`After ${bytes} historical bytes, seq ${ack} → ${snapshot.session.lastEventSeq} sent ${size} bytes`)
+        assert.ok(size < 32_768)
+      }
+      ack = snapshot.session.lastEventSeq
+      return { lastEventSeq: ack }
+    }, () => true)
+    await sync.flush(await journal.list())
+    const capture = native.agentHistoryCaptures.bind(native)
+    const snapshot = native.agentSnapshot.bind(native)
+    native.agentSnapshot = async () => { throw new Error("Metadata must not load full snapshots") }
+    native.agentHistoryCaptures = async cursors => {
+      const result = await capture(cursors)
+      assert.ok(Buffer.byteLength(result) < 32_768)
+      return result
+    }
+    try {
+      for (const method of ["_deskfleet/session/rename", "_deskfleet/session/read", "_deskfleet/session/archive", "_deskfleet/session/restore"] as const) {
+        const params = { sessionId, operationId: randomUUID(), ...(method === "_deskfleet/session/rename" && { title: "New title" }),
+          ...(method === "_deskfleet/session/read" && { throughSeq: ack }) }
+        const updated = await f.service.handle(method, params, f.actor) as AgentSessionUpdate
+        assert.deepEqual(Object.keys(updated), ["session"])
+        assert.deepEqual(await f.service.handle(method, params, f.actor), { session: await journal.session(sessionId) })
+        const previous = ack
+        await sync.flush(await journal.list())
+        assert.notEqual(ack, previous)
+      }
+      const previous = ack
+      await journal.commit(await journal.session(sessionId), {
+        events: [journal.event(sessionId, "acp", { sessionId: "provider-conversation",
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "activity" } } })],
+      })
+      await sync.flush(await journal.list())
+      assert.notEqual(ack, previous)
+    } finally {
+      native.agentSnapshot = snapshot
+      native.agentHistoryCaptures = capture
+    }
+    assert.deepEqual((await f.read()).inputs, [input])
+  })
+}
+
 test("history verification checks the requested committed prefix in bounded reads before resuming", async t => {
   const f = await setup(t)
   const { journal } = f.service
@@ -253,9 +360,9 @@ test("viewers can request larger history pages while the default stays at 100 ev
   const committed = await f.service.journal.commit(session, { events })
   const nativeHistory = f.catalog.native.agentHistory.bind(f.catalog.native)
   const nativePageSizes: number[] = []
-  f.catalog.native.agentHistory = async (id, afterSeq, limit) => {
+  f.catalog.native.agentHistory = async (id, afterSeq, limit, pageBytes, tail) => {
     nativePageSizes.push(limit)
-    return nativeHistory(id, afterSeq, limit)
+    return nativeHistory(id, afterSeq, limit, pageBytes, tail)
   }
   try {
     const read = (afterSeq: string, limit?: number, pageBytes?: number) => f.service.handle("_deskfleet/session/history", {
@@ -267,8 +374,11 @@ test("viewers can request larger history pages while the default stays at 100 ev
     assert.deepEqual(await read(page.at(-1)!.seq, 1000), committed.slice(1000))
     assert.deepEqual(nativePageSizes, [100, 200, 200, 200, 200, 200, 200])
     nativePageSizes.length = 0
-    await read(session.lastEventSeq, 1000, 4096)
-    assert.deepEqual(nativePageSizes, [200], "the first native batch already fills the requested wire page")
+    const bounded = await read(session.lastEventSeq, 1000, 4096)
+    assert.deepEqual(nativePageSizes, [1000], "SQLite sizes the requested range in a single query")
+    assert.ok(bounded.length > 0 && bounded.length < 200)
+    assert.deepEqual(bounded, committed.slice(0, bounded.length))
+    assert.ok(Buffer.byteLength(JSON.stringify(bounded)) <= 4096)
   } finally { f.catalog.native.agentHistory = nativeHistory }
 })
 
@@ -433,7 +543,7 @@ test("finished turns stay unread until a person acknowledges them, shared across
     const session = await restored.journal.session(f.sessionId)
     assert.equal(session.lastCompletedSeq, read.session.lastCompletedSeq)
     assert.equal(session.lastReadSeq, read.session.lastReadSeq)
-    assert.deepEqual(await restored.handle("_deskfleet/session/read", params, f.bob), await restored.journal.read(f.sessionId))
+    assert.deepEqual(await restored.handle("_deskfleet/session/read", params, f.bob), { session })
     assert.equal((await restored.journal.session(f.sessionId)).lastEventSeq, session.lastEventSeq, "retry after restart never repeats the mutation")
   } finally { await restored.close() }
 })
@@ -498,23 +608,39 @@ test("a person can mark the latest completed result unread again", async t => {
   const unread = await markUnread()
   assert.equal(unread.session.lastReadSeq, String(BigInt(completionSeq) - 1n))
   assert.equal(unread.session.lastCompletedSeq, completionSeq)
+  assert.equal(unread.session.markedUnreadSeq, completionSeq)
   assert.equal(unread.session.updatedAt, acknowledged.session.updatedAt, "marking unread does not reorder recent Sessions")
   assert.ok(BigInt(unread.session.lastEventSeq) > BigInt(acknowledged.session.lastEventSeq))
   const repeated = await markUnread()
   assert.equal(repeated.session.lastEventSeq, unread.session.lastEventSeq, "an unread Session is not rewritten")
   assert.equal(repeated.session.lastReadSeq, unread.session.lastReadSeq)
+  assert.equal(repeated.session.markedUnreadSeq, completionSeq)
   const stale = await markRead(String(BigInt(completionSeq) - 1n))
   assert.equal(stale.session.lastReadSeq, unread.session.lastReadSeq, "an older watermark does not move the unread mark")
+  assert.equal(stale.session.markedUnreadSeq, completionSeq)
   const cleared = await markRead(completionSeq)
   assert.equal(cleared.session.lastReadSeq, completionSeq)
+  assert.equal(cleared.session.markedUnreadSeq, undefined)
+
+  // A newer completion upgrades a manual unread mark back to a natural completion unread.
+  const reMarked = await markUnread()
+  assert.equal(reMarked.session.markedUnreadSeq, completionSeq)
+  await f.submit("second completion").result
+  await until(f.read, () => f.provider.prompts.length === 2)
+  f.provider.finish()
+  const secondCompleted = await until(f.read, snapshot => snapshot.turns[1]?.state === "completed")
+  assert.ok(BigInt(secondCompleted.session.lastCompletedSeq!) > BigInt(completionSeq))
+  assert.equal(secondCompleted.session.markedUnreadSeq, undefined, "a newly completed turn clears any manual unread marker")
 
   await f.service.handle("_deskfleet/session/archive", { sessionId: f.sessionId, operationId: randomUUID() }, f.actor)
   const archived = await markRead((await f.read()).session.lastEventSeq)
   assert.equal(archived.session.archiveState, "archived")
+  assert.equal(archived.session.markedUnreadSeq, undefined)
   const operationId = randomUUID()
   const marked = await markUnread(f.bob, operationId)
   assert.equal(marked.session.archiveState, "archived")
   assert.equal(marked.session.lastReadSeq, String(BigInt(marked.session.lastCompletedSeq!) - 1n))
+  assert.equal(marked.session.markedUnreadSeq, marked.session.lastCompletedSeq)
   assert.equal(marked.session.updatedAt, archived.session.updatedAt)
   assert.deepEqual(await markUnread(f.bob, operationId), marked, "lost unread marks can be retried")
 
@@ -525,6 +651,7 @@ test("a person can mark the latest completed result unread again", async t => {
     const session = await restored.journal.session(f.sessionId)
     assert.equal(session.lastReadSeq, marked.session.lastReadSeq)
     assert.equal(session.lastCompletedSeq, marked.session.lastCompletedSeq)
+    assert.equal(session.markedUnreadSeq, marked.session.markedUnreadSeq)
   } finally { await restored.close() }
 })
 
@@ -604,18 +731,16 @@ test("rename preserves running work, synchronizes its audited title, and takes p
     sync.enable()
     await sync.flush()
     const params = { sessionId: f.sessionId, operationId: randomUUID(), title: "  Investigate payment errors  " }
-    const renamed = await f.service.handle("_deskfleet/session/rename", params, f.bob) as AgentSnapshot
+    const renamed = await f.service.handle("_deskfleet/session/rename", params, f.bob) as AgentSessionUpdate
     assert.equal(renamed.session.title, "Investigate payment errors")
     assert.equal(renamed.session.titleCustomized, true)
-    assert.deepEqual(renamed.runs, before.runs)
-    assert.deepEqual(renamed.inputs, before.inputs)
-    assert.deepEqual(renamed.turns, before.turns)
+    assert.deepEqual(Object.keys(renamed), ["session"])
     assert.deepEqual(renamed.session, { ...before.session, title: renamed.session.title, titleCustomized: true,
       lastEventSeq: renamed.session.lastEventSeq, updatedAt: renamed.session.updatedAt })
-    assert.deepEqual(await f.read(), renamed)
+    assert.deepEqual(await f.read(), { ...before, ...renamed })
     await sync.flush()
     const upload = uploads.at(-1)!
-    assert.deepEqual(upload.snapshot, renamed)
+    assert.deepEqual(upload.snapshot, { ...renamed, runs: before.runs, turns: before.turns })
     assert.ok(upload.events.some(event => event.kind === "session" && (event.payload as AgentSnapshot["session"]).title === renamed.session.title))
     const receipt = upload.commands.find(command => command.operationId === params.operationId)!
     assert.equal(receipt.actor.userId, "bob")
@@ -624,10 +749,10 @@ test("rename preserves running work, synchronizes its audited title, and takes p
     assert.deepEqual(JSON.parse(await f.catalog.native.agentCommand(params.operationId)).result, receipt.result)
     assert.deepEqual(upload.events.filter(event => event.commandId === receipt.id).map(event => event.kind), ["session"], "rename has no separately accepted intermediate command")
     assert.deepEqual(await f.service.handle("_deskfleet/session/rename", params, f.bob), renamed)
-    assert.deepEqual(await f.read(), renamed, "a retry does not emit another event")
-    const latest = await f.service.handle("_deskfleet/session/rename", { ...params, operationId: randomUUID(), title: "Latest title" }, f.bob) as AgentSnapshot
+    assert.deepEqual(await f.read(), { ...before, ...renamed }, "a retry does not emit another event")
+    const latest = await f.service.handle("_deskfleet/session/rename", { ...params, operationId: randomUUID(), title: "Latest title" }, f.bob) as AgentSessionUpdate
     assert.deepEqual(await f.service.handle("_deskfleet/session/rename", params, f.bob), latest, "retry resolves current state without repeating the old rename")
-    assert.deepEqual(await f.read(), latest)
+    assert.deepEqual(await f.read(), { ...before, ...latest })
     await assert.rejects(f.service.handle("_deskfleet/session/rename", params, f.actor), /reused/u)
     await f.provider.client.onUpdate({ sessionId: "provider-conversation", update: { sessionUpdate: "session_info_update", title: "Later provider title" } })
     assert.equal((await f.read()).session.title, latest.session.title)
@@ -667,15 +792,16 @@ test("rename validates titles and persists customization for archived and machin
   const f = await setup(t)
   const rename = (sessionId: string, title: unknown) => f.service.handle("_deskfleet/session/rename", {
     sessionId, title, operationId: randomUUID(),
-  }, f.actor) as Promise<AgentSnapshot>
+  }, f.actor) as Promise<AgentSessionUpdate>
   for (const title of [undefined, 42, "", " \t\n ", "invalid\0title", "x".repeat(201)]) {
     await assert.rejects(rename(f.sessionId, title), /Session titles?/u)
   }
   assert.equal((await f.read()).session.title, f.snapshot.session.title)
-  const archived = await f.service.handle("_deskfleet/session/archive", { sessionId: f.sessionId, operationId: randomUUID() }, f.actor) as AgentSnapshot
+  await f.service.handle("_deskfleet/session/archive", { sessionId: f.sessionId, operationId: randomUUID() }, f.actor)
+  const archived = await f.read()
   const renamed = await rename(f.sessionId, "Archived investigation")
   assert.equal(renamed.session.archiveState, "archived")
-  assert.deepEqual(renamed.runs, archived.runs)
+  assert.deepEqual((await f.read()).runs, archived.runs)
   assert.equal(f.provider.clients.length, 1)
   const home = await f.service.handle("_deskfleet/session/create", { operationId: randomUUID(), provider: f.create.provider, context: "directory" }, f.actor) as AgentSnapshot
   const renamedHome = await rename(home.session.id, "Home investigation")
@@ -772,7 +898,8 @@ test("archive removes generated files but retains history, and restore recreates
   const closed: string[] = []
   f.service.onSessionArchive(async id => { closed.push(id) })
   const archive = { sessionId: f.sessionId, operationId: randomUUID() }
-  const archived = await f.service.handle("_deskfleet/session/archive", archive, browser) as AgentSnapshot
+  await f.service.handle("_deskfleet/session/archive", archive, browser)
+  const archived = await f.read()
   assert.equal(archived.session.archiveState, "archived")
   assert.equal(archived.session.lifecycle, "ready")
   assert.deepEqual(closed, [worktree.id])
@@ -787,7 +914,7 @@ test("archive removes generated files but retains history, and restore recreates
   await assert.rejects(readdir(cwd), { code: "ENOENT" })
   assert.deepEqual(await f.catalog.sessionWorktree(f.sessionId), worktree)
   const afterArchive = await f.read()
-  assert.deepEqual(await f.service.handle("_deskfleet/session/archive", archive, browser), afterArchive)
+  assert.deepEqual(await f.service.handle("_deskfleet/session/archive", archive, browser), { session: afterArchive.session })
   assert.deepEqual(await f.read(), afterArchive, "an archive retry only reads the recorded target")
   const calls = [
     ["_deskfleet/session/resume", {}],
@@ -808,7 +935,8 @@ test("archive removes generated files but retains history, and restore recreates
   assert.ok(events.some(event => event.kind === "acp"))
   await f.service.handle("_deskfleet/session/configuration", { sessionId: f.sessionId }, browser)
   assert.equal(f.provider.clients.length, 1)
-  const restored = await f.service.handle("_deskfleet/session/restore", { sessionId: f.sessionId, operationId: randomUUID() }, browser) as AgentSnapshot
+  await f.service.handle("_deskfleet/session/restore", { sessionId: f.sessionId, operationId: randomUUID() }, browser)
+  const restored = await f.read()
   assert.equal(restored.session.archiveState, "active")
   assert.equal(restored.session.id, archived.session.id)
   assert.equal(await readFile(join(cwd, "README.md"), "utf8"), "fixture\n")
@@ -2301,6 +2429,35 @@ test("addressed replies queue at the turn boundary without resolving human decis
   assert.equal(f.provider.prompts.length, 1)
 })
 
+test("reconnecting an idle worker skips full snapshots and compact subscribers read only the viewer projection", async t => {
+  const { SessionResultDelivery } = await import("../mcp/results.ts")
+  const f = await setup(t)
+  await f.submit("x".repeat(80_000)).result
+  await until(f.read, () => f.provider.prompts.length === 1)
+  f.provider.finish()
+  const full = await until(f.read, state => state.turns.some(turn => turn.state === "completed"))
+  const outbox = new SessionResultDelivery(f.service.journal, async () => assert.fail("ordinary input cannot send a result"))
+  const single = t.mock.method(f.catalog.native, "agentSnapshot")
+  const batch = t.mock.method(f.catalog.native, "agentSnapshots")
+  const viewer = t.mock.method(f.catalog.native, "agentViewerSnapshot")
+  try {
+    await Promise.all([outbox.recover(), f.service.resumeSystemBacklogs()])
+    assert.deepEqual(await f.service.journal.resultCandidates(), [])
+    const result = await f.service.handle("_deskfleet/session/subscribe", { sessionId: f.sessionId, compact: true }, f.actor) as AgentSnapshot
+    assert.equal(result.compact, true)
+    assert.equal(result.inputs[0]?.contentPreview, true)
+    assert.equal(result.session.lastEventSeq, full.session.lastEventSeq)
+    assert.equal(viewer.mock.callCount(), 1)
+    assert.equal(single.mock.callCount(), 0)
+    assert.equal(batch.mock.callCount(), 0)
+  } finally {
+    await outbox.close()
+    single.mock.restore()
+    batch.mock.restore()
+    viewer.mock.restore()
+  }
+})
+
 test("delegated terminal output reaches its bound owner after reconnect and retries one result from the journal", async t => {
   const { sendMcpSession } = await import("../mcp/dispatch.ts")
   const { SessionResultDelivery, verifyResult, waitingAssignment } = await import("../mcp/results.ts")
@@ -2327,6 +2484,7 @@ test("delegated terminal output reaches its bound owner after reconnect and retr
   assert.equal(await verifyResult(f.service.journal,done,actor.userId!,source,false,{...proof,turnId:"foreign"}),false)
   assert.equal(await verifyResult(f.service.journal,done,actor.userId!,{...source,sessionId:"other"},false,proof),false)
   const results: Record<string,unknown>[] = []
+  assert.deepEqual(await f.service.journal.resultCandidates(), [f.sessionId])
   const outbox = new SessionResultDelivery(f.service.journal,async request => {
     results.push(request.arguments)
     return {exchangeId:"receipt"}
@@ -2334,6 +2492,7 @@ test("delegated terminal output reaches its bound owner after reconnect and retr
   try {
     await outbox.recover()
     await until(() => f.service.journal.commands(f.sessionId),commands => commands.some(c=>c.method==="_deskfleet/mcp/result" && c.status==="completed"))
+    assert.deepEqual(await f.service.journal.resultCandidates(), [])
     await outbox.recover()
     assert.equal(results.length,1)
     assert.equal(results[0]?.requestId,id)
@@ -2392,6 +2551,7 @@ test("a coordinator recovers outstanding worker forms and retries each notificat
     const delivered = (id: string) => until(() => f.service.journal.commands(f.sessionId), commands =>
       commands.some(c => c.method === "_deskfleet/mcp/result" && c.params.elicitationId === id))
     await delivered(row.id)
+    assert.deepEqual(await f.service.journal.resultCandidates(), [])
     assert.deepEqual(attempts[0], { owner, ...proof })
     assert.deepEqual(attempts[1], attempts[0])
     const second = f.provider.askQuestion()

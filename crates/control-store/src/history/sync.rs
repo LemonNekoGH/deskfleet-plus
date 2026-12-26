@@ -19,8 +19,12 @@ use super::{command_storage, event_storage, lifecycle};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HistoryUpload {
     pub session_id: String,
+    base_seq: Option<String>,
     snapshot: Option<Value>,
     snapshot_seq: Option<String>,
+    receipt_revision: Option<String>,
+    #[serde(default)]
+    more_commands: bool,
     events: Vec<Value>,
     #[serde(default)]
     commands: Vec<Value>,
@@ -92,6 +96,9 @@ impl ControlStore {
             None,
             HistoryUpload {
                 session_id: session_id.to_owned(),
+                receipt_revision: None,
+                more_commands: false,
+                base_seq: None,
                 snapshot,
                 snapshot_seq,
                 events,
@@ -118,13 +125,30 @@ impl ControlStore {
     ) -> Result<(String, Vec<SessionTaskNotification>)> {
         let HistoryUpload {
             session_id,
+            base_seq,
             snapshot,
             snapshot_seq,
+            receipt_revision,
+            more_commands,
             events,
             commands,
         } = upload;
         let session_id = session_id.as_str();
+        let revision = receipt_revision
+            .map(|s| {
+                s.parse::<i64>()
+                    .ok()
+                    .filter(|n| *n >= -1)
+                    .ok_or(Error::Invalid("invalid command receipt revision"))
+            })
+            .transpose()?;
+        if more_commands && (revision.is_none() || commands.is_empty()) {
+            return Err(Error::Invalid("invalid command receipt page"));
+        }
         resource_id(session_id)?;
+        if base_seq.is_some() && snapshot_seq.is_some() {
+            return Err(Error::Invalid("invalid history metadata patch"));
+        }
         let bound = if let Some(snapshot) = &snapshot {
             if snapshot.pointer("/session/id").and_then(Value::as_str) != Some(session_id) {
                 return Err(Error::Invalid("snapshot session does not match target"));
@@ -133,6 +157,20 @@ impl ControlStore {
         } else {
             sequence(&snapshot_seq.map(Value::String).unwrap_or(Value::Null))?
         };
+        let base = base_seq
+            .map(|value| sequence(&Value::String(value)))
+            .transpose()?;
+        if let Some(base) = base
+            && (base == 0
+                || base > bound
+                || !snapshot.as_ref().is_some_and(|value| {
+                    value.as_object().is_some_and(|map| map.len() == 3)
+                        && value["runs"].is_array()
+                        && value["turns"].is_array()
+                }))
+        {
+            return Err(Error::Invalid("invalid history metadata patch"));
+        }
         if events.len() > 1000 || commands.len() > 1000 {
             return Err(Error::Invalid("history batch exceeds 1000 records"));
         }
@@ -149,9 +187,10 @@ impl ControlStore {
         }
         let machine = resource_id(machine_id)?;
         let tx = self.db.begin().await?;
-        lifecycle::lock_registration(&tx, machine, token_hash).await?;
-        lifecycle::require_inventory(&tx, machine, session_id).await?;
-        if let Some(snapshot) = &snapshot {
+        lifecycle::require_inventory(&tx, machine, session_id, token_hash).await?;
+        if let Some(snapshot) = &snapshot
+            && base.is_none()
+        {
             sessions::Entity::insert(sessions::ActiveModel {
                 registration_id: Set(machine),
                 session_id: Set(session_id.to_owned()),
@@ -177,7 +216,7 @@ impl ControlStore {
                 .columns([
                     sessions::Column::EventSeq,
                     sessions::Column::SnapshotSeq,
-                    sessions::Column::Snapshot,
+                    sessions::Column::ReceiptCapture,
                 ])
                 .from(sessions::Entity)
                 .and_where(Expr::col(sessions::Column::RegistrationId).eq(machine))
@@ -185,19 +224,28 @@ impl ControlStore {
                 .and_where(Expr::col(sessions::Column::DeletedAt).is_null())
                 .lock_exclusive(),
         )
-        .await?;
+        .await
+        .map_err(|error| match error {
+            Error::NotFound if base.is_some() || snapshot.is_none() => Error::HistoryBaseMissing,
+            other => other,
+        })?;
         let mut watermark = row.try_get::<i64>("", "event_seq")?;
+        let previous_watermark = watermark;
         let current_snapshot_seq = row.try_get::<i64>("", "snapshot_seq")?;
-        let stored_snapshot = row.try_get::<Value>("", "snapshot")?;
-        if let Some(snapshot) = &snapshot
-            && bound >= current_snapshot_seq
+        // The committed snapshot can lead the contiguous journal. A patch
+        // must have its base on disk and can never create a Session.
+        if base.is_some_and(|seq| seq > current_snapshot_seq)
+            || (snapshot.is_none() && current_snapshot_seq < bound)
+        {
+            return Err(Error::HistoryBaseMissing);
+        }
+        let accepted_snapshot = snapshot.filter(|_| bound >= current_snapshot_seq);
+        if let Some(snapshot) = &accepted_snapshot
             && let Some(generation) = snapshot["session"]["admissionGeneration"].as_str()
         {
-            self.bind_session_admission(&tx, machine, session_id, generation)
+            let archived = snapshot["session"]["archiveState"].as_str() == Some("archived");
+            self.sync_session_admission(&tx, machine, session_id, generation, archived)
                 .await?;
-        }
-        if snapshot.is_none() && current_snapshot_seq < bound {
-            return Err(Error::Conflict("history snapshot is missing"));
         }
         let mut previous = BTreeMap::new();
         if !events.is_empty() {
@@ -251,6 +299,9 @@ impl ControlStore {
                 continue;
             }
             if seq != watermark + 1 {
+                if token_hash.is_some() && insertions.is_empty() && seq > watermark + 1 {
+                    return Err(Error::HistoryBaseMissing);
+                }
                 return Err(Error::Conflict("history event gap"));
             }
             previous.insert(seq, event.clone());
@@ -289,15 +340,23 @@ impl ControlStore {
                 seen.insert(row.try_get("", "request_id")?);
             }
         }
-        let notifications = extract_session_notifications(
-            session_id,
-            snapshot
-                .as_ref()
-                .filter(|_| bound >= current_snapshot_seq)
-                .unwrap_or(&stored_snapshot),
-            &insertions,
-            seen,
-        );
+        let notifications = if !insertions.iter().any(|event| {
+            matches!(
+                (event["kind"].as_str(), event["payload"]["state"].as_str()),
+                (Some("turn"), Some("completed"))
+                    | (Some("permission" | "elicitation"), Some("pending"))
+            )
+        }) {
+            Vec::new()
+        } else if let Some(full) = &accepted_snapshot
+            && base.is_none()
+        {
+            extract_session_notifications(session_id, full, &insertions, seen)
+        } else {
+            let context =
+                notification_context(&tx, machine, session_id, accepted_snapshot.as_ref()).await?;
+            extract_session_notifications(session_id, &context, &insertions, seen)
+        };
         if !insertions.is_empty() {
             let stored: Vec<Value> = insertions.into_iter().map(event_storage::encode).collect();
             let event = Expr::col(Alias::new("event"));
@@ -338,7 +397,11 @@ impl ControlStore {
             )
             .await?;
         }
-        if bound >= current_snapshot_seq && !commands.is_empty() {
+        // Two captures may have the same event bound. A delayed page from
+        // an older capture cannot overwrite even a partially replayed result.
+        let latest = row.try_get::<Option<i64>>("", "receipt_capture")?;
+        let current_receipts = bound >= current_snapshot_seq && revision >= latest;
+        if current_receipts && !commands.is_empty() {
             let mut unique = BTreeMap::new();
             for mut command in commands {
                 command_storage::compact(&mut command);
@@ -393,20 +456,32 @@ impl ControlStore {
             )
             .await?;
         }
-        crate::search::project_history(
-            &tx,
-            machine,
-            session_id,
-            snapshot.as_ref().filter(|_| bound >= current_snapshot_seq),
-            watermark,
-            terminal_seq,
-        )
-        .await?;
-        if let Some(snapshot) = snapshot.filter(|_| bound >= current_snapshot_seq) {
+        // Only an accepted snapshot or newly contiguous events can affect
+        // search. Receipt-only pages and duplicate retries leave it alone.
+        if accepted_snapshot.is_some() || watermark != previous_watermark {
+            crate::search::project_history(
+                &tx,
+                machine,
+                session_id,
+                accepted_snapshot.as_ref(),
+                watermark,
+                terminal_seq,
+            )
+            .await?;
+        }
+        if let Some(snapshot) = accepted_snapshot {
+            // PostgreSQL JSONB concatenation replaces just the top-level keys
+            // of this typed patch, retaining the content already on disk.
+            let next = if base.is_some() {
+                Expr::col(sessions::Column::Snapshot)
+                    .binary(BinOper::Custom("||"), Expr::val(snapshot).cast_as("jsonb"))
+            } else {
+                Expr::val(snapshot)
+            };
             tx.execute(
                 Query::update()
                     .table(sessions::Entity)
-                    .value(sessions::Column::Snapshot, snapshot.clone())
+                    .value(sessions::Column::Snapshot, next.clone())
                     .value(sessions::Column::SnapshotSeq, bound)
                     .value(sessions::Column::EventSeq, watermark)
                     .value(sessions::Column::ObservedAt, now_ms())
@@ -415,16 +490,14 @@ impl ControlStore {
                     .cond_where(
                         Cond::any()
                             .add(
-                                Expr::col(sessions::Column::Snapshot).binary(
-                                    BinOper::Custom("IS DISTINCT FROM"),
-                                    Expr::val(snapshot),
-                                ),
+                                Expr::col(sessions::Column::Snapshot)
+                                    .binary(BinOper::Custom("IS DISTINCT FROM"), next),
                             )
                             .add(Expr::col(sessions::Column::EventSeq).ne(watermark)),
                     ),
             )
             .await?;
-        } else {
+        } else if watermark != previous_watermark {
             tx.execute(
                 Query::update()
                     .table(sessions::Entity)
@@ -436,7 +509,81 @@ impl ControlStore {
             )
             .await?;
         }
+        // Only the last receipt page can commit this cursor. It is independent
+        // of both the snapshot watermark and the contiguous event ACK.
+        if let Some(revision) = revision
+            && current_receipts
+        {
+            let mut update = Query::update();
+            update
+                .table(sessions::Entity)
+                .value(sessions::Column::ReceiptCapture, revision)
+                .and_where(Expr::col(sessions::Column::RegistrationId).eq(machine))
+                .and_where(Expr::col(sessions::Column::SessionId).eq(session_id))
+                .cond_where(
+                    Cond::any()
+                        .add(Expr::col(sessions::Column::ReceiptRevision).is_null())
+                        .add(Expr::col(sessions::Column::ReceiptRevision).lt(revision)),
+                );
+            if !more_commands {
+                update.value(sessions::Column::ReceiptRevision, revision);
+            }
+            tx.execute(&update).await?;
+        }
+        lifecycle::confirm_registration(&tx, machine, token_hash).await?;
         tx.commit().await?;
         Ok((watermark.to_string(), notifications))
     }
+}
+
+/// A continuation or metadata patch needs recipient identities from disk,
+/// but a task notification must never hydrate previous inputs or tool output.
+async fn notification_context(
+    db: &impl ConnectionTrait,
+    machine: i64,
+    session_id: &str,
+    latest: Option<&Value>,
+) -> Result<Value> {
+    let field = sessions::Column::Snapshot;
+    let actors = |path: &'static str| {
+        Func::cust("jsonb_path_query_array")
+            .arg(Expr::col(field))
+            .arg(Expr::val(path).cast_as("jsonpath"))
+    };
+    let row = one_query(
+        db,
+        Query::select()
+            .expr_as(
+                Expr::col(field).get_json_field("session"),
+                Alias::new("session"),
+            )
+            .expr_as(actors("$.inputs[*].author"), Alias::new("inputs"))
+            .expr_as(actors("$.permissions[*].actor"), Alias::new("permissions"))
+            .expr_as(
+                actors("$.elicitations[*].actor"),
+                Alias::new("elicitations"),
+            )
+            .from(sessions::Entity)
+            .and_where(Expr::col(sessions::Column::RegistrationId).eq(machine))
+            .and_where(Expr::col(sessions::Column::SessionId).eq(session_id))
+            .and_where(Expr::col(sessions::Column::DeletedAt).is_null()),
+    )
+    .await?;
+    let session = match latest {
+        Some(snapshot) => snapshot["session"].clone(),
+        None => row.try_get::<Value>("", "session")?,
+    };
+    let mut context = json!({ "session": session });
+    for (column, key) in [
+        ("inputs", "author"),
+        ("permissions", "actor"),
+        ("elicitations", "actor"),
+    ] {
+        let mut sources = row.try_get::<Value>("", column)?;
+        for source in sources.as_array_mut().into_iter().flatten() {
+            *source = json!({ (key): source.take() });
+        }
+        context[column] = sources;
+    }
+    Ok(context)
 }

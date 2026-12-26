@@ -1,10 +1,16 @@
 //! Durable Agent Session records and an atomically sequenced journal.
 
 mod commit;
+mod index;
+mod prompt;
 mod queries;
+mod recovery;
+pub(crate) mod runtime;
 mod snapshots;
 pub(crate) mod sync;
+mod telemetry;
 mod validation;
+mod viewer;
 
 #[cfg(test)]
 mod tests;
@@ -117,6 +123,17 @@ impl LocalCatalog {
         after: AgentSequence,
         limit: u32,
     ) -> Result<Vec<AgentEvent>, StoreError> {
+        self.agent_history_page(id, after, limit, None, false).await
+    }
+
+    pub async fn agent_history_page(
+        &self,
+        id: AgentSessionId,
+        after: AgentSequence,
+        limit: u32,
+        page_bytes: Option<u32>,
+        tail: bool,
+    ) -> Result<Vec<AgentEvent>, StoreError> {
         if after.as_i64() < 0 || !(1..=1000).contains(&limit) {
             return Err(StoreError::InvalidAgent("invalid journal cursor or limit"));
         }
@@ -130,13 +147,25 @@ impl LocalCatalog {
                 id: id.as_i64(),
             });
         }
+        let mut query = agent_event::Entity::find()
+            .select_only()
+            .column(agent_event::Column::RecordJson)
+            .filter(agent_event::Column::SessionId.eq(id.as_i64()))
+            .filter(agent_event::Column::Seq.gt(after.as_i64()));
+        if let Some(bytes) = page_bytes {
+            query = query.filter(
+                agent_event::Column::Seq.in_subquery(queries::history_sequences(
+                    id.as_i64(),
+                    after.as_i64(),
+                    limit,
+                    bytes,
+                    tail,
+                )),
+            );
+        }
         let events = records(
             &db,
-            agent_event::Entity::find()
-                .select_only()
-                .column(agent_event::Column::RecordJson)
-                .filter(agent_event::Column::SessionId.eq(id.as_i64()))
-                .filter(agent_event::Column::Seq.gt(after.as_i64()))
+            query
                 .order_by_asc(agent_event::Column::Seq)
                 .limit(u64::from(limit))
                 .into_query(),
@@ -304,6 +333,7 @@ impl LocalCatalog {
             last_message_at: None,
             last_completed_seq: None,
             last_read_seq: None,
+            marked_unread_seq: None,
             configuration_since_seq: None,
             viewers: Vec::new(),
             yolo: request.yolo,
@@ -321,7 +351,7 @@ impl LocalCatalog {
         command.workspace_id = session.workspace_id;
         command.result = Some(serde_json::json!({"sessionId": session.id}));
         commit::save_command(&db, &command).await?;
-        commit::save_session(&db, &session).await?;
+        commit::save_session(&db, &session, true).await?;
         db.commit().await?;
         Ok(AgentCreatedSession { command, session })
     }

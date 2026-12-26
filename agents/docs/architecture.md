@@ -296,6 +296,16 @@ machine is offline; unchanged online machines still refresh after reconciliation
 Roster reads started before a signaling connection change are discarded. This
 reconciliation preserves already authorized peers and their live streams.
 
+Catalog hints coalesce by Team, Machine and optional Session. Views using
+the same adapter share matching in-flight reads. A scoped hint updates the
+Session summary. An unscoped hint also reconciles the catalog and terminal
+list. Healthy streams stay attached, while a journal gap triggers catch-up.
+Sidebar mutations update the record and pending actions without creating a
+transcript reader. Unopened Machines refresh their Session inventories on
+invalidation, resume and signaling recovery. Hidden views suspend background
+reads. The visible Workspace Agent view retains a periodic lightweight summary
+check. A failing Machine retries independently of other registrations.
+
 A known signaling recovery immediately fences new machine work, including while
 a resume ping is pending. It does not report the signaling link as down: consumers
 keep the last known connection state and their authorized peers until the socket
@@ -920,7 +930,7 @@ token. Adding a different Team creates a separate empty catalog under the same
 public Machine ID.
 
 Revoked registrations retain their durable Session admission receipts but do not
-occupy Team capacity. Reactivation checks retained non-deleted Sessions and live
+occupy Team capacity. Reactivation checks retained unarchived Sessions and live
 admissions together with the Team's current usage under the same Team lock used
 for new Session creation. It fails with `active_session_limit` if reactivating
 them would exceed the current plan. Reconnected daemon reconciliation confirms or releases
@@ -1872,11 +1882,37 @@ flush the window first. Preview offsets never advance durable history cursors.
 An abnormal daemon exit can lose the uncommitted tail. Reconnecting viewers
 discard their old preview and obtain the current tail after their authorized
 snapshot, while central synchronization reads only committed history.
+
+Each registration publishes its inventory, live Session activity, schedules
+and durable history independently. The daemon waits for inventory confirmation
+before sending a newly discovered ID. A newer activity record can appear in
+the sidebar while its journal is still uploading. It cannot advance the event
+or receipt cursors, trigger completion notifications or override a tombstone.
+On connection, the server returns the contiguous event sequence and the last
+complete receipt revision for the authenticated registration and origin.
+The daemon compares these with a content-free SQLite index before opening
+any history. An absent or rolled-back cursor replays the missing work.
+
 The daemon captures the first history page, command receipts, and snapshot for
-up to 16 Sessions in one SQLite read transaction. It groups uploads by size.
+up to 16 Sessions in one SQLite read transaction. If the server already
+acknowledged every change to the Session's inputs, permissions and questions,
+SQLite skips those records. The server validates the acknowledged base and
+merges the metadata into its stored snapshot. The daemon groups uploads by size.
 The central server commits and acknowledges each Session independently, so a
 failed Session can retry while others advance. The daemon advances the receipt
 cursor only after the server acknowledges the last page for that capture.
+The server records receipt progress in the transaction with the final
+command page, even when more event pages remain.
+
+The PostgreSQL sidebar projection holds one active turn and at most one
+marker per pending request kind, together with pending counts, shared read
+markers and the latest message timestamp. A completed turn or resolved
+request cannot grow a sidebar response. The notification monitor reads its
+separate durable projection to retain recipient and deduplication semantics.
+When a stored snapshot is ahead of the contiguous event sequence, the
+daemon can reuse the snapshot while still replaying every missing event.
+A missing base resets only that Session and allows one full retry.
+
 The owning daemon remains
 the single writer even when multiple clients operate concurrently.
 Central event pages and their completeness watermark are read in one SQL
@@ -1890,9 +1926,10 @@ Ordinary events retain only their existing JSONB record. The daemon journal and
 wire event format are unchanged, and failed uploads can replay their original
 events after the server is upgraded.
 
-Commands that return a Session snapshot persist only a `session_snapshot`
+Commands that return Session state persist only a `session_snapshot`
 reference in their receipt and command events. Retrying the same operation reads
-that Session's current snapshot without repeating the mutation. Central ingestion
+the current Session record for metadata changes or the current snapshot for
+conversation operations, without repeating the mutation. Central ingestion
 and duplicate-event comparison apply the same projection to older receipts, so
 they cannot restore full conversation copies into new command rows. Already
 stored copies are not bulk-rewritten during deployment.
@@ -1978,6 +2015,13 @@ reject history uploads and disappear from direct history, receipt, and search
 reads even if a later catalog includes their ID. Archive/restore keep their IDs
 in the inventory and do not soft-delete them. Migration 28 waits for a versioned
 inventory rather than guessing deletions from an old unordered catalog.
+
+Remote Workspace mutations reserve a lower bound on the next inventory
+revision. Clients keep each acknowledged change until a sufficiently recent
+catalog confirms it. Session hints fetch just the named sidebar entry.
+Full inventory and archive reconciliation can finish independently. A failed
+catalog read keeps the previous view stale and schedules a retry. Presence
+and authorization continue to govern access independently of that retry.
 
 Immutable local command receipts remain. Central soft deletion retains content
 until an operator runs `deskfleet-server storage cleanup --apply --deleted-before

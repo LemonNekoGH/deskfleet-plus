@@ -99,7 +99,7 @@ export interface SiteAdministrationApi {
   cloudflareTurnSettings(): Promise<CloudflareTurnSettings>
   updateCloudflareTurnSettings(settings: CloudflareTurnSettingsUpdate): Promise<CloudflareTurnSettings>
   billingTeams(query?: AdminTeamBillingQuery): Promise<AdminTeamBillingPage>
-  setManualGrant(teamId: string, plan: "free" | "go" | "pro" | "enterprise" | null, expiresAt: number | null, reason: string): Promise<void>
+  setManualGrant(teamId: string, plan: HostedPlan | null, expiresAt: number | null, reason: string): Promise<void>
   deletionRequests(query?: AccountDeletionRequestQuery): Promise<AccountDeletionRequestPage>
   reviewDeletionRequest(id: string, approve: boolean, note?: string): Promise<void>
   registrationPolicy(): Promise<import("./account-security.ts").PublicAuthenticationPolicy>
@@ -180,9 +180,9 @@ export interface CentralApi {
   /** Subscribe to streaming setup terminal output during `enrollLocal`, when hosted by an embedded runtime. */
   onLocalEnrollmentOutput?(listener: (chunk: string) => void): () => void
   catalog(teamId: string, machineId: string): Promise<{ machineId: string; snapshot: CatalogSnapshot; lastObservedAt: string; providers?: ProviderDisplaySnapshot }>
-  sessions(teamId: string, machineId: string, sessionId?: string): Promise<AgentSessionSummary[]>
-  session(teamId: string, machineId: string, sessionId: string): Promise<{ snapshot: AgentSnapshot; lastEventSeq: string; lastObservedAt: string }>
-  events(teamId: string, machineId: string, sessionId: string, after: string, limit: number): Promise<{ events: AgentEvent[]; lastEventSeq: string }>
+  sessions(teamId: string, machineId: string, sessionId?: string, purpose?: "sidebar" | "notifications"): Promise<AgentSessionSummary[]>
+  session(teamId: string, machineId: string, sessionId: string, compact?: boolean): Promise<{ snapshot: AgentSnapshot; lastEventSeq: string; lastObservedAt: string }>
+  events(teamId: string, machineId: string, sessionId: string, after: string, limit: number, preview?: boolean, contentPage?: number, tail?: boolean): Promise<{ events: AgentEvent[]; lastEventSeq: string }>
   rpc<M extends ManagementMethod>(teamId: string, machineId: string, method: M, params: ManagementMethods[M]["params"]): Promise<ManagementMethods[M]["result"]>
   createPeer(teamId: string, machineId: string, purpose: "agent" | "terminal" | "desktop" | "files" | "ports" | "mux"): Promise<PeerGrant>
   offerPeer(peerId: string, sdp: string, options?: PeerOfferOptions): Promise<{ sdp: string }>

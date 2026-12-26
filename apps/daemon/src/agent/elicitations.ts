@@ -62,7 +62,7 @@ export class AgentElicitations {
     this.#pending.set(elicitation.id, { signal, resolve })
     try {
       const saved = await this.#journal.serial(this.#sessionId, async () => {
-        const snapshot = await this.#journal.read(this.#sessionId)
+        const snapshot = await this.#journal.runtime(this.#sessionId)
         if ((providerSessionId !== snapshot.session.providerSessionId && !this.#state().ownsSession?.(providerSessionId)) || !this.#isLive(elicitation, snapshot)) return false
         if (url?.completedAt) elicitation.completedAt = url.completedAt
         await this.#journal.commit(snapshot, { elicitations: [elicitation], events: [this.#journal.event(this.#sessionId, "elicitation", elicitation)] })
@@ -90,7 +90,7 @@ export class AgentElicitations {
     if (!url.id) return // The create callback can still be allocating its durable ID.
     await this.#journal.serial(this.#sessionId, async () => {
       if (!live()) return
-      const snapshot = await this.#journal.read(this.#sessionId)
+      const snapshot = await this.#journal.runtime(this.#sessionId, { elicitationId: url.id })
       const previous = snapshot.elicitations.find(row => row.id === url.id)
       if (!previous) return // Creation will include the completion observed above.
       if (!acp.CreateElicitationRequest.isUrl(previous.request) || !("sessionId" in previous.request)
@@ -112,7 +112,12 @@ export class AgentElicitations {
 
   async respond(command: AgentCommand, value: unknown): Promise<AgentElicitation> {
     return this.#journal.serial(this.#sessionId, async () => {
-      const snapshot = await this.#journal.read(this.#sessionId)
+      // Delegation proof follows earlier inputs and all participants in the turn.
+      const snapshot = command.actor?.via === "super_agent_mcp"
+        ? await this.#journal.read(this.#sessionId)
+        : await this.#journal.runtime(this.#sessionId, {
+            elicitationId: command.params.elicitationId as string, includeSteering: command.params.requireUnshared === true,
+          })
       requireActiveSession(snapshot.session)
       const previous = snapshot.elicitations.find(row => row.id === command.params.elicitationId)
       if (!previous) throw new Error("Question was not found")
@@ -162,10 +167,10 @@ export class AgentElicitations {
 
   async cancel(id?: string, turnId?: string): Promise<void> {
     await this.#journal.serial(this.#sessionId, async () => {
-      const snapshot = await this.#journal.read(this.#sessionId)
-      const elicitations = snapshot.elicitations.filter(row => row.state === "pending" && (!id || row.id === id) && (!turnId || row.turnId === turnId))
+      const snapshot = await this.#journal.pendingRequests(this.#sessionId)
+      const elicitations = snapshot.elicitations.filter(row => (!id || row.id === id) && (!turnId || row.turnId === turnId))
         .map(({ completedAt: _completedAt, ...row }) => ({ ...row, state: "cancelled" as const, response: { action: "cancel" as const }, resolvedAt: timestamp() }))
-      if (elicitations.length) await this.#journal.commit(snapshot, { elicitations,
+      if (elicitations.length) await this.#journal.commit(snapshot.session, { elicitations,
         events: elicitations.map(row => this.#journal.event(this.#sessionId, "elicitation", row)),
       })
       for (const row of elicitations) {

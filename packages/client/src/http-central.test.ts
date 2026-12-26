@@ -66,6 +66,15 @@ test("exchanges the callback code with its client verifier and exposes account d
   expect(f.persist).toHaveBeenCalledWith(expect.objectContaining({ token: "new-token" }))
 })
 
+test("only explicit viewer requests ask for compact Session history", async () => {
+  const f = setup()
+  const path = "https://fleet.example/api/teams/team%2F1/machines/m%2F2/sessions/s%2F3"
+  await f.client.session("team/1", "m/2", "s/3")
+  await f.client.session("team/1", "m/2", "s/3", true)
+  await expectRequest(f.fetch, 1, path, { method: "GET" })
+  await expectRequest(f.fetch, 2, path + "?compact=true", { method: "GET" })
+})
+
 test("loads deployment STUN configuration without creating a peer and preserves URL order", async () => {
   const f = setup()
   const configuration = { stunUrls: ["stun:primary.example:3478", "stuns:secure.example:5349", "stun:secondary.example:3478"] }
@@ -419,7 +428,7 @@ test("collects Session summary pages without merging equal IDs from another mach
   const f = setup()
   f.responses.push({ sessions: [{ session: { id: "1" } }], nextCursor: "1" }, { sessions: [{ session: { id: "3" } }] })
   expect(await f.client.sessions("team", "remote7")).toEqual([{ session: { id: "1" } }, { session: { id: "3" } }])
-  await expectRequest(f.fetch, 2, "https://fleet.example/api/teams/team/machines/remote7/sessions?after=1&limit=200")
+  await expectRequest(f.fetch, 2, "https://fleet.example/api/teams/team/machines/remote7/sessions?after=1&limit=200&sidebar=true")
 })
 
 test.each([null, undefined])("opens a machine before capabilities are reported and adopts later reports: %j", async capabilities => {
@@ -484,7 +493,20 @@ test("loads a targeted Session summary using the indexed collection filter", asy
   f.responses.push({ sessions: [summary] })
   expect(await f.client.sessions("team", "remote/7", "7")).toEqual([summary])
   expect(f.fetch).toHaveBeenCalledOnce()
-  await expectRequest(f.fetch, 1, "https://fleet.example/api/teams/team/machines/remote%2F7/sessions?after=0&limit=200&sessionId=7")
+  await expectRequest(f.fetch, 1, "https://fleet.example/api/teams/team/machines/remote%2F7/sessions?after=0&limit=200&sidebar=true&sessionId=7")
+})
+
+test("offline viewers distinguish checkpoint tails, body pages and unprojected journal reads", async () => {
+  const f = setup()
+  const reply = { events: [], lastEventSeq: "90" }
+  f.responses.push(reply, reply, reply)
+  const base = "https://fleet.example/api/teams/team/machines/remote/sessions/7/events?"
+  await f.client.events("team", "remote", "7", "2", 88, false, 0, true)
+  await f.client.events("team", "remote", "7", "89", 1, false, 3)
+  await f.client.events("team", "remote", "7", "2", 88)
+  await expectRequest(f.fetch, 1, base + "after=2&limit=88&contentPage=0&tail=true")
+  await expectRequest(f.fetch, 2, base + "after=89&limit=1&contentPage=3")
+  await expectRequest(f.fetch, 3, base + "after=2&limit=88")
 })
 
 test("searches a Team with encoded literal text and retains paging and Machine scope", async () => {

@@ -79,6 +79,47 @@ test("catalog revisions are allocated before capture and advance through retries
   assert.deepEqual(steps, revisions.flatMap(revision => [`allocate:${revision}`, `capture:${revision}`, `upload:${revision}`]))
 })
 
+test("inventory reservations order writes without waiting for a prior upload", async t => {
+  function gate() {
+    let resolve!: () => void
+    const promise = new Promise<void>(done => { resolve = done })
+    return { promise, resolve }
+  }
+  const reserved = gate(), post = gate(), started = gate(), write = gate()
+  let applied = false
+  const agents = { onEvent: () => () => {}, journal: { id: journalIds(), list: async () => [] } } as unknown as AgentSessions
+  const catalog = { snapshot: async () => ({ applied }), onChange: () => () => {} } as unknown as DaemonCatalog
+  const providers = { metadata: () => ({}), onChanged: () => () => {} } as unknown as AgentProviders
+  const captures: [string, boolean][] = []
+  const sync = new CentralSync(agents, catalog, providers, async (_path, body) => {
+    const { revision, snapshot } = body as { revision: string; snapshot: { applied: boolean } }
+    captures.push([revision, snapshot.applied])
+    reserved.resolve()
+    await post.promise
+  }, async () => false)
+  t.after(() => sync.close())
+  sync.enable()
+  const initial = sync.flush()
+  await reserved.promise
+  const receipt = sync.writeWorkspace(async () => {
+    started.resolve()
+    await write.promise
+    applied = true
+    return { id: "7" }
+  })
+  await started.promise
+  post.resolve()
+  await initial
+  sync.changed()
+  const next = sync.flush()
+  await new Promise<void>(resolve => setImmediate(resolve))
+  assert.deepEqual(captures, [["1", false]])
+  write.resolve()
+  assert.deepEqual(await receipt, { id: "7", inventoryRevision: "2" })
+  await next
+  assert.deepEqual(captures, [["1", false], ["3", true]])
+})
+
 test("history retries replay durable events while snapshot and audit may lead the contiguous ACK", async context => {
   let lastEventSeq = "251", acknowledged = 0, failNext = true
   const snapshot = () => ({ session: { id: "session", lastEventSeq } })
@@ -236,7 +277,12 @@ test("receipt-only changes paginate independently and survive a lost response af
       historyCaptures: capture, historyPages,
       commandsSince: async (_id: string, after: string) => {
         cursors.push(after)
-        return { commands: Array.from({ length: revision === "1" ? 251 : 1 }, (_, id) => ({ id: String(id + 1), status: revision === "1" ? "accepted" : "completed" })), revision }
+        return { commands: Array.from({ length: revision === "1" ? 200 : 1 }, (_, id) => ({ id: String(id + 1), status: revision === "1" ? "accepted" : "completed" })), revision,
+          ...(revision === "1" && { nextReceipt: { afterRevision: "0", afterId: "200", through: "1" } }) }
+      },
+      historyReceipts: async (_id: string, cursor: unknown) => {
+        assert.deepEqual(cursor, { afterRevision: "0", afterId: "200", through: "1" })
+        return { commands: Array.from({ length: 51 }, (_, id) => ({ id: String(id + 201), status: "accepted" })) }
       },
     },
   } as unknown as AgentSessions

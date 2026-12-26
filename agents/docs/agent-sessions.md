@@ -266,10 +266,10 @@ Reading an archived Session cannot trigger implicit resume or terminal creation.
 Archive state must be durable and synchronized, distinct from provider process
 state. Archived Sessions retain their Workspace ownership and Worktree records.
 
-The active Session quota counts every non-deleted Session, including archived
-Sessions. Archive retains its slot, restore does not require another slot, and
-deletion releases the slot. Archive and restore preserve consumed turns and
-inherited usage.
+The active Session quota counts every unarchived, non-deleted Session. Archive
+and deletion release the slot while archived Sessions remain readable and
+searchable; restore reserves a new slot and requires available capacity.
+Archive and restore preserve consumed turns and inherited usage.
 
 Archive cannot reuse Session destruction or terminal hangup, both of which delete
 retained records and history. See [terminal archive behavior](terminals.md#ownership-and-lifecycle)
@@ -614,7 +614,7 @@ Leaving and rejoining the same Team retains the catalog origin, Session IDs,
 conversation history, and admission generations. The backend reactivates the
 existing registration and rotates its execution credential. Retained admissions
 stop counting while the registration is revoked; rejoining checks retained
-non-deleted Sessions and live admissions against current Team capacity and can
+unarchived Sessions and live admissions against current Team capacity and can
 fail with `active_session_limit`. After reconnection,
 the daemon reconciles those same receipts against durable Session outcomes.
 
@@ -651,12 +651,12 @@ with different parameters or identity appends a rejected noncanonical command
 linked to the original. It never replaces the original audit. JSON-RPC IDs can
 coincide between clients without referring to the same operation.
 
-Snapshot-returning commands store `{kind:"session_snapshot",sessionId}` as their
-result, including in command events. The immediate response still carries the
-full snapshot. A repeated completed operation or recovered response loads the
-same target Session's current snapshot; it never re-executes the mutation or
-restores the old conversation state. This keeps automatic read acknowledgements
-and other metadata operations from repeatedly retaining all prior inputs.
+Commands returning Session state store `{kind:"session_snapshot",sessionId}` as
+their result, including in command events. Rename, read, unread, archive and
+restore return only `{session}`. A retry reads the current record without
+repeating the mutation. Updating this metadata leaves the open reader's
+journal position and conversation intact. Commands that return a conversation
+snapshot still resolve that snapshot from the current state on retry.
 
 Commands retain actor, target, parameters, received/completed timestamps, status,
 result, and error. Deleting a Session clears live foreign keys while retaining
@@ -688,18 +688,51 @@ ownership, lookup, and active-resource constraints.
 | `agent_events` | `(session_id, seq)` | Ordered domain transitions and original ACP notifications |
 
 Session metadata reads and journal-watermark checks use the Session row directly.
+The daemon reads a working set for dispatch, approval and cancellation. It
+includes the latest run, active turn, first queued input, dispatching inputs,
+pending actions and any explicitly requested records. Quota checks aggregate
+consumed turns. SQLite indexes immutable input classifications for reply style
+and first-task branch naming, and selects provider configuration events in
+reverse sequence order. Telemetry batches state counts by Session. Compact
+subscriptions project the viewer state in SQLite with a 64 KiB recent input
+budget measured in UTF-8 JSON bytes. The full text remains in history.
+
+Reconnect queries pending system inputs and outstanding delegation results by
+index. A result candidate identifies its turn and relevant participants,
+including any continuation and original assignment. The daemon verifies the
+delegation and deduplicates delivery using the canonical result receipt. It
+can retry when an early completion precedes its creation receipt.
+
 Full snapshots load child records through Session/order indexes when a caller
 needs conversation state. Each command receipt write also advances a durable
 revision in the same transaction, including changes that emit no Session event.
 Replication reads changed receipts by Session and revision; migrated receipts
 start at revision zero and the first read starts at minus one.
 
-Central history uploads carry at most 200 events and 200 changed receipts per
-request. The first page carries the captured snapshot; later pages carry its
-`snapshotSeq` watermark. PostgreSQL locks the registration and Session rows,
-compares existing events in one query, rejects gaps or conflicting duplicates, and inserts the new
-events and receipts in batches. The daemon advances its receipt cursor only after
-all pages succeed, so a lost response replays unacknowledged changes. Identical
+Each Session upload carries at most 200 events and 200 changed receipts.
+SQLite sizes the indexed ranges before loading JSON, with separate 2 MiB
+budgets for snapshots, events and receipts across up to 16 Sessions. Large
+groups split. A single larger snapshot, event or receipt can travel on its
+own within the 64 MiB server limit. The daemon targets 8 MiB per grouped
+request and retains only cursors between rounds. It schedules new Sessions
+before draining older continuations. The receipt cursor uses revision and
+command ID within a frozen upper bound so migrated rows with equal revisions
+can span multiple pages. The first page carries the captured snapshot.
+SQLite tracks the last
+transaction that changed inputs, permissions or elicitations in
+`agent_sessions.detail_seq`. When an acknowledged snapshot covers those
+changes, SQLite skips all three detail queries. The first page then carries
+`baseSeq` and only the Session, run and turn records. PostgreSQL verifies the
+base against its stored snapshot watermark and merges those records into the
+existing snapshot under the Session lock. Later pages carry the captured
+`snapshotSeq` watermark. A snapshot can lead the contiguous event cursor.
+Each cursor advances independently. If the server reports
+`history_base_missing`, the daemon retries only that Session from its local
+journal. PostgreSQL checks indexed registration membership and locks the
+Session watermarks. It compares existing events in one query, rejects gaps
+or conflicting duplicates, and inserts new events and receipts in batches.
+The receipt cursor advances on the final receipt page acknowledgement, even
+when more event pages remain. A lost response replays unacknowledged changes. Identical
 replays do not rewrite the stored snapshot or command JSON.
 
 Catalog uploads carry a `revision` allocated by the durable local ID allocator
@@ -709,12 +742,21 @@ timestamp. Those tombstones survive stale history and catalog replay; physical
 history cleanup is deferred. Session creation can retry history synchronization
 after its ID has reached the central catalog.
 
-Central Session lists return a persisted summary: Session metadata, completed
-turn identifiers/state/end times, and permission/question identifiers and state
-timestamps. They omit conversation inputs, provider runs, and full request
-payloads. Numeric Session and command cursors use matching expression indexes;
-archive filtering has its own indexed path. Opening a conversation still reads
-the full snapshot and paged event history.
+The catalog transaction maintains `cp_catalog_members` per registration.
+Before the first complete inventory, uploads serialize with catalog writes.
+Afterward, a key-share lock preserves registration identity while the Session
+membership lock orders same-Session deletion and ingestion. The transaction
+checks the registration credential again before commit. Search, notifications
+and usage share its outcome. A receipt-only continuation reads neither the
+catalog document nor the prior snapshot.
+
+Central sidebar lists read persisted Session metadata, the last message
+timestamp, active work and pending request markers. Notification reads keep
+the completed turn identifiers, end times and request history required for
+deduplication. Both omit conversation inputs, provider runs and full requests.
+Opening a conversation requests a compact snapshot with `compact=true`
+and paged event history. A direct snapshot read defaults to the complete
+record.
 
 Catalog and history uploads arrive independently. Clients keep a known Session
 and its conversation while the daemon list, Central catalog, or retained history
@@ -735,8 +777,16 @@ through `_deskfleet/session/read`. The daemon advances `lastReadSeq` monotonical
 and rejects watermarks beyond its journal, so a delayed acknowledgement cannot
 hide a newer completion. `_deskfleet/session/unread` lets a person mark that
 latest completion unread again by rewinding `lastReadSeq` to the sequence
-immediately before it. A conversation that already displayed the completion
-does not acknowledge it again. Leaving that conversation starts a new visit
+immediately before it and recording `markedUnreadSeq` equal to
+`lastCompletedSeq`. The UI renders a manual unread mark differently from a newly
+completed result (hollow ring vs. solid dot) while keeping both in the unread
+filter and counts; acknowledging the completion through `_deskfleet/session/read`
+or finishing a newer turn clears `markedUnreadSeq` so new completions always
+take precedence. A conversation that already displayed the completion
+does not acknowledge it again, and marking the currently open Session unread
+suppresses auto-acknowledgement for the rest of that visit even if history is
+still syncing or scrolled to an earlier page. Leaving that conversation starts a
+new visit
 even when the next Session is still loading or has no completion, and opening
 it again acknowledges the mark. A newer completion displayed during the same
 visit is acknowledged too. The acknowledgement and unread
@@ -1178,10 +1228,10 @@ requires a fresh channel for the next handshake.
 | `_deskfleet/session/switch-agent` | Audit and replace a ready, idle Session's Agent, clear its provider conversation, and start the replacement; clients confirm the cache/context loss first |
 | `_deskfleet/session/subscribe` | Attach and return a snapshot with the `session.lastEventSeq` watermark. The `historyRestore` capability allows gzip responses. The `historyRanges` capability allows viewers to request `compact: true`. |
 | `_deskfleet/session/unsubscribe` | Release this channel's subscription for `sessionId` (cancelling its mirrored permission callbacks and detaching subscriber presence), or with `mode: "transcript"` stop `acp`, preview, and live forwarding while retaining control updates and attachment until pending work finishes. |
-| `_deskfleet/session/history` | Page events after a sequence. Defaults to 100 events and accepts up to 1,000. Continue from the final sequence, even on a short page. Optional `pageBytes` targets the UTF-8 NDJSON size before compression. The first event can exceed this target within the hard message limit. With `responseEncoding: "gzip"`, either read may return `{ encoding: "gzip", data }` with base64-encoded gzip JSON when smaller. |
+| `_deskfleet/session/history` | Page events after a sequence. Defaults to 100 events and accepts up to 1,000. Continue from the final sequence, even on a short page. Optional `pageBytes` targets the UTF-8 NDJSON size before compression. The first event can exceed this target within the hard message limit. With `tail: true` the range ends at a known snapshot sequence (`afterSeq + limit`) and the server returns an ascending suffix. Viewer reads set `contentPage: 0` and can request a subsequent zero-based part with `limit: 1`. With `responseEncoding: "gzip"`, either read may return `{ encoding: "gzip", data }` with base64-encoded gzip JSON when smaller. |
 | `_deskfleet/session/verify-history` | Older viewers can check a prefix digest through `throughSeq` in the authorized Session. Requires `agent:read` and returns a boolean. Current viewers do not call this method. |
-| `_deskfleet/session/read` | A person acknowledges shared history through an observed `throughSeq`, with an operation ID; requires `agent:read` on peers and returns the updated snapshot |
-| `_deskfleet/session/unread` | A person rewinds the shared read watermark to just before the latest completion, with an operation ID; requires `agent:read` on peers and returns the updated snapshot |
+| `_deskfleet/session/read` | A person acknowledges shared history through an observed `throughSeq` with an operation ID. Requires `agent:read` on peers and returns `{session}` |
+| `_deskfleet/session/unread` | A person rewinds the shared read watermark to just before the latest completion with an operation ID. Requires `agent:read` on peers and returns `{session}` |
 | `_deskfleet/git/status` | Inspect the Session's captured checkouts, branch/HEAD, and staged/unstaged/untracked files |
 | `_deskfleet/git/diff` | Read one changed file's patch by Session, repository, relative path, and change kind; optional `ignoreWhitespace` applies `git diff -w`, and `includeContext` adds before/after text (`oldContent`/`newContent`) for hunk context expansion |
 | `_deskfleet/input/submit` | Persist prompt content (`text`, `image`, inline text `resource`, and `resource_link` blocks, with at least one non-empty text or text-resource block) with operation ID and backlog/steer intent |
@@ -1196,9 +1246,9 @@ requires a fresh channel for the next handshake.
 | `_deskfleet/session/live` | Deliver transient provider authentication status and user notices; never append them to conversation history |
 | `_deskfleet/command/get` | Read the receipt/outcome after response loss |
 | `_deskfleet/session/resume`, `/stop` | Explicit provider lifecycle operations; input submission also resumes |
-| `_deskfleet/session/archive`, `/restore` | Backend management operations; reclaim/recreate generated checkouts, preserve history, and require an online daemon |
+| `_deskfleet/session/archive`, `/restore` | Reclaim or recreate generated checkouts, preserve history and return `{session}`. Require an online daemon |
 | `_deskfleet/session/delete` | Delete local Session records and owned resources, including retained worktree refs. The archived Sessions page prompts for confirmation. |
-| `_deskfleet/session/rename` | Rename an active or archived Session through management RPC or ACP; preserve execution and record the customized title |
+| `_deskfleet/session/rename` | Rename an active or archived Session through management RPC or ACP, preserve execution and return `{session}` with its customized title |
 
 Conversation ACP notifications, including provider Session IDs, are carried in
 journal events and projected once by the renderer. Mode metadata is normalized as
@@ -1485,22 +1535,45 @@ an online sign-in and connection for mutations.
 
 Subscribe installs an event buffer before reading the consistent snapshot. The
 response precedes buffered/live events. The client uses `session.lastEventSeq`
-as its snapshot watermark. Above 1,000 events or eight turns, it starts with
-the last three completed turns and any active turn when a safe boundary exists.
-Older history loads on demand. Compact snapshots keep turn metadata, the latest
-run, actionable inputs and short labels for older inputs. Input events restore
-full content when a page becomes resident. Full snapshots remain the default
-for other subscribers.
+as its snapshot watermark. The first read ends at this watermark, covering
+up to 1,000 events with a 256 KiB wire target. It prefers the last three
+completed turns and any active turn when a safe boundary exists. The daemon
+can read backward from the checkpoint, including within a single long turn.
+Only a consistent snapshot permits advancing past an unloaded prefix. The
+remote preview uses a separate `preview=true` read that bounds the suffix
+to 256 KiB of PostgreSQL event text and never advances the live cursor.
+Compact snapshots keep turn metadata, the latest run, actionable inputs
+and short labels for older or oversized delivered inputs. Viewer history
+can return a `historyPart` with an index and count. Large bodies use
+32 Ki UTF-16 code unit pages with surrogate pairs kept intact. Only a single
+text block is displayed as plain text in an input. For structured bodies,
+the daemon and offline reader sort JSON object keys by UTF-16 code units,
+preserve array order and use ECMAScript number formatting. This keeps page
+boundaries stable after PostgreSQL JSONB storage. Viewer tool titles keep up
+to 1,024 UTF-16 code units without splitting surrogate pairs. For other ACP
+updates shown as tool details, the title is the update name. Paging a body
+replaces the previous part without changing the committed event.
+Full snapshots and original event bodies remain available to other readers.
+
+When the Machine is offline, Central applies a compact snapshot projection
+and limits each requested viewer range in PostgreSQL. The initial request
+can return a suffix. Earlier ranges advance forward in contiguous order,
+including one oversized event split into display pages. A page containing a
+large control is display-only. A newer authoritative snapshot must cover
+that sequence before the viewer can acknowledge the state change.
 
 The live journal covers a contiguous suffix `(historyAfter, historySeq]`.
 Live events beyond that suffix trigger gap recovery. An earlier reader window
 can move independently without replaying command side effects. A read receipt
 requires the displayed live suffix to cover the completion. Paging uses groups
-of six turns, with up to two parallel reads targeting 512 KiB each. A window
-aims for 24 turns or 8 MiB of serialized events. A single turn, overlapping
-backlog turns and a reader's current anchor can exceed these soft budgets.
-Automatic paging to fill a short viewport only adds complete turns that fit
-alongside the displayed history. Scroll adjustments that keep a row in place
+of up to six turns or 3,000 events, with up to two parallel reads targeting
+256 KiB each. The reader prefers complete turns and keeps the scroll anchor
+when cutting within a turn. The 8 MiB serialized-event budget counts UTF-16
+JSON and includes a 2 MiB live suffix, a 2.25 MiB reader, a 2 MiB staged
+replacement, both in-flight reads, volatile previews and a display batch.
+The limit measures event data separately from snapshots, indexes and
+renderer heap usage. Automatic paging to fill a short viewport only adds
+events that fit alongside the displayed history. Scroll adjustments that keep a row in place
 after a page change or a new measurement do not trigger edge paging.
 The reader assembles pages, measures cold events and prepares the conversation
 in batches with a 4 ms target. Ordinary scheduled tasks allow animation callbacks

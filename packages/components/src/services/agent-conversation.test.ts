@@ -1,7 +1,9 @@
 import { expect, test } from "vitest"
+import { historyContentPage } from "@deskfleet/protocol/agent-history-content"
+import { historyBody } from "./history-content.ts"
 import { compactConversationSnapshot, type AgentEvent, type AgentTurn } from "@deskfleet/protocol/agent"
 import { agentElicitation, agentEvent, agentInput, agentPermission, agentSnapshot } from "../test/agent.ts"
-import { groupTranscript, projectConversation, sessionCanMarkUnread, sessionIsUnread, snapshotIsWorking, summarizeTools } from "./agent-conversation.ts"
+import { groupTranscript, mergeSessionUnreadKind, projectConversation, sessionCanMarkUnread, sessionIsUnread, sessionUnreadKind, snapshotIsWorking, summarizeTools } from "./agent-conversation.ts"
 const update = (seq: number, update: Record<string, unknown>) => agentEvent(seq, "acp", { sessionId: "provider-session", update } as AgentEvent["payload"])
 test("reconstructs text around tools without user echoes or mutating the durable journal", () => {
   const input = agentInput({ state: "delivered" })
@@ -14,6 +16,25 @@ test("reconstructs text around tools without user echoes or mutating the durable
   expect(result[2]).toMatchObject({ tool: { title: "Read", status: "completed", rawInput: { path: "a.ts" }, rawOutput: "contents" } })
   expect(events).toEqual(before)
 })
+test("paged tool output keeps its invocation and isolated message fragments keep separate source sequences", () => {
+  const body = "x".repeat(80_000)
+  const events = [
+    update(1, { sessionUpdate: "tool_call", toolCallId: "read", kind: "read", title: "Read report" }),
+    update(2, { sessionUpdate: "tool_call_update", toolCallId: "read", status: "completed", rawOutput: body }),
+    update(3, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "start" } }),
+    update(4, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: body } }),
+    update(5, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "end" } }),
+  ]
+  const [invocation, message] = projectConversation(events.map(event => historyContentPage(event)), agentSnapshot())
+  if (invocation?.kind !== "tool" || message?.kind !== "message") throw new Error("Unexpected conversation")
+  expect(invocation.tool).toMatchObject({ toolCallId: "read", kind: "read", title: "Read report", status: "completed" })
+  const output = invocation.tool.content?.[0]
+  if (output?.type !== "content") throw new Error("Missing output")
+  expect(historyBody(output.content)).toMatchObject({ sessionId: "30", seq: "2", count: 3 })
+  expect(message.content.map(historyBody)).toEqual([undefined, { sessionId: "30", seq: "4", count: 3 }, undefined])
+  expect(events[1]!.payload).toMatchObject({ update: { rawOutput: body } })
+})
+
 test("message IDs group interleaved chunks while run generation isolates reused tool IDs", () => {
   const events = [update(1, { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "First " } }), update(2, { sessionUpdate: "tool_call", toolCallId: "t1" }), update(3, { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "last" } }), { ...update(4, { sessionUpdate: "tool_call", toolCallId: "t1" }), runGeneration: 2 }]
   const result = projectConversation(events, agentSnapshot())
@@ -183,6 +204,15 @@ test("unread completion compares durable sequence numbers without losing integer
   expect(sessionCanMarkUnread({ lastCompletedSeq: "0", lastReadSeq: "0" })).toBe(false)
   expect(sessionCanMarkUnread({ lastCompletedSeq: "9", lastReadSeq: "9" })).toBe(true)
   expect(sessionCanMarkUnread({ lastCompletedSeq: "9", lastReadSeq: "12" })).toBe(true)
+  expect(sessionUnreadKind(undefined)).toBe(false)
+  expect(sessionUnreadKind({ lastCompletedSeq: "9", lastReadSeq: "9" })).toBe(false)
+  expect(sessionUnreadKind({ lastCompletedSeq: "9", lastReadSeq: "8" })).toBe("completed")
+  expect(sessionUnreadKind({ lastCompletedSeq: "9", lastReadSeq: "8", markedUnreadSeq: "9" })).toBe("manual")
+  expect(sessionUnreadKind({ lastCompletedSeq: "12", lastReadSeq: "8", markedUnreadSeq: "9" })).toBe("completed")
+  expect(mergeSessionUnreadKind(false, false)).toBe(false)
+  expect(mergeSessionUnreadKind(false, "manual")).toBe("manual")
+  expect(mergeSessionUnreadKind("manual", "completed")).toBe("completed")
+  expect(mergeSessionUnreadKind("completed", "manual")).toBe("completed")
 })
 
 test.each(["starting", "running", "cancelling"] as const)("snapshotIsWorking projects a %s turn", state => {

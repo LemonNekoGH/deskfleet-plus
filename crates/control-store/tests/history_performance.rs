@@ -5,8 +5,16 @@ use sea_orm::{
 };
 use serde_json::{Value, json};
 
+#[path = "history_performance/contention.rs"]
+mod contention;
+#[path = "history_performance/metadata.rs"]
+mod metadata;
 #[path = "history_performance/retention.rs"]
 mod retention;
+#[path = "history_performance/sidebar.rs"]
+mod sidebar;
+#[path = "history_performance/viewer.rs"]
+mod viewer;
 
 #[path = "history_performance/cleanup.rs"]
 mod cleanup;
@@ -20,6 +28,9 @@ struct Fixture {
     database: DatabaseConnection,
     schema: String,
     machine: String,
+    owner: String,
+    identity: String,
+    auth: deskfleet_control_store::MachineAuth,
     catalog_revision: std::sync::atomic::AtomicI64,
 }
 
@@ -42,7 +53,8 @@ impl Fixture {
             .await
             .unwrap();
         let team = store.create_team(&user.id, "Team").await.unwrap();
-        let machine = store
+        let identity = deskfleet_control_store::secret();
+        let (machine, token) = store
             .enroll(
                 &user.id,
                 &team.id,
@@ -50,17 +62,19 @@ impl Fixture {
                 &uuid::Uuid::new_v4().to_string(),
                 "1",
                 json!({}),
-                &deskfleet_control_store::secret(),
+                &identity,
             )
             .await
-            .unwrap()
-            .0
-            .id;
+            .unwrap();
+        let auth = store.authenticate_machine(&token).await.unwrap();
         Self {
             store,
             database,
             schema,
-            machine,
+            machine: machine.id,
+            owner: user.id,
+            identity,
+            auth,
             catalog_revision: std::sync::atomic::AtomicI64::new(1),
         }
     }
@@ -96,6 +110,120 @@ fn snapshot(id: &str, seq: &str, archive: &str) -> Value {
 
 fn event(seq: &str) -> Value {
     json!({"sessionId":"1","seq":seq,"kind":"acp","payload":{"text":format!("event {seq}")}})
+}
+
+#[tokio::test]
+#[ignore = "requires a real PostgreSQL TEST_DATABASE_URL"]
+async fn sidebar_progress_cannot_ack_or_resurrect_history() {
+    let f = Fixture::new().await;
+    f.catalog(&["1", "2"]).await;
+    assert!(
+        !f.store
+            .save_machine_catalog(&f.auth, "1", json!({"sessionIds":[]}), json!({}))
+            .await
+            .unwrap()
+    );
+    let store = &f.store;
+    let head = |id: &str, seq: &str| json!({"session":snapshot(id,seq,"active")["session"],"turns":[{"id":"6","state":"running"}],"permissions":[],"elicitations":[]});
+    let accepted = store
+        .publish_session_heads(
+            &f.auth,
+            vec![head("1", "4"), head("2", "1"), head("3", "1")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(accepted, ["1", "2"]);
+    assert!(store.history_progress(&f.auth).await.unwrap().is_empty());
+    assert_eq!(
+        store.session_summary(&f.machine, "1").await.unwrap()["sessions"],
+        json!([])
+    );
+    store
+        .publish_session_heads(&f.auth, vec![head("1", "2")])
+        .await
+        .unwrap();
+    let list = store
+        .sidebar_sessions(&f.machine, None, 0, 1, "active")
+        .await
+        .unwrap();
+    assert_eq!(list["sessions"], json!([head("1", "4")]));
+    assert_eq!(list["nextCursor"], "1");
+    let upload =
+        |v: Value| serde_json::from_value::<deskfleet_control_store::HistoryUpload>(v).unwrap();
+    store.sync_machine_history(&f.auth,upload(json!({"sessionId":"1","snapshot":snapshot("1","3","active"),"events":[event("1")]}))).await.unwrap();
+    assert_eq!(
+        store.history_progress(&f.auth).await.unwrap(),
+        [json!({"sessionId":"1","lastEventSeq":"1","snapshotSeq":"3","receiptRevision":null})]
+    );
+    let last =
+        json!({"sessionId":"1","snapshotSeq":"3","events":[event("2")],"receiptRevision":"7"});
+    for _ in 0..2 {
+        store
+            .sync_machine_history(&f.auth, upload(last.clone()))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        store.history_progress(&f.auth).await.unwrap(),
+        [json!({"sessionId":"1","lastEventSeq":"2","snapshotSeq":"3","receiptRevision":"7"})]
+    );
+    let one = store
+        .sidebar_sessions(&f.machine, Some("1"), 0, 10, "all")
+        .await
+        .unwrap();
+    assert_eq!(one["sessions"], json!([head("1", "4")]));
+    for (revision, status, more) in [("9", "completed", true), ("8", "accepted", false)] {
+        store.sync_machine_history(&f.auth,upload(json!({"sessionId":"1","snapshotSeq":"3","events":[],"receiptRevision":revision,"moreCommands":more,"commands":[command("12",status)]}))).await.unwrap();
+    }
+    assert_eq!(
+        store.history_progress(&f.auth).await.unwrap()[0]["receiptRevision"],
+        "7"
+    );
+    assert_eq!(
+        store
+            .command_by_operation(&f.machine, "op-12")
+            .await
+            .unwrap(),
+        command("12", "completed")
+    );
+    store.sync_machine_history(&f.auth,upload(json!({"sessionId":"1","snapshotSeq":"3","events":[],"receiptRevision":"9","commands":[command("13","accepted")]}))).await.unwrap();
+    assert_eq!(
+        store.history_progress(&f.auth).await.unwrap()[0]["receiptRevision"],
+        "9"
+    );
+    store
+        .sync_history(
+            &f.machine,
+            "1",
+            snapshot("1", "4", "active"),
+            vec![event("3"), event("4")],
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .sidebar_sessions(&f.machine, Some("1"), 0, 10, "all")
+            .await
+            .unwrap()["sessions"][0]["turns"],
+        json!([])
+    );
+    f.catalog(&[]).await;
+    assert!(
+        store
+            .publish_session_heads(&f.auth, vec![head("1", "5"), head("2", "2")])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .sidebar_sessions(&f.machine, None, 0, 10, "all")
+            .await
+            .unwrap()["sessions"],
+        json!([])
+    );
+    f.close().await;
 }
 
 fn terminal_event(seq: &str, data: &str) -> Value {
@@ -268,7 +396,7 @@ async fn history_pages_require_the_snapshot_and_commit_ordered_events_atomically
                 vec![]
             )
             .await,
-        Err(Error::Conflict(_))
+        Err(Error::HistoryBaseMissing)
     ));
     for events in [vec![event("3")], vec![event("3"), event("2")]] {
         assert!(matches!(
@@ -361,6 +489,63 @@ async fn history_pages_require_the_snapshot_and_commit_ordered_events_atomically
 
 #[tokio::test]
 #[ignore = "requires a real PostgreSQL TEST_DATABASE_URL"]
+async fn preview_reads_a_bounded_suffix_without_shortening_the_original() {
+    let fixture = Fixture::new().await;
+    let (store, machine) = (&fixture.store, &fixture.machine);
+    let big = terminal_event("2", &"x".repeat(300_000));
+    let last = terminal_event("3", "tail\0");
+    let events = vec![event("1"), big, last.clone()];
+    store
+        .sync_history(
+            machine,
+            "1",
+            snapshot("1", "3", "active"),
+            events.clone(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.preview_events(machine, "1", 0, 3).await.unwrap(),
+        json!({"events":[last], "lastEventSeq":"3"})
+    );
+    assert_eq!(
+        store.preview_events(machine, "1", 0, 2).await.unwrap()["events"],
+        json!([])
+    );
+    let prefix = store
+        .viewer_events(machine, "1", 0, 3, 0, false)
+        .await
+        .unwrap();
+    assert_eq!(prefix["events"], json!([events[0]]));
+    let suffix = store
+        .viewer_events(machine, "1", 0, 3, 0, true)
+        .await
+        .unwrap();
+    assert_eq!(suffix["events"], json!([last]));
+    let part = store
+        .viewer_events(machine, "1", 1, 1, 1, false)
+        .await
+        .unwrap();
+    assert_eq!(part["events"][0]["seq"], "2");
+    assert_eq!(
+        part["events"][0]["historyPart"],
+        json!({"index":1,"count":10})
+    );
+    assert!(part.to_string().len() < 34_000);
+    assert_eq!(
+        part["events"][0]["payload"]["update"]["toolCallId"],
+        "terminal-1"
+    );
+    assert_eq!(
+        store.events(machine, "1", 0, 3).await.unwrap()["events"],
+        json!(events)
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
 async fn nul_terminal_events_round_trip_and_retry_without_stalling_history() {
     let fixture = Fixture::new().await;
     let (store, machine) = (&fixture.store, &fixture.machine);
@@ -899,13 +1084,15 @@ async fn deleted_sessions_stay_out_of_catalog_reads_when_old_history_is_uploaded
 #[ignore = "requires a real PostgreSQL TEST_DATABASE_URL"]
 async fn credential_notifications_deduplicate_across_sync_transactions() {
     let f = Fixture::new().await;
+    f.catalog(&["1"]).await;
+    let mut snap = snapshot("1", "3", "active");
+    snap["inputs"] = json!([{"author":{"kind":"user","userId":"1"}}]);
+    let mut first = Some(snap);
     for (seq, request_id, expected) in [
         ("1", "pending-a", 1),
         ("2", "pending-a", 0),
         ("3", "retry-b", 1),
     ] {
-        let mut snap = snapshot("1", seq, "active");
-        snap["inputs"] = json!([{"author":{"kind":"user","userId":"1"}}]);
         let question = json!({"sessionId":"1","seq":seq,"kind":"elicitation","payload":{
             "id":seq, "state":"pending","request":{"_meta":{"deskfleet":{"credentialRequest":{
                 "program":"ssh","requestId":request_id
@@ -916,14 +1103,17 @@ async fn credential_notifications_deduplicate_across_sync_transactions() {
             .sync_history_batch_with_notifications(
                 &f.machine,
                 "1",
-                Some(snap),
-                None,
+                first.take(),
+                (seq != "1").then(|| "3".to_owned()),
                 vec![question],
                 vec![],
             )
             .await
             .unwrap();
         assert_eq!(notices.len(), expected, "seq {seq}");
+        if let Some(notice) = notices.first() {
+            assert_eq!(notice.user_ids, ["1"]);
+        }
     }
     f.close().await;
 }

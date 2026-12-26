@@ -1,8 +1,30 @@
 import { createConversationProjector } from "./conversation-projector.ts"
+import type { AgentSessionSummary } from "@deskfleet/client/central"
 import { isRemoteMcpTool } from "./remote-mcp-tool.ts"
 import { isSessionMcpTool } from "./session-mcp-tool.ts"
 import type { AgentElicitation, AgentEvent, AgentInput, AgentPermission, AgentSessionRecord, AgentSnapshot, AgentTurn } from "@deskfleet/protocol/agent"
 import type { CompactionUpdate, PlanUpdateContent, SessionMessage, SubagentUpdate } from "@agentclientprotocol/sdk/unstable"
+
+export type SessionUnreadKind = "completed" | "manual"
+
+/** Distinguishes newly completed AI turns from sessions a person explicitly marked unread. */
+export function sessionUnreadKind(
+  session: Pick<AgentSessionRecord, "lastCompletedSeq" | "lastReadSeq" | "markedUnreadSeq"> | undefined,
+): SessionUnreadKind | false {
+  const completed = session?.lastCompletedSeq
+  if (!completed || BigInt(completed) <= BigInt(session?.lastReadSeq ?? "0")) return false
+  return session?.markedUnreadSeq === completed ? "manual" : "completed"
+}
+
+/** Merges unread indicators across a group, giving newly completed results priority over manual marks. */
+export function mergeSessionUnreadKind(
+  left: SessionUnreadKind | false | undefined,
+  right: SessionUnreadKind | false | undefined,
+): SessionUnreadKind | false {
+  if (left === "completed" || right === "completed") return "completed"
+  if (left === "manual" || right === "manual") return "manual"
+  return false
+}
 
 /** A completion remains unread until any viewer acknowledges it on the owning daemon. */
 export function sessionIsUnread(session: Pick<AgentSessionRecord, "lastCompletedSeq" | "lastReadSeq"> | undefined): boolean {
@@ -174,7 +196,7 @@ export function promotedPendingInput(
 export type SessionActivity = "working" | "permission" | "question"
 
 /** Projects the highest-priority live activity for a Session snapshot. */
-export function snapshotIsWorking(snapshot: Partial<Pick<AgentSnapshot, "turns" | "permissions" | "elicitations">> | null | undefined): SessionActivity | false {
+export function snapshotIsWorking(snapshot: Partial<Pick<AgentSessionSummary, "turns" | "permissions" | "elicitations">> | null | undefined): SessionActivity | false {
   if (snapshot?.permissions?.some(permission => permission.state === "pending")) return "permission"
   if (snapshot?.elicitations?.some(elicitation => elicitation.state === "pending")) return "question"
   if (snapshot?.turns?.some(turn => liveTurnStates.includes(turn.state))) return "working"

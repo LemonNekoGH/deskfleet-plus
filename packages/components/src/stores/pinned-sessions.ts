@@ -1,6 +1,5 @@
-import { withCentralRequestTrigger } from "@deskfleet/client/reporting-central"
 import { snapshotIsWorking, type SessionActivity } from "../services/agent-conversation.ts"
-import { useLocalStorage } from "@vueuse/core"
+import { useDocumentVisibility, useLocalStorage } from "@vueuse/core"
 import { defineStore } from "pinia"
 import { computed, hasInjectionContext, onScopeDispose, ref, watch } from "vue"
 import type { AgentSessionRecord } from "@deskfleet/protocol/agent"
@@ -15,7 +14,7 @@ export interface PinnedSession {
   /** Retained on this device while another machine's history is unavailable. */
   title: string
 }
-export interface PinnedSessionItem extends PinnedSession, Pick<AgentSessionRecord, "lastCompletedSeq" | "lastReadSeq"> {
+export interface PinnedSessionItem extends PinnedSession, Pick<AgentSessionRecord, "lastCompletedSeq" | "lastReadSeq" | "markedUnreadSeq"> {
   machineName: string
   online: boolean
   archiveState?: AgentSessionRecord["archiveState"]
@@ -23,13 +22,13 @@ export interface PinnedSessionItem extends PinnedSession, Pick<AgentSessionRecor
   working: SessionActivity | false
   loaded: boolean
 }
-type Metadata = Pick<AgentSessionRecord, "title" | "archiveState" | "context" | "lastCompletedSeq" | "lastReadSeq"> & { working: SessionActivity | false }
+type Metadata = Pick<AgentSessionRecord, "title" | "archiveState" | "context" | "lastEventSeq" | "lastCompletedSeq" | "lastReadSeq" | "markedUnreadSeq"> & { working: SessionActivity | false }
 const key = (machineId: string, sessionId: string) => JSON.stringify([machineId, sessionId])
 
 /** Personal device preferences; central machine IDs qualify machine-local Session IDs. */
 export const usePinnedSessionsStore = defineStore("pinned-sessions", () => {
   const account = hasInjectionContext() ? useAccountSession() : undefined
-  const automatic = account && withCentralRequestTrigger(account.central, "background")
+  const visibility = useDocumentVisibility()
   const fleet = useFleetStore()
   const agents = useAgentSessionsStore()
   const scope = computed(() => {
@@ -57,7 +56,7 @@ export const usePinnedSessionsStore = defineStore("pinned-sessions", () => {
     return { working: machineId === fleet.targetId ? agents.isWorking(sessionId) : remote?.working, title: local?.title ?? summary?.title ?? remote?.title,
       archiveState: local?.archiveState ?? summary?.archiveState ?? remote?.archiveState,
       context: local?.context ?? summary?.context ?? remote?.context,
-      lastCompletedSeq: current?.lastCompletedSeq, lastReadSeq: current?.lastReadSeq,
+      lastCompletedSeq: current?.lastCompletedSeq, lastReadSeq: current?.lastReadSeq, markedUnreadSeq: current?.markedUnreadSeq,
     }
   }
   const items = computed<PinnedSessionItem[]>(() => pins.value.flatMap(pin => {
@@ -65,7 +64,7 @@ export const usePinnedSessionsStore = defineStore("pinned-sessions", () => {
     if (!machine) return []
     const current = sessionMetadata(pin.machineId, pin.sessionId)
     return [{ ...pin, working: current.working ?? false, title: current.title ?? pin.title, archiveState: current.archiveState, context: current.context,
-      lastCompletedSeq: current.lastCompletedSeq, lastReadSeq: current.lastReadSeq,
+      lastCompletedSeq: current.lastCompletedSeq, lastReadSeq: current.lastReadSeq, markedUnreadSeq: current.markedUnreadSeq,
       machineName: machine.name, online: machine.online, loaded: fleet.machines.some(machine => machine.id === pin.machineId) }]
   }))
 
@@ -88,16 +87,24 @@ export const usePinnedSessionsStore = defineStore("pinned-sessions", () => {
   }
   async function refresh(changed?: { machineId: string; sessionId?: string }): Promise<void> {
     const teamId = account?.teamId.value
-    if (disposed || !automatic || !scope.value || !teamId) return
+    if (disposed || !account || !scope.value || !teamId || visibility.value === "hidden") return
     const remote = items.value.filter(item => !item.loaded && (!changed ||
       (changed.machineId === item.machineId && (!changed.sessionId || changed.sessionId === item.sessionId))))
-    await Promise.all(remote.map(item => refreshes.request(key(item.machineId, item.sessionId), async current => {
+    await Promise.all(remote.map(item => refreshes.request(key(item.machineId, item.sessionId), async (latest, owned) => {
       try {
-        const { snapshot } = await automatic.session(teamId, item.machineId, item.sessionId)
-        if (!current() || !isPinned(item.machineId, item.sessionId) || fleet.machines.some(machine => machine.id === item.machineId)) return
-        metadata.value[key(item.machineId, item.sessionId)] = {
+        const rows = await account.readSidebarSession(teamId, item.machineId, item.sessionId)
+        const snapshot = rows.find(row => row.session.id === item.sessionId)
+        if (!snapshot || !owned() || !isPinned(item.machineId, item.sessionId) || fleet.machines.some(machine => machine.id === item.machineId)) return
+        // Ordinary watermarks can advance during a burst. Removing the pin
+        // itself must wait until no more recent archive hint is pending.
+        if (snapshot.session.archiveState === "archived" && !latest()) return
+        const id = key(item.machineId, item.sessionId)
+        const previous = metadata.value[id]
+        if (previous && BigInt(previous.lastEventSeq) > BigInt(snapshot.session.lastEventSeq)) return
+        metadata.value[id] = {
+          lastEventSeq: snapshot.session.lastEventSeq,
           working: snapshotIsWorking(snapshot), title: snapshot.session.title, archiveState: snapshot.session.archiveState, context: snapshot.session.context,
-          lastCompletedSeq: snapshot.session.lastCompletedSeq, lastReadSeq: snapshot.session.lastReadSeq,
+          lastCompletedSeq: snapshot.session.lastCompletedSeq, lastReadSeq: snapshot.session.lastReadSeq, markedUnreadSeq: snapshot.session.markedUnreadSeq,
         }
         if (snapshot.session.archiveState === "archived") {
           save(pins.value.filter(pin => pin.machineId !== item.machineId || pin.sessionId !== item.sessionId))
@@ -107,7 +114,7 @@ export const usePinnedSessionsStore = defineStore("pinned-sessions", () => {
   }
 
   watch(scope, () => { refreshes.clear(); metadata.value = {} }, { flush: "sync" })
-  watch(() => JSON.stringify([scope.value, pins.value.map(pin => key(pin.machineId, pin.sessionId)),
+  watch(() => JSON.stringify([scope.value, visibility.value, pins.value.map(pin => key(pin.machineId, pin.sessionId)),
     machines.value.map(machine => machine.id), fleet.machines.map(machine => machine.id)]), () => { void refresh() }, { immediate: true })
   watch(items, values => {
     const current = new Map(values.map(item => [key(item.machineId, item.sessionId), item]))
