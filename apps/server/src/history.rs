@@ -8,6 +8,31 @@ use crate::{
     error::{ApiError, Result},
 };
 
+pub async fn sync_heads(
+    req: HttpRequest,
+    s: web::Data<AppState>,
+    rows: web::Json<Vec<Value>>,
+) -> Result<web::Json<Value>> {
+    let m = auth::machine(&req, &s).await?;
+    let ids = s
+        .store
+        .publish_session_heads(&m, rows.into_inner())
+        .await
+        .map_err(auth::machine_auth_error)?;
+    for id in ids {
+        s.notify_team(
+            &m.machine.team_id,
+            ControlMessage::CatalogChanged {
+                team_id: m.machine.team_id.clone(),
+                machine_id: m.machine.machine_id.clone(),
+                session_id: Some(id),
+            },
+        )
+        .await?;
+    }
+    Ok(web::Json(json!({})))
+}
+
 pub async fn sync_history(
     req: HttpRequest,
     s: web::Data<AppState>,
@@ -36,6 +61,9 @@ pub async fn sync_histories(
         results.push(match ingest(&s, &m, history).await {
             Ok(seq) => json!({"sessionId": id, "lastEventSeq": seq}),
             Err(error) if error.code == "machine_credential_rejected" => return Err(error),
+            Err(error) if error.code == "history_base_missing" => {
+                json!({"sessionId": id, "error": error.message, "code": error.code})
+            }
             Err(error) => json!({"sessionId": id, "error": error.message}),
         });
     }

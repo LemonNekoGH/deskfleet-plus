@@ -1,6 +1,8 @@
 import { useConversationCache } from "../services/conversation-cache.ts"
+import type { CatalogSnapshot } from "@deskfleet/client/catalog"
 import { AgentHistoryStream } from "../services/agent-history-stream.ts"
-import { recentHistoryStart, restoreHistory, type HistoryRange } from "./agent-history.ts"
+import { pageBytes, recentHistoryStart, restoreHistory, stageHistory, type HistoryRange } from "./agent-history.ts"
+import { historyContentPage } from "@deskfleet/protocol/agent-history-content"
 import { useAgentHistoryWindow } from "./agent-history-window.ts"
 import { hasActiveSessionState, inactiveSnapshot, useHistoryRetention } from "./agent-history-retention.ts"
 import { useAgentLiveState } from "../composables/useAgentLiveState.ts"
@@ -15,7 +17,7 @@ import { cloneFnJSON, useTimeoutFn } from "@vueuse/core"
 import { defineStore } from "pinia"
 import { markRaw, onScopeDispose, ref, toRaw, watch } from "vue"
 import { AGENT_HISTORY_MAX_EVENTS, compactConversationSnapshot } from "@deskfleet/protocol/agent"
-import type { AgentElicitation, AgentEvent, AgentInput, AgentMethod, AgentMethods, AgentPreview, AgentSessionContext, AgentSessionRecord, AgentSnapshot } from "@deskfleet/protocol/agent"
+import type { AgentElicitation, AgentEvent, AgentInput, AgentMethod, AgentMethods, AgentPreview, AgentSessionContext, AgentSessionRecord, AgentSessionUpdate, AgentSnapshot } from "@deskfleet/protocol/agent"
 import type { ElicitationDraft } from "../services/agent-elicitation.ts"
 import type { ComposerAttachment } from "../services/composer-attachments.ts"
 import type { ComposerMention } from "../services/composer-mentions.ts"
@@ -26,7 +28,7 @@ import { useProvidersStore } from "./providers.ts"
 import { AgentClient, type AgentConnectionState, type AgentNotification } from "../services/agent-client.ts"
 import { captureAnalyticsContext } from "../services/analytics.ts"
 import type { SessionCapacityDetails } from "../services/entitlement-events.ts"
-import { contiguousThrough, messageOf, replace, sequenceCompare, type AgentSessionView, type SubmittedAgentDraft } from "./agent-sessions-shared.ts"
+import { contiguousThrough, messageOf, replace, sequenceCompare, type AgentSessionView, type SessionConversationPreview, type SubmittedAgentDraft } from "./agent-sessions-shared.ts"
 import { useAgentSessionArchive } from "./agent-sessions-archive.ts"
 import { useAgentSessionConfiguration } from "./agent-sessions-configuration.ts"
 import { useAgentDraftConfiguration } from "./agent-sessions-draft-configuration.ts"
@@ -35,7 +37,13 @@ import { useAgentSessionJournal } from "./agent-sessions-journal.ts"
 import { useAgentSessionOperations } from "./agent-sessions-operations.ts"
 import { useAgentUsageCache } from "./agent-sessions-usage.ts"
 
-export type { AgentSelection, AgentSessionView, PendingAgentOperation, SubmittedAgentDraft } from "./agent-sessions-shared.ts"
+export type { AgentSelection, AgentSessionView, PendingAgentOperation, SessionConversationPreview, SubmittedAgentDraft } from "./agent-sessions-shared.ts"
+
+interface SessionRefreshOptions {
+  background?: boolean
+  /** The same hint already requested membership verification from Fleet. */
+  inventory?: Promise<CatalogSnapshot | null>
+}
 
 function viewerSnapshot(snapshot: AgentSnapshot): AgentSnapshot {
   return snapshot.compact || (snapshot.turns.length <= 8 && BigInt(snapshot.session.lastEventSeq) <= AGENT_HISTORY_MAX_EVENTS)
@@ -87,6 +95,8 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
   const error = ref<string | null>(null)
   const relayDeniedReason = ref<RelayDeniedReason>()
   const sessionPresence = ref<Record<string, string[]>>({})
+  const lastMarkedUnread = ref<Record<string, { seq: string; token: number }>>({})
+  let unreadToken = 0
   const retainedDisplays = new Set<string>()
   const cold = new Set<string>()
   const anchors = new Map<string, string>()
@@ -100,21 +110,28 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
   const reads = new Map<string, Promise<void>>()
   const previewCache = new Map<string, { seq: string; preview: SessionMessagePreview }>()
   const previewLoads = new Map<string, Promise<SessionMessagePreview | null>>()
+  const conversationPreviewLoads = new Map<string, Promise<SessionConversationPreview | null>>()
   const permissionRequests = new Map<string, { sessionId: string; permissionId: string; resolve(value: unknown): void }>()
   let connectionGeneration = 0
   let attendanceAttempt = 0
   let initialized: Promise<void> | null = null
-  let refreshPending = false
-  let refreshBackground = true
+  const refreshes = new Map<string | undefined, {
+    pending: boolean
+    background: boolean
+    inventory?: SessionRefreshOptions["inventory"]
+    targets: Set<string | undefined>
+    done: Promise<void>
+  }>()
+  let updatedDuringInventory: Set<string> | undefined
   let refreshFailed = false
-  let refreshing: Promise<void> | null = null
+  let latestRefresh = 0
   let reconcilingList: Promise<void> | null = null
   let activeSessionId: string | undefined
   let disposed = false
   const isDisposed = () => disposed
 
   const { operations, completeOperation, commandReceived, mutation, checkOperation, reconcileOperations } = useAgentSessionOperations({
-    call, drafts, draftAttachments, draftMentions, draftErrors, snapshotReceived, open, isConnected: () => state.value === "connected",
+    call, drafts, draftAttachments, draftMentions, draftErrors, sessionUpdated, snapshotReceived, open, isConnected: () => state.value === "connected",
   })
   const {
     draftConfiguration, draftYolo, draftYoloOverride, sessionDefaults, sessionDefaultsLoaded,
@@ -229,6 +246,16 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
       if (!disposed) await refresh(undefined, { background: true })
     })().finally(() => { reconcilingList = null })
   }
+  // A sidebar operation owns only the record, even when a command receipt
+  // carries additional data. Only the reader can advance its journal cursor.
+  function sessionUpdated({ session }: AgentSessionUpdate): void {
+    if (deletedSessions.has(session.id) || sequenceCompare(session.lastEventSeq, sessions.value[session.id]?.lastEventSeq ?? "0") < 0) return
+    updateSession(session)
+    const current = views.value[session.id]
+    if (current?.snapshot && sequenceCompare(session.lastEventSeq, current.snapshotSeq) >= 0) {
+      current.snapshot.session = { ...session, lastEventSeq: current.snapshotSeq }
+    }
+  }
   function snapshotReceived(snapshot: AgentSnapshot, method?: AgentMethod): void {
     if (deletedSessions.has(snapshot.session.id)) return
     if (api.history && (method === "_deskfleet/session/create" || method === "_deskfleet/session/fork")) {
@@ -308,7 +335,7 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
     initialized ??= (async () => {
       await client.connect()
       await client.call("initialize", {
-        protocolVersion: 1, clientInfo: { name: "deskfleet", title: "DeskFleet", version: "0.37.0" }, clientCapabilities: {},
+        protocolVersion: 1, clientInfo: { name: "deskfleet", title: "DeskFleet", version: "0.38.0" }, clientCapabilities: {},
       })
     })().catch(reason => { initialized = null; throw reason })
     return initialized
@@ -322,7 +349,10 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
       const values = requestParams as { sessionId?: string; afterSeq?: string; limit?: number }
       if (method === "_deskfleet/session/list") return await history.list() as AgentMethods[M]["result"]
       if (method === "_deskfleet/session/subscribe") return await history.snapshot(values.sessionId!) as AgentMethods[M]["result"]
-      if (method === "_deskfleet/session/history") return await history.events(values.sessionId!, values.afterSeq!, values.limit ?? 100) as AgentMethods[M]["result"]
+      if (method === "_deskfleet/session/history") {
+        const page = requestParams as AgentMethods["_deskfleet/session/history"]["params"]
+        return await history.events(page.sessionId, page.afterSeq, page.limit ?? 100, false, page.contentPage ?? 0, page.tail) as AgentMethods[M]["result"]
+      }
       throw new Error("The machine is offline")
     }
     await initialize()
@@ -338,90 +368,112 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
     }
     return client.call<AgentMethods[M]["result"]>(method, requestParams)
   }
-  function refresh(sessionId?: string, options?: { background?: boolean }): Promise<void> {
-    refreshPending = true
-    refreshBackground = refreshBackground && options?.background === true
-    const list = (refreshing ??= (async () => {
-      do {
-        const background = refreshBackground
-        refreshPending = false
-        refreshBackground = true
-        try {
-          await refreshList(background)
-          if (refreshFailed) {
-            refreshFailed = false
-            error.value = null
-            relayDeniedReason.value = undefined
-          }
-        } catch (reason) {
-          // A newer notification still needs its own read after this request fails.
-          // Central history recovery does not recover a failed live connection.
-          if (!refreshPending && state.value !== "error") {
-            refreshFailed = true
-            error.value = messageOf(reason)
-            relayDeniedReason.value = reason instanceof RelayConnectionError ? reason.relayDeniedReason : undefined
+  function refresh(sessionId?: string, options?: SessionRefreshOptions): Promise<void> {
+    // Central reads are scoped. Daemon hints share an inventory read, so keep
+    // their original targets to avoid reopening an unrelated conversation.
+    const key = api.history ? sessionId : undefined
+    const active = refreshes.get(key)
+    if (active) {
+      active.pending = true
+      active.background &&= options?.background === true
+      active.inventory = options?.inventory
+      active.targets.add(sessionId)
+      return active.done
+    }
+    const entry = { pending: true, background: options?.background === true, inventory: options?.inventory, targets: new Set([sessionId]), done: Promise.resolve() }
+    refreshes.set(key, entry)
+    const owned = () => !disposed && refreshes.get(key) === entry
+    entry.done = (async () => {
+      try {
+        while (entry.pending && owned()) {
+          const attempt = ++latestRefresh
+          const background = entry.background
+          entry.pending = false
+          entry.background = true
+          if (!key) updatedDuringInventory = new Set()
+          try {
+            await refreshList(key, background, owned, entry.inventory)
+            if (owned() && attempt === latestRefresh && refreshFailed) {
+              refreshFailed = false
+              error.value = null
+              relayDeniedReason.value = undefined
+            }
+          } catch (reason) {
+            if (owned() && attempt === latestRefresh && !entry.pending && state.value !== "error") {
+              refreshFailed = true
+              error.value = messageOf(reason)
+              relayDeniedReason.value = reason instanceof RelayConnectionError ? reason.relayDeniedReason : undefined
+            }
+          } finally {
+            if (!key) updatedDuringInventory = undefined
           }
         }
-      } while (refreshPending && !disposed)
-    })().finally(() => { refreshing = null }))
-    return list.then(() => {
-      const id = sessionId ?? activeSessionId
-      if (id && id === activeSessionId && sessions.value[id]) return open(id, false)
-    })
+        if (!owned()) return
+      } finally {
+        if (refreshes.get(key) === entry) refreshes.delete(key)
+      }
+      const id = activeSessionId
+      if (id && sessions.value[id] && (entry.targets.has(undefined) || entry.targets.has(id))) {
+        const current = views.value[id]
+        if (subscribed.get(id)?.mode === "full" && current?.snapshot && !current.error
+          && current.historySeq === current.snapshotSeq && sequenceCompare(current.snapshotSeq, journalTail(id)) >= 0
+          && sequenceCompare(current.snapshotSeq, sessions.value[id].lastEventSeq) >= 0) return
+        await open(id, false)
+      }
+    })()
+    return entry.done
   }
-  async function refreshList(background = false): Promise<void> {
-    const listedBefore = new Map(Object.values(sessions.value).map(session => [session.id, session.lastEventSeq]))
+  async function refreshList(sessionId: string | undefined, background: boolean, owned: () => boolean, inventory?: SessionRefreshOptions["inventory"]): Promise<void> {
+    const before = sessionId ? undefined : new Map(Object.values(sessions.value).map(session => [session.id, session.lastEventSeq]))
     const readOptions = background ? { background: true } : undefined
-    // Catalog activity must not depend on opening every conversation's live channel.
-    const listPromise: Promise<(AgentSessionRecord & { working?: boolean | SessionActivity })[]> = api.history ? api.history.list(readOptions) : call("_deskfleet/session/list", {})
-    const [records, daemonStates] = await Promise.all([listPromise, api.history && fetchAuthoritativeArchiveStates()])
-    if (disposed) return
-    const listed = new Set(records.map(session => session.id))
-    let catalogSessions = new Set<string>()
-    if (api.history && Object.keys(sessions.value).some(id => !listed.has(id))) {
-      // Catalog and history uploads are independent. Missing retained history
-      // cannot erase live metadata while the catalog still owns the Session.
-      const catalog = await platformClient.catalog.list(readOptions)
-      if (disposed) return
-      if (catalog.sessionArchiveStates) reconcileArchiveStates(catalog.sessionArchiveStates)
-      catalogSessions = new Set(catalog.sessionIds)
-    }
-    for (const id of awaitingReplication) {
-      if (listed.has(id) || catalogSessions.has(id)) awaitingReplication.delete(id)
-    }
-    const received = new Map(records.filter(session => !deletedSessions.has(session.id)).map(session => [session.id, session]))
+    const history = api.history
+    const daemon = history && !sessionId ? fetchAuthoritativeArchiveStates() : undefined
+    const records: (AgentSessionRecord & { working?: boolean | SessionActivity })[] = history
+      ? await history.list(sessionId ? { ...readOptions, sessionId } : readOptions)
+      : await call("_deskfleet/session/list", {})
+    if (!owned()) return
+
+    // Publish summaries as soon as Central responds. Archive overrides carry
+    // their own sequence and can safely be reconciled later.
     for (const record of records) {
-      if (deletedSessions.has(record.id)) continue
-      if (effectiveArchiveState(record) === "archived") {
-        delete activity.value[record.id]
-        continue
+      const { id, lastEventSeq } = record
+      if ((sessionId && sessionId !== id) || deletedSessions.has(id)) continue
+      awaitingReplication.delete(id)
+      const current = sessions.value[id]
+      if (current) {
+        const order = sequenceCompare(current.lastEventSeq, lastEventSeq)
+        if (order > 0 || (order === 0 && !sessionId && updatedDuringInventory?.has(id))) continue
       }
-      const previous = activity.value[record.id]
-      if (record.working !== undefined && (!previous || sequenceCompare(record.lastEventSeq, previous.seq) >= 0)) {
-        activity.value[record.id] = { seq: record.lastEventSeq, working: record.working === true ? "working" : record.working }
-      }
-    }
-    for (const current of Object.values(sessions.value)) {
-      const { id, lastEventSeq } = current
-      const record = received.get(id)
-      if (record) {
-        if (sequenceCompare(lastEventSeq, record.lastEventSeq) > 0) received.set(id, current)
-        continue
-      }
-      // An unavailable daemon list cannot confirm deletion before the first sync.
-      const keepUntilSync = daemonStates ? Object.hasOwn(daemonStates, id) : awaitingReplication.has(id)
-      const before = listedBefore.get(id)
-      if (keepUntilSync || catalogSessions.has(id) || before === undefined || sequenceCompare(lastEventSeq, before) > 0) {
-        received.set(id, current)
+      if (sessionId) updatedDuringInventory?.add(id)
+      updateSession(record)
+      if (effectiveArchiveState(record) === "archived") continue
+      const previous = activity.value[id]
+      if (record.working !== undefined && (!previous || sequenceCompare(lastEventSeq, previous.seq) >= 0)) {
+        activity.value[id] = { seq: lastEventSeq, working: record.working === true ? "working" : record.working }
       }
     }
-    if (api.history) for (const id of listedBefore.keys()) {
-      if (!received.has(id) && !catalogSessions.has(id)) forgetSession(id)
+    // A filtered miss says nothing about deletion or cache membership.
+    if (!before) return
+    const listed = new Set(records.map(session => session.id))
+    const missing = [...before.keys()].filter(id => !listed.has(id))
+    const catalogSessions = new Set<string>()
+    if (missing.length) {
+      const [catalog, daemonStates] = history ? await Promise.all([inventory ?? platformClient.catalog.list(readOptions), daemon]) : []
+      if (!owned() || (history && !catalog)) return
+      if (catalog?.sessionArchiveStates) reconcileArchiveStates(catalog.sessionArchiveStates)
+      for (const id of catalog?.sessionIds ?? []) {
+        awaitingReplication.delete(id)
+        catalogSessions.add(id)
+      }
+      for (const id of missing) {
+        if (catalogSessions.has(id) || updatedDuringInventory?.has(id) || sessions.value[id]?.lastEventSeq !== before.get(id)) continue
+        // Only a confirmed absence can drop a newly created or forked Session.
+        if (daemonStates ? Object.hasOwn(daemonStates, id) : awaitingReplication.has(id)) continue
+        if (history) forgetSession(id)
+        else { delete sessions.value[id]; delete activity.value[id] }
+      }
     }
-    if (cache) void cache.retain([...received.keys(), ...catalogSessions])
-    for (const record of received.values()) updateSession(record)
-    for (const id of Object.keys(sessions.value)) if (!received.has(id)) delete sessions.value[id]
-    for (const id of Object.keys(activity.value)) if (!received.has(id)) delete activity.value[id]
+    if (cache) void cache.retain([...Object.keys(sessions.value), ...catalogSessions])
   }
   function isWorking(id: string): SessionActivity | false {
     if (sessions.value[id]?.archiveState === "archived") return false
@@ -436,10 +488,11 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
     return {
       id, committed: journal(id), staged: new Map(), active,
       page: (params, background) => {
-        const direct = () => active() ? call("_deskfleet/session/history", client.historyRestore ? params
+        const offline = api.history && !api.history.available() && state.value !== "connected"
+        const direct = () => active() ? call("_deskfleet/session/history", client.historyRestore || offline ? params
           : { sessionId: params.sessionId, afterSeq: params.afterSeq, limit: params.limit })
           : Promise.reject(new Error("Agent connection closed"))
-        return background && client.historyRestore ? historyStream.page(params, direct) : direct()
+        return background && client.historyRestore && !offline ? historyStream.page(params, direct) : direct()
       },
     }
   }
@@ -453,27 +506,35 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
     const read = historyRange(id, () => views.value[id] === current)
     const { staged, active } = read
     const ordered = () => [...staged.values()].sort((a, b) => sequenceCompare(a.seq, b.seq))
-    const start = current.historySeq === "0" && current.snapshot ? recentHistoryStart(current.snapshot) : current.historySeq
-    const reading = (async () => {
-      if (current.snapshot && current.snapshot.session.lastEventSeq === current.snapshotSeq && (client.historyRestore || start !== current.historySeq)) {
-        await restoreHistory({
-          ...read, snapshot: current.snapshot, after: start,
+    let start = current.historySeq
+    if (current.snapshot && current.snapshot.session.lastEventSeq === current.snapshotSeq
+      && (start === "0" || BigInt(current.snapshotSeq) - BigInt(start) > BigInt(AGENT_HISTORY_MAX_EVENTS))) {
+      start = recentHistoryStart(current.snapshot)
+    }
+    const reading: Promise<void> = (async () => {
+      const offline = api.history && !api.history.available() && state.value !== "connected"
+      if (current.snapshot && current.snapshot.session.lastEventSeq === current.snapshotSeq && (offline || client.historyRestore || start !== current.historySeq)) {
+        start = await restoreHistory({
+          ...read, snapshot: current.snapshot, after: start, tail: offline || client.historyRanges,
           target: () => sequenceCompare(current.snapshotSeq, journalTail(id)) >= 0 ? current.snapshotSeq : journalTail(id),
         })
         if (!active()) throw new Error("Agent connection closed")
-        if (sequenceCompare(start, current.historySeq) > 0) {
-          // Only a fully covered, authoritative tail can establish a new floor.
-          current.historyAfter = start
-          current.historySeq = start
-          current.hasEarlier = true
-        }
       } else {
         let afterSeq = current.historySeq
         let stagedTail = afterSeq
         for (;;) {
           const page = await call("_deskfleet/session/history", { sessionId: id, afterSeq, limit: AGENT_HISTORY_MAX_EVENTS })
           if (!active()) return
-          for (const event of page) staged.set(event.seq, event)
+          const pageTail = contiguousThrough(afterSeq, journal(id), new Map(page.map(event => [event.seq, event])))
+          if (page.some(event => event.sessionId !== id || sequenceCompare(event.seq, pageTail) > 0)) {
+            throw new Error("Conversation history is incomplete; reconnect to load missing events")
+          }
+          stageHistory(staged, page, "tail")
+          const first = ordered()[0]
+          if (first && BigInt(first.seq) > BigInt(contiguousThrough(start, journal(id))) + 1n && BigInt(first.seq) <= BigInt(current.snapshotSeq) + 1n) {
+            start = String(BigInt(first.seq) - 1n)
+            if (sequenceCompare(start, afterSeq) > 0) afterSeq = start
+          }
           const last = page.at(-1)?.seq ?? afterSeq
           if (sequenceCompare(last, stagedTail) > 0) stagedTail = last
           // Live commits can fill a gap while a history page is in flight.
@@ -483,7 +544,31 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
           afterSeq = through
         }
       }
+      if (sequenceCompare(start, current.historySeq) > 0) {
+        // Only a fully covered, authoritative tail can establish a new floor.
+        historyJournal.dropThrough(id, start)
+        current.historyAfter = start
+        current.historySeq = start
+        current.hasEarlier = true
+      }
       remember(ordered(), { id, complete: true })
+      // Out-of-order live controls and gap pages keep only a display projection.
+      // Recover the actual pending requests before folding later events.
+      const blocked = journal(id).get(String(BigInt(current.snapshotSeq) + 1n))
+      if (blocked?.historyPart?.requiresSnapshot && active() && !inactive(id)) {
+        const snapshot = await call("_deskfleet/session/subscribe", { sessionId: id })
+        if (!active()) return
+        if (snapshot.session.id !== id || sequenceCompare(snapshot.session.lastEventSeq, blocked.seq) < 0) {
+          throw new Error("Conversation checkpoint does not cover the missing control")
+        }
+        snapshotReceived(snapshot)
+        if (!inactive(id) && (current.historySeq !== current.snapshotSeq || current.historySeq !== journalTail(id))) {
+          // The new subscription may cover events that arrived during repair.
+          staged.clear()
+          reads.delete(id)
+          return readHistory(id)
+        }
+      }
       current.error = null
       current.relayDeniedReason = undefined
     })().catch(reason => {
@@ -496,6 +581,25 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
     }).finally(() => { if (reads.get(id) === reading) reads.delete(id) })
     reads.set(id, reading)
     return reading
+  }
+  async function readHistoryPart(id: string, seq: string, index: number): Promise<string> {
+    const [raw] = await call("_deskfleet/session/history", {
+      sessionId: id, afterSeq: String(BigInt(seq) - 1n), limit: 1, contentPage: index,
+    })
+    if (raw?.sessionId === id && raw.seq === seq) {
+      const { payload, historyPart } = historyContentPage(raw, index)
+      if (historyPart?.index === index) {
+        if ("content" in payload && payload.content[0]?.type === "text") return payload.content[0].text
+        if ("update" in payload && "content" in payload.update) {
+          const content = payload.update.content
+          if (Array.isArray(content)) {
+            const first = content[0]
+            if (first?.type === "content" && first.content.type === "text") return first.content.text
+          } else if (content?.type === "text") return content.text
+        }
+      }
+    }
+    throw new Error("History content page unavailable")
   }
   async function readPreview(id: string): Promise<SessionMessagePreview | null> {
     if (deletedSessions.has(id)) return null
@@ -510,7 +614,7 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
       const snapshot = api.history ? await api.history.snapshot(id) : await call("_deskfleet/session/subscribe", { sessionId: id })
       const input = !disposed && !deletedSessions.has(id) ? latestSessionInput(snapshot.inputs) : undefined
       const tail = input && sequenceCompare(snapshot.session.lastEventSeq, input.acceptedSeq) > 0
-        ? await (api.history ? api.history.events(id, input.acceptedSeq, 200) : call("_deskfleet/session/history", { sessionId: id, afterSeq: input.acceptedSeq, limit: 200 }))
+        ? await (api.history ? api.history.events(id, input.acceptedSeq, 200, false, 0) : call("_deskfleet/session/history", { sessionId: id, afterSeq: input.acceptedSeq, limit: 200 }))
         : []
       if (disposed || deletedSessions.has(id)) return null
       if (!api.history && !views.value[id] && !loads.has(id)) unsubscribe(id, "all")
@@ -519,6 +623,46 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
       return preview
     })().finally(() => { previewLoads.delete(id) })
     previewLoads.set(id, task)
+    return task
+  }
+  async function readConversationPreview(id: string): Promise<SessionConversationPreview | null> {
+    if (deletedSessions.has(id)) return null
+    const loaded = views.value[id]
+    if (!cold.has(id) && loaded?.snapshot && (loaded.events.length > 0 || loaded.snapshot.inputs.length === 0)) {
+      return { snapshot: loaded.snapshot, events: liveEvents(id), hasEarlier: Boolean(loaded.hasEarlier) }
+    }
+    const existing = conversationPreviewLoads.get(id)
+    if (existing) return existing
+    const history = api.history
+    const task = (async (): Promise<SessionConversationPreview | null> => {
+      const snapshot = history ? await history.snapshot(id) : await call("_deskfleet/session/subscribe", { sessionId: id })
+      if (disposed || deletedSessions.has(id)) return null
+      // A peek is independent of the active reader. Ask for the newest
+      // display page through this snapshot, even if the journal has advanced.
+      const start = recentHistoryStart(snapshot)
+      const staged = new Map<string, AgentEvent>()
+      let after = start
+      for (let pageIndex = 0; pageIndex < 2 && sequenceCompare(after, snapshot.session.lastEventSeq) < 0; pageIndex++) {
+        const limit = Number(BigInt(snapshot.session.lastEventSeq) - BigInt(after))
+        const page = await (history
+          ? history.events(id, after, limit, false, 0, true)
+          : call("_deskfleet/session/history", { sessionId: id, afterSeq: after, limit, ...(client.historyRanges && { pageBytes, tail: true }) }))
+        if (disposed || deletedSessions.has(id)) return null
+        stageHistory(staged, page, "tail")
+        const next = page.at(-1)?.seq
+        if (!next || sequenceCompare(next, after) <= 0 || sequenceCompare(next, snapshot.session.lastEventSeq) >= 0) break
+        after = next
+      }
+      const events = [...staged.values()].map(event => markRaw(event))
+      return { snapshot: viewerSnapshot(snapshot), events, hasEarlier: start !== "0" || (events.length > 0 && events[0]!.seq !== "1") }
+    })().finally(() => {
+      conversationPreviewLoads.delete(id)
+      if (!history && !loads.has(id)) {
+        if (!views.value[id]) unsubscribe(id)
+        else reconcileColdSubscription(id)
+      }
+    })
+    conversationPreviewLoads.set(id, task)
     return task
   }
   function open(id: string, showLoading = true): Promise<void> {
@@ -544,7 +688,10 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
       if (current.snapshot && !current.loading) return
       cachedShown = true
       current.snapshot ??= viewerSnapshot(value.snapshot)
-      current.events = value.events.map(event => markRaw(event))
+      const staged = new Map<string, AgentEvent>()
+      stageHistory(staged, value.events, "tail")
+      current.events = [...staged.values()].map(event => markRaw(event))
+      current.hasEarlier = !!current.events.length && current.events[0]!.seq !== "1"
       retainedDisplays.add(id)
       current.loading = false
     }) : undefined
@@ -553,22 +700,24 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
     // daemon cursor or win duplicate sequence numbers against its journal.
     const retained = !current.snapshot && history?.parallel?.() && history.available() ? (async () => {
       const snapshot = await history.snapshot(id)
-      const events: AgentEvent[] = []
+      const events = new Map<string, AgentEvent>()
       let after = recentHistoryStart(snapshot)
-      while (canPreview() && !cachedShown && current.loading) {
-        const page = await history.events(id, after, AGENT_HISTORY_MAX_EVENTS).catch(reason => {
-          if (events.length === 0) throw reason
+      while (canPreview() && !cachedShown && current.loading && sequenceCompare(after, snapshot.session.lastEventSeq) < 0) {
+        const remaining = Number(BigInt(snapshot.session.lastEventSeq) - BigInt(after))
+        const page = await history.events(id, after, Math.min(remaining, AGENT_HISTORY_MAX_EVENTS), true).catch(reason => {
+          if (!events.size) throw reason
           return []
         })
         if (!canPreview() || cachedShown || !current.loading) return
-        for (const event of page) events.push(markRaw(event))
+        stageHistory(events, page, "tail")
         const next = page.at(-1)?.seq
         if (!next || sequenceCompare(next, after) <= 0 || sequenceCompare(next, snapshot.session.lastEventSeq) >= 0) break
         after = next
       }
-      if (!canPreview() || cachedShown || !current.loading || events.length === 0) return
+      if (!canPreview() || cachedShown || !current.loading || !events.size) return
       current.snapshot ??= viewerSnapshot(snapshot)
-      current.events = events
+      current.events = [...events.values()].map(event => markRaw(event))
+      current.hasEarlier = current.events[0]!.seq !== "1"
       retainedDisplays.add(id)
       current.loading = false
     })().catch(() => {}) : undefined
@@ -644,7 +793,7 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
       await client.call("_deskfleet/session/leave", { sessionId })
     } catch { /* A closed channel already removed this viewer. */ }
   }
-  async function capacityAction(action: "create" | "fork" | "restore", details: SessionCapacityDetails, run: () => Promise<AgentSnapshot>, track: ReturnType<typeof captureAnalyticsContext>): Promise<AgentSnapshot> {
+  async function capacityAction<T extends AgentSessionUpdate>(action: "create" | "fork" | "restore", details: SessionCapacityDetails, run: () => Promise<T>, track: ReturnType<typeof captureAnalyticsContext>): Promise<T> {
     track("session_action", { action, outcome: "attempt", ...details })
     try {
       const snapshot = await run()
@@ -767,31 +916,37 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
   }
   async function stop(sessionId: string): Promise<void> { snapshotReceived(await mutation("_deskfleet/session/stop", { sessionId })) }
   async function markRead(sessionId: string, throughSeq: string): Promise<void> {
+    delete lastMarkedUnread.value[sessionId]
     const pending = Object.values(operations.value).find(operation => operation.method === "_deskfleet/session/read"
       && operation.sessionId === sessionId && operation.params.throughSeq === throughSeq)
     if (pending) {
       if (!pending.error) return
       delete pending.error
       try {
-        snapshotReceived(await call("_deskfleet/session/read", { sessionId, throughSeq, operationId: pending.operationId }))
+        sessionUpdated(await call("_deskfleet/session/read", { sessionId, throughSeq, operationId: pending.operationId }))
         completeOperation(pending.operationId)
       } catch (reason) { pending.error = messageOf(reason); throw reason }
       return
     }
-    snapshotReceived(await mutation("_deskfleet/session/read", { sessionId, throughSeq }))
+    sessionUpdated(await mutation("_deskfleet/session/read", { sessionId, throughSeq }))
   }
   async function markUnread(sessionId: string): Promise<void> {
+    const recordManual = (snapshot: AgentSessionUpdate) => {
+      const seq = snapshot.session.markedUnreadSeq ?? snapshot.session.lastCompletedSeq
+      if (seq) lastMarkedUnread.value[sessionId] = { seq, token: ++unreadToken }
+      sessionUpdated(snapshot)
+    }
     const pending = Object.values(operations.value).find(operation => operation.method === "_deskfleet/session/unread" && operation.sessionId === sessionId)
     if (pending) {
       if (!pending.error) return
       delete pending.error
       try {
-        snapshotReceived(await call("_deskfleet/session/unread", { sessionId, operationId: pending.operationId }))
+        recordManual(await call("_deskfleet/session/unread", { sessionId, operationId: pending.operationId }))
         completeOperation(pending.operationId)
       } catch (reason) { pending.error = messageOf(reason); throw reason }
       return
     }
-    snapshotReceived(await mutation("_deskfleet/session/unread", { sessionId }))
+    recordManual(await mutation("_deskfleet/session/unread", { sessionId }))
   }
   async function rename(sessionId: string, title: string): Promise<void> {
     const pending = Object.values(operations.value).find(operation => operation.method === "_deskfleet/session/rename"
@@ -800,7 +955,7 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
       await checkOperation(pending.operationId)
       return
     }
-    snapshotReceived(await mutation("_deskfleet/session/rename", { sessionId, title }))
+    sessionUpdated(await mutation("_deskfleet/session/rename", { sessionId, title }))
   }
   async function setYolo(sessionId: string, enabled: boolean): Promise<void> {
     const pending = Object.values(operations.value).find(
@@ -817,13 +972,13 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
   }
   async function archive(sessionId: string): Promise<void> {
     const track = captureAnalyticsContext()
-    snapshotReceived(await mutation("_deskfleet/session/archive", { sessionId }))
+    sessionUpdated(await mutation("_deskfleet/session/archive", { sessionId }))
     track("session_action", { action: "archive", outcome: "success" })
   }
   async function restore(sessionId: string): Promise<void> {
     const track = captureAnalyticsContext()
     const session = sessions.value[sessionId]
-    snapshotReceived(await capacityAction("restore", session ? { context: session.context, scope: session.workspaceId ? "workspace" : "machine" } : {}, () => mutation("_deskfleet/session/restore", { sessionId }), track))
+    sessionUpdated(await capacityAction("restore", session ? { context: session.context, scope: session.workspaceId ? "workspace" : "machine" } : {}, () => mutation("_deskfleet/session/restore", { sessionId }), track))
   }
   async function remove(sessionId: string): Promise<void> {
     await mutation("_deskfleet/session/delete", { sessionId })
@@ -832,6 +987,7 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
     forgetSession(sessionId)
   }
   function forgetSession(sessionId: string): void {
+    refreshes.delete(sessionId)
     unsubscribe(sessionId, "all")
     cancelPages(sessionId)
     forget(sessionId)
@@ -855,5 +1011,5 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
   const resolveComposerReferences = (sessionId: string, references: ComposerReference[]) => call("_deskfleet/composer/resolve", { sessionId, references })
   const closeTransport = () => { flushDisplay(false); clearPreviews(); historyStream.close(); client.close() }
   onScopeDispose(() => { cacheTimer.stop(); persistConversations(); disposed = true; discardPendingDisplay(); clearGitSubscriptions(); closeTransport() })
-  return { notices: live.notices, authStatuses: live.authStatuses, dismissNotice: live.dismiss, sessions, views, isWorking, applyArchiveState, reconcileArchiveStates, reconcileSessionList, drafts, draftAttachments, draftMentions, draftErrors, preparingDrafts, optimisticInputs, elicitationDrafts, clearWorkerRequest, draftConfiguration, draftYolo, sessionDefaults, sessionDefaultsLoaded, loadSessionDefaults, saveSessionDefaults, coordinatorOptions, markDraftOverride, resetDraftOverrides, configurations, agentConfiguration, releaseAgentConfiguration, agentUsage, cachedAgentUsage, sessionConfiguration, configureSession, switchAgent, state, error, relayDeniedReason, operations, sessionPresence, refresh, open, releaseHistory, pageHistory, finishPrint, scanHistory, setHistoryAnchor, liveEvents, readPreview, attend, leave, markRead, markUnread, checkOperation, create, fork, submit, steer, withdraw, retry, cancel, respond, respondToElicitation, stop, rename, setYolo, archive, restore, remove, composerReferences, resolveComposerReferences, gitBranches, prepareGit, gitStatus, gitDiff, gitStage, gitUnstage, gitCommit, gitPush, gitLog, gitCommitDetail, gitCommitDiff, watchGit, closeTransport }
+  return { notices: live.notices, authStatuses: live.authStatuses, dismissNotice: live.dismiss, sessions, views, isWorking, applyArchiveState, reconcileArchiveStates, reconcileSessionList, drafts, draftAttachments, draftMentions, draftErrors, preparingDrafts, optimisticInputs, elicitationDrafts, clearWorkerRequest, draftConfiguration, draftYolo, sessionDefaults, sessionDefaultsLoaded, loadSessionDefaults, saveSessionDefaults, coordinatorOptions, markDraftOverride, resetDraftOverrides, configurations, agentConfiguration, releaseAgentConfiguration, agentUsage, cachedAgentUsage, sessionConfiguration, configureSession, switchAgent, state, error, relayDeniedReason, operations, sessionPresence, lastMarkedUnread, refresh, open, releaseHistory, pageHistory, finishPrint, scanHistory, setHistoryAnchor, liveEvents, readPreview, readConversationPreview, readHistoryPart, attend, leave, markRead, markUnread, checkOperation, create, fork, submit, steer, withdraw, retry, cancel, respond, respondToElicitation, stop, rename, setYolo, archive, restore, remove, composerReferences, resolveComposerReferences, gitBranches, prepareGit, gitStatus, gitDiff, gitStage, gitUnstage, gitCommit, gitPush, gitLog, gitCommitDetail, gitCommitDiff, watchGit, closeTransport }
 })

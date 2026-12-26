@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test, { type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
-import type * as acp from "@agentclientprotocol/sdk/unstable"
+import * as acp from "@agentclientprotocol/sdk/unstable"
 import { openInMemoryCatalog } from "@deskfleet/native"
 import type { AgentClient, AgentConnection, AgentProvider } from "../acp/connection.ts"
 import type { AgentConfiguration, AgentConfigurationSelection } from "@deskfleet/protocol/agent-configuration"
@@ -176,14 +176,14 @@ for (const running of [false, true]) test(`startup settles its backlog check bef
   const scanning = new Promise<void>(resolve => { entered = resolve })
   const continueScan = new Promise<void>(resolve => { release = resolve })
   let holdRead = false
-  const read = f.service.journal.read.bind(f.service.journal)
-  t.mock.method(f.service.journal, "read", async (sessionId: string) => {
+  const read = f.service.journal.runtime.bind(f.service.journal)
+  t.mock.method(f.service.journal, "runtime", async (sessionId: string, options?: Parameters<typeof read>[1]) => {
     if (holdRead) {
       holdRead = false
       entered()
       await continueScan
     }
-    return read(sessionId)
+    return read(sessionId, options)
   })
   t.mock.method(runtime, "pump", () => { holdRead = true; return pump.call(runtime) })
   let started = false
@@ -775,4 +775,24 @@ test("unexpected connection loss rejects late live updates and a resumed run pub
   assert.equal(current?.kind === "auth" && current.auth?.label, "New account")
   await disconnected.onAuthStatus?.({ kind: "account", label: "Old generation" })
   assert.deepEqual(f.service.live(f.sessionId), current)
+})
+
+test("startup failures preserve ACP RequestError data.details in run and session errors", async t => {
+  const provider = new ConfigurationProvider()
+  const f = await setup(t, provider)
+  await f.stop()
+  const originalConnect = provider.connect.bind(provider)
+  provider.connect = async (config, client) => {
+    const conn = await originalConnect(config, client)
+    return {
+      ...conn,
+      resume: async () => {
+        throw acp.RequestError.internalError({ details: "mcp-client(HomeAssistant): initial connection or tool synchronization failed" })
+      },
+    }
+  }
+  await assert.rejects(f.resume(), /Internal error/u)
+  const snapshot = await f.read()
+  assert.equal(snapshot.session.error, "Internal error: mcp-client(HomeAssistant): initial connection or tool synchronization failed")
+  assert.equal(snapshot.runs.at(-1)?.error, snapshot.session.error)
 })

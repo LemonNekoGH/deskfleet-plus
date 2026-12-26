@@ -39,6 +39,22 @@ function offerHttpFixture() {
   return { ...f, fetch, bodies }
 }
 
+test("retained viewers request a compact snapshot when the daemon is offline", async () => {
+  const f = fixture()
+  const snapshot = { session: { id: "1" }, compact: true }
+  f.central.session = vi.fn().mockResolvedValue({ snapshot })
+  expect(await f.remote.api.agent.history!.snapshot("1")).toEqual(snapshot)
+  expect(f.central.session).toHaveBeenCalledExactlyOnceWith("team2", "central7", "1", true)
+  expect(f.rpc).not.toHaveBeenCalled()
+})
+
+test("a Session summary hint forwards only the affected ID to the selected registration", async () => {
+  const f = fixture()
+  await f.remote.api.agent.history!.list({ background: true, sessionId: "1" })
+  expect(f.central.sessions).toHaveBeenCalledExactlyOnceWith("team2", "central7", "1")
+  expect(f.rpc).not.toHaveBeenCalled()
+})
+
 test("automatic read acknowledgements and explicit mutations retain their triggers", async () => {
   const f = fixture()
   const failure = () => centralRequestFailure(new TypeError("fetch failed"), { method: "POST", path: "/api/teams/team2/machines/central7/rpc", elapsedMs: 10 })
@@ -301,6 +317,7 @@ test("locality changes update existing signaling objects and keep management sub
   await agent.control!("_deskfleet/agent/configuration", projectChoices)
   expect(f.central.rpc).toHaveBeenCalledWith("team2", "central7", "_deskfleet/agent/configuration", projectChoices)
   f.emit({ type: "catalogChanged", teamId: "team2", machineId: "central7" })
+  await Promise.resolve()
   expect(catalog).toHaveBeenCalledOnce()
 })
 test("passes TURN config to the browser, preserves peers during signaling loss, and closes authorization at 24 hours", async () => {

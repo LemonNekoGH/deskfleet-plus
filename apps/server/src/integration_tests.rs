@@ -278,12 +278,12 @@ async fn postgres_http_permissions_replication_and_signaling() {
             .get("binaryPath")
             .is_none()
     );
-    // Retained Sessions keep their admission and count while the machine is offline.
-    let admission_generation = uuid::Uuid::new_v4().to_string();
+    // Unarchived Sessions occupy capacity until archived; restore reserves a new generation.
+    let mut admission_generation = uuid::Uuid::new_v4().to_string();
     for (seq, archive_state, expected) in [
         ("0", "active", 1),
         ("1", "archiving", 1),
-        ("2", "archived", 1),
+        ("2", "archived", 0),
         ("3", "active", 1),
     ] {
         if seq == "0" {
@@ -297,13 +297,25 @@ async fn postgres_http_permissions_replication_and_signaling() {
                 .status(),
                 StatusCode::OK
             );
+        } else if seq == "3" {
+            admission_generation = uuid::Uuid::new_v4().to_string();
+            assert_eq!(
+                call!(
+                    post,
+                    "/api/daemon/session-admissions",
+                    machine_token,
+                    &json!({"operationId":admission_generation,"kind":"restore","sessionId":"1"})
+                )
+                .status(),
+                StatusCode::OK
+            );
         }
         let response = call!(
             post,
             "/api/daemon/history",
             machine_token,
             &json!({
-                "sessionId":"1", "snapshot":{"session":{"id":"1", "lastEventSeq":seq, "archiveState":archive_state}, "runs":[]}, "events":[]
+                "sessionId":"1", "snapshot":{"session":{"id":"1", "lastEventSeq":seq, "archiveState":archive_state, "admissionGeneration":admission_generation}, "runs":[]}, "events":[]
             })
         );
         assert_eq!(response.status(), StatusCode::OK);
@@ -318,6 +330,17 @@ async fn postgres_http_permissions_replication_and_signaling() {
                 .status(),
                 StatusCode::OK
             );
+        } else if seq == "2" {
+            assert_eq!(
+                call!(
+                    post,
+                    "/api/daemon/session-admissions/release",
+                    machine_token,
+                    &json!({"generation":admission_generation,"sessionId":"1"})
+                )
+                .status(),
+                StatusCode::OK
+            );
         }
         let usage: Value = test::read_body_json(call!(get, &usage_path, token, &json!({}))).await;
         assert_eq!(usage["activeSessionCount"], expected);
@@ -325,13 +348,19 @@ async fn postgres_http_permissions_replication_and_signaling() {
     let create = json!({"teamId":team_id,"machineId":machine_id,"purpose":"agent"});
     let batch = json!([
         {"sessionId":"missing", "snapshotSeq":"0", "events":[]},
-        {"sessionId":"1", "snapshotSeq":"3", "events":[]}
+        {"sessionId":"1", "snapshotSeq":"3", "events":[]},
+        {"sessionId":"1", "baseSeq":"4", "snapshot":{"session":{"id":"1","lastEventSeq":"4"},"runs":[],"turns":[]},"events":[]}
     ]);
     let response = call!(post, "/api/daemon/history/batch", machine_token, &batch);
     assert_eq!(response.status(), StatusCode::OK);
     let results: Value = test::read_body_json(response).await;
     assert!(results[0]["error"].is_string());
     assert_eq!(results[1], json!({"sessionId":"1","lastEventSeq":"0"}));
+    assert_eq!(results[2]["code"], "history_base_missing");
+    let response = call!(post, "/api/daemon/history", machine_token, &batch[2]);
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let result: Value = test::read_body_json(response).await;
+    assert_eq!(result["error"]["code"], "history_base_missing");
     assert_eq!(
         call!(post, "/api/peers", token, &create).status(),
         StatusCode::SERVICE_UNAVAILABLE

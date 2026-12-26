@@ -19,8 +19,8 @@ fork, and archive semantics; [backend scope](backend.md) tracks delivery.
   Super Agent draws from this allowance using the operator's cloud model credential.
   Agents on enrolled Machines continue to use the Machine's configured providers.
   Stripe may apply native invoice credits from subscription proration.
-- Offer Free, Go, Pro, and Enterprise on the hosted service. Go and Pro differ
-  in monthly TURN allowance and can have distinct monthly credit allowances.
+- Offer Free, Solo, Go, Pro, and Enterprise on the hosted service. Solo, Go, and Pro differ
+  in Team member limits, monthly TURN allowance, and Team TURN server access, and can have distinct monthly credit allowances.
   They are sold as monthly or yearly Stripe subscriptions. A Site Admin grants
   Enterprise. Plans & Usage can show a configurable Contact us mailbox
   (`DESKFLEET_ENTERPRISE_CONTACT_EMAIL`) when operators want inbound sales mail.
@@ -83,8 +83,8 @@ unlimited credits. See [Super Agent setup](../../apps/super-agent/README.md).
 ## Plan matrix
 
 PostgreSQL stores a site-wide quota row for each plan in `cp_plan_limits`.
-Migration 40 seeds the following defaults. Site administrators can change the
-four hosted plans in **Site administration → Plan quotas**. Changing a quota requires
+Migration 40 seeds the initial defaults and migration 49 adds Solo. Site administrators can change the
+five hosted plans in **Site administration → Plan quotas**. Changing a quota requires
 recent authentication and records an audit event. Team billing returns the
 current limits and the hosted plan catalog for comparison. The next admission
 reads the new limits, including for existing subscribers. Changing an allowance
@@ -94,21 +94,22 @@ Numeric limits use nonnegative integers. Zero blocks new consumption and
 `null` means unlimited. TURN traffic is measured in bytes. Self-hosted
 installations retain unrestricted product quotas.
 
-| Allowance | Free | Go | Pro | Enterprise | Self-hosted |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Non-deleted Agent Sessions per Team | 3 | Unlimited | Unlimited | Unlimited | Unlimited |
-| Consumed turns per Agent Session, including inherited usage | 30 | Unlimited | Unlimited | Unlimited | Unlimited |
-| Joined Team members, including administrators | 3 | Unlimited | Unlimited | Unlimited | Unlimited |
-| TURN relay allowance | Unavailable | 2 GiB/month | 20 GiB/month | Unlimited | Unlimited on operator-configured TURN |
-| Monthly credits | 0 | 0 | 0 | 0 | Unlimited with operator model credentials |
-| Team's own TURN server | Unavailable | Unavailable | Available | Available | Available |
-| Assignment | Default | Paid subscription | Paid subscription | Site Admin only | Deployment configuration |
+| Allowance | Free | Solo | Go | Pro | Enterprise | Self-hosted |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Unarchived Agent Sessions per Team | 3 | Unlimited | Unlimited | Unlimited | Unlimited | Unlimited |
+| Consumed turns per Agent Session, including inherited usage | 30 | Unlimited | Unlimited | Unlimited | Unlimited | Unlimited |
+| Joined Team members, including administrators | 3 | 1 | Unlimited | Unlimited | Unlimited | Unlimited |
+| TURN relay allowance | Unavailable | 1 GiB/month | 2 GiB/month | 20 GiB/month | Unlimited | Unlimited on operator-configured TURN |
+| Monthly credits | 0 | 0 | 0 | 0 | 0 | Unlimited with operator model credentials |
+| Team's own TURN server | Unavailable | Unavailable | Unavailable | Available | Available | Available |
+| Assignment | Default | Paid subscription | Paid subscription | Paid subscription | Site Admin only | Deployment configuration |
 
-One GiB is 1,073,741,824 bytes. The default Go allowance is 2,147,483,648 bytes and Pro allows
+One GiB is 1,073,741,824 bytes. The default Solo allowance is 1,073,741,824 bytes, Go is 2,147,483,648 bytes, and Pro allows
 21,474,836,480 bytes per monthly usage period. Compare integer bytes; round only
-for display. Checkout sells monthly and yearly recurring Prices for Go and Pro.
+for display. Checkout sells monthly and yearly recurring Prices for Solo, Go, and Pro.
+Teams whose current member count exceeds the selected plan's `maxMembers` cap cannot start Checkout for that plan until they reduce their membership.
 TURN usage periods remain calendar months anchored to the subscription even when
-the Stripe billing interval is yearly. Prices and currency come from the four
+the Stripe billing interval is yearly. Prices and currency come from the six
 configured Stripe Prices. Eligible Teams (those with no prior subscription or trial)
 can pay immediately or start a free trial (configurable in **Site administration →
 Plan quotas**, default 7 days, `0` disables trials). The trial requires a payment
@@ -308,7 +309,7 @@ A replacement subscription adopts its own anchor.
   unverified checkout or renewal cannot extend coverage.
 - Accepted work and issued relay access retain the lifetimes specified below.
   This continuation is not a billing grace period.
-- One Stripe Portal configuration offers Go and Pro as separate Products, each
+- One Stripe Portal configuration offers Solo, Go, and Pro as separate Products, each
   with monthly and yearly Prices. Plan and interval changes apply immediately
   with Stripe's native proration and an immediate invoice. DeskFleet applies the
   selected plan only after verifying its paid invoice, including a zero-total
@@ -321,12 +322,13 @@ A replacement subscription adopts its own anchor.
 **Over-limit fallback:** preserve existing members, Sessions, files, and
 history after a smaller allowance takes effect. Block growth while the relevant
 count is at or above its limit, and apply the new per-Session turn limit to subsequent starts.
-Allow reading, archiving, restoring, Session deletion, member removal, and billing
-recovery. Do not remove members or archive Sessions automatically.
+Allow reading, archiving, Session deletion, member removal, and billing
+recovery; restoring an archived Session requires available unarchived capacity.
+Do not remove members or archive Sessions automatically.
 
 ### Manual plan grants
 
-Only a current Site Admin can grant or revoke Free, Go, Pro, or Enterprise for a hosted Team, with an optional expiry and a required internal reason.
+Only a current Site Admin can grant or revoke Free, Solo, Go, Pro, or Enterprise for a hosted Team, with an optional expiry and a required internal reason.
 Enterprise uses the allowances configured for that plan. A Site Admin grants it directly. When
 `DESKFLEET_ENTERPRISE_CONTACT_EMAIL` is set, Plans & Usage shows a Contact us
 mailto action for Teams that are not already on Enterprise; when unset, that
@@ -354,28 +356,32 @@ second seat for an existing member.
 
 ### Active Sessions
 
-The active Session count includes every non-deleted Agent Session across enrolled
-Team Machines, independently of archive state, provider execution, or connected
-clients. Archived and idle Sessions and offline Machines still count. Deleted
-Sessions and Sessions on removed Machines do not count. TerminalSessions are not
-Agent Sessions.
+The active Session count includes every unarchived, non-deleted Agent Session
+across enrolled Team Machines, independently of provider execution or connected
+clients. Idle Sessions and offline Machines still count. Archived Sessions,
+deleted Sessions, and Sessions on removed Machines do not count.
+TerminalSessions are not Agent Sessions.
 
-Create and fork require capacity. Archive retains the Session's capacity, and
-restore does not consume another slot. An `archiving` or retained
-`provision_failed` Session still occupies capacity. Deletion releases capacity
-after the daemon durably removes the Session and synchronizes that removal.
-Archive and restore preserve consumed-turn history.
+Create, fork, and restore require capacity. Archive and deletion release
+capacity after the daemon durably commits the transition and synchronizes that
+release. An `archiving` or retained `provision_failed` Session still occupies
+capacity until archived or deleted. Restoring an archived Session reserves a
+new admission generation and fails with `active_session_limit` when the Team is
+at or above its limit, prompting the user to archive another Session or upgrade
+their plan. Archive and restore preserve consumed-turn history, and archived
+Sessions remain readable and searchable.
 
-Central PostgreSQL owns atomic Team capacity admission. Every Session creation
-entry point, including scheduled creation, uses that admission. Capacity counts
-retained non-deleted Sessions plus live admissions not yet represented by
-synchronized history, without counting a Session twice. This also includes
-archived Sessions whose admissions were released under the previous archive
-policy. Admissions bind Machine, operation, and target and are idempotent.
-Unknown outcomes retain capacity until the daemon confirms the outcome; timeout
-alone cannot release a possibly committed Session. Release acknowledgements must
-not apply to a later lifecycle generation. Deletion releases the admission and
-removes the Session from the complete catalog inventory.
+Central PostgreSQL owns atomic Team capacity admission. Every Session creation,
+fork, and restore entry point, including scheduled creation, uses that
+admission. Capacity counts retained unarchived Sessions (excluding generations
+whose release was already recorded) plus live admissions not yet represented by
+synchronized history, without counting a Session twice. Admissions bind
+Machine, operation, and target and are idempotent. Unknown outcomes retain
+capacity until the daemon confirms the outcome; timeout alone cannot release a
+possibly committed Session. Release acknowledgements must not apply to a later
+lifecycle generation. Archiving releases the admission while retaining readable
+and searchable history; deletion releases the admission and removes the Session
+from the complete catalog inventory.
 
 ### Per-Session turns and fork inheritance
 
@@ -601,7 +607,7 @@ names remain implementation details. Separate microservices are not required.
 
 ## Deployment and release choices
 
-The implementation uses monthly/yearly Go and Pro Prices under two Stripe
+The implementation uses monthly/yearly Solo, Go, and Pro Prices under three Stripe
 Products and one Portal configuration. Plan and interval changes use immediate
 proration and verified paid invoices; cancellation takes effect at period end.
 It retains UTC month-end clamping, resource-preserving Free fallback, durable

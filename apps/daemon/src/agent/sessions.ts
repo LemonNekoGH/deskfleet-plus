@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto"
 import type { AgentActor, AgentCommand, AgentEvent, AgentMethod, AgentPreview, AgentSnapshot } from "@deskfleet/protocol/agent"
-import { isSnapshotReference } from "@deskfleet/protocol/agent-command-results"
+import { isSnapshotReference, returnsSessionUpdate } from "@deskfleet/protocol/agent-command-results"
 import { validateAgentConfigurationSelection, type AgentConfigurationSelection } from "@deskfleet/protocol/agent-configuration"
 import { auditedElicitationResponse } from "@deskfleet/protocol/agent-elicitation"
 import type { AgentLiveUpdate } from "@deskfleet/protocol/agent-live"
@@ -250,11 +250,9 @@ export class AgentSessions {
   /** Resumes active Sessions queued with a system auto-continue backlog input before a previous exit. */
   resumeSystemBacklogs(): Promise<void> {
     return this.#track((async () => {
-      for (const session of await this.journal.list()) {
-        if (this.#closed || session.archiveState !== "active" || session.lifecycle !== "ready" || session.turnLimitReason) continue
+      for (const session of await this.journal.systemBacklogs()) {
+        if (this.#closed || session.turnLimitReason) continue
         if (session.providerSessionId && !session.capabilities?.resume) continue
-        const snapshot = await this.journal.read(session.id)
-        if (!snapshot.inputs.some(input => input.state === "pending" && !input.error && input.author.kind === "system")) continue
         const runtime = this.#runtime(session.id)
         if (runtime.running) runtime.resumeBacklog()
         else await runtime.start().catch(error => console.error(`Could not auto-continue Session ${session.id}`, error))
@@ -413,15 +411,19 @@ export class AgentSessions {
     }
     if (method === "_deskfleet/composer/references" || method === "_deskfleet/composer/resolve") return this.#composer(method, params, actor)
     if (method === "_deskfleet/session/list") return this.journal.list()
-    if (method === "_deskfleet/session/subscribe") return this.journal.read(recordId(params.sessionId, "Session ID"))
+    if (method === "_deskfleet/session/subscribe") {
+      const id = recordId(params.sessionId, "Session ID")
+      return params.compact === true ? this.journal.viewerSnapshot(id) : this.journal.read(id)
+    }
     if (method === "_deskfleet/session/verify-history") return this.#track(verifySessionHistory(this.journal, params, this.#closing.signal))
     if (method === "_deskfleet/session/history") {
       const sessionId = recordId(params.sessionId, "Session ID")
       const cursor = requiredString(params.afterSeq, "history cursor")
       if (!/^[0-9]+$/u.test(cursor)) throw new Error("Invalid history cursor")
       if (params.limit !== undefined && (!Number.isSafeInteger(params.limit) || Number(params.limit) <= 0)) throw new Error("Invalid history page size")
+      const bytes = typeof params.pageBytes === "number" ? params.pageBytes : undefined
       return this.journal.history(sessionId, cursor, params.limit as number | undefined,
-        typeof params.pageBytes === "number" ? params.pageBytes : undefined)
+        params.contentPage !== undefined ? Math.min(bytes ?? 256 * 1024, 256 * 1024) : bytes, params.tail === true)
     }
     if (method === "_deskfleet/command/get") {
       return this.journal.command(requiredString(params.operationId, "operation ID"))
@@ -619,7 +621,7 @@ export class AgentSessions {
     const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined
     const elicitationId = typeof params.elicitationId === "string" ? params.elicitationId : undefined
     const request = sessionId && elicitationId
-      ? await this.journal.read(sessionId)
+      ? await this.journal.runtime(sessionId, { elicitationId })
         .then(snapshot => snapshot.elicitations.find(entry => entry.id === elicitationId)?.request)
         // An unreadable Session must not downgrade into fingerprinting a secret.
         .catch(() => undefined)
@@ -721,7 +723,12 @@ export class AgentSessions {
       })
       throw new Error("Operation ID was reused with different parameters or identity")
     }
-    if (existing.status === "completed") return isSnapshotReference(existing.result) ? this.journal.read(existing.result.sessionId) : existing.result
+    if (existing.status === "completed") {
+      if (!isSnapshotReference(existing.result)) return existing.result
+      return returnsSessionUpdate(method)
+        ? { session: await this.journal.session(existing.result.sessionId) }
+        : this.journal.read(existing.result.sessionId)
+    }
     if (existing.sessionId && (method === "_deskfleet/session/create"
       || method === "_deskfleet/session/fork" && existing.sessionId !== existing.params.sessionId)) return this.journal.read(existing.sessionId)
     if ((method === "_deskfleet/session/archive" || method === "_deskfleet/session/restore") && existing.status === "accepted" && existing.sessionId) return this.#transitions.transition(existing)

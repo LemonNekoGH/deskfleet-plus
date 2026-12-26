@@ -9,7 +9,7 @@ import { useSessionLabel } from "../../composables/useSessionLabel.ts"
 import { useSidebarFilter } from "../../composables/useSidebarFilter.ts"
 import { pinnedSessionOrderGroup, useSidebarOrder } from "../../composables/useSidebarOrder.ts"
 import { useWorkspaceAgentSummary } from "../../composables/useWorkspaceAgentSummary.ts"
-import { sessionIsUnread } from "../../services/agent-conversation.ts"
+import { sessionUnreadKind, type SessionUnreadKind } from "../../services/agent-conversation.ts"
 import { usePinnedSessionsStore, type PinnedSessionItem } from "../../stores/pinned-sessions.ts"
 import SessionContextMenu from "../session/SessionContextMenu.vue"
 import SessionHoverTooltip from "./SessionHoverTooltip.vue"
@@ -45,8 +45,11 @@ function pinWorking(item: PinnedSessionItem) {
   if (!item.online) return false
   return item.archiveState === "archiving" ? "archiving" : item.working
 }
-function pinUnread(item: PinnedSessionItem) {
-  return sessionIsUnread(item) && !saSummary.isDelegatedWorkerSuperseded(item.machineId, item.sessionId, item.lastCompletedSeq)
+function pinUnread(item: PinnedSessionItem): SessionUnreadKind | false {
+  const kind = sessionUnreadKind(item)
+  if (!kind) return false
+  if (kind === "manual") return kind
+  return saSummary.isDelegatedWorkerSuperseded(item.machineId, item.sessionId, item.lastCompletedSeq) ? false : kind
 }
 
 function active(machineId: string, sessionId: string): boolean {
@@ -69,7 +72,7 @@ function open(machineId: string, sessionId: string): void {
     <div class="sidebar-sticky-fade sidebar-sticky-fade-pinned" aria-hidden="true" />
     <ul class="m-0 flex list-none flex-col gap-1 p-0">
       <SidebarReorderRow v-for="item in orderedPins" :key="item.id" v-slot="{ source }" as="li" :group="pinnedSessionOrderGroup" :id="item.id" :items="orderedPins" class="sidebar-pinned-row" :data-pinned-machine="item.machineId" :data-pinned-session="item.sessionId" :data-sidebar-session="item.sessionId" :data-sidebar-session-active="active(item.machineId, item.sessionId) ? 'true' : undefined">
-        <SessionContextMenu :machine-id="item.machineId" :session-id="item.sessionId" :title="item.title" :context="item.context" :archive-state="item.archiveState" :disabled="!item.online || !item.loaded">
+        <SessionContextMenu :machine-id="item.machineId" :machine-name="item.machineName" :session-id="item.sessionId" :title="item.title" :context="item.context" :archive-state="item.archiveState" :online="item.online" :disabled="!item.online || !item.loaded" :peek-open="() => open(item.machineId, item.sessionId)">
           <SessionHoverTooltip :machine-id="item.machineId" :session-id="item.sessionId" :title="pinLabel(item)" :machine-name="item.machineName" :online="item.online" :context="item.context">
             <button
               v-bind="source"
@@ -83,7 +86,7 @@ function open(machineId: string, sessionId: string): void {
               <span class="min-w-0 flex-1 truncate">{{ pinLabel(item) }}</span>
               <SessionPullRequestIndicators :machine-id="item.machineId" :session-id="item.sessionId" />
               <SessionWorkingIndicator v-if="pinWorking(item)" :state="pinWorking(item)" />
-              <SessionUnreadIndicator v-else-if="pinUnread(item)" />
+              <SessionUnreadIndicator v-else-if="pinUnread(item)" :kind="pinUnread(item) || 'completed'" />
               <span v-if="!item.online" class="inline-flex shrink-0 items-center text-ui-warning" :title="t('machine.offline')">
                 <Unplug :size="14" :stroke-width="1.75" aria-hidden="true" />
                 <span class="sr-only">{{ t('machine.offline') }}</span>

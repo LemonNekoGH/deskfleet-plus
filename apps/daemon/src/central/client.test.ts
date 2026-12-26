@@ -11,6 +11,7 @@ import { setImmediate } from "node:timers/promises"
 import { openCatalog, openInMemoryCatalog } from "@deskfleet/native"
 import { startDaemon } from "../daemon.ts"
 import { DaemonClient } from "../control/client.ts"
+import { SessionLimitReachedError } from "../agent/quotas.ts"
 import { CentralClient } from "./client.ts"
 import type { MachineOperations } from "../machine/operations.ts"
 import type { ControlPeers } from "../control/server.ts"
@@ -163,6 +164,7 @@ test("read and signaling RPCs do not republish catalogs; resource events still s
       journal: {
         id: journalIds(),
         identity: { originId: "origin", machineId: "local" },
+        native: { agentSyncIndex: async () => "[]" },
         list: async () => hasSession ? [snapshot().session] : [], read: async () => snapshot(),
         historyCaptures: async () => [{ snapshot: snapshot(), commands: [], revision: "-1", events: [{ sessionId: "session", seq: "1" }] }],
         history: async () => [{ sessionId: "session", seq: "1" }],
@@ -508,18 +510,37 @@ function linkOperations(): MachineOperations {
   } as unknown as MachineOperations
 }
 
-async function linkClient(context: import("node:test").TestContext, directory: string) {
+async function linkClient(context: import("node:test").TestContext, directory: string, operations = linkOperations()) {
   await writeFile(join(directory, "central.json"), JSON.stringify({
     serverUrl: "http://127.0.0.1:8080", serverId: "server", teamId: "team", machineId: "machine", token: "secret",
   }))
   context.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] })
   context.mock.method(globalThis, "fetch", async () => Response.json({ lastEventSeq: "1" }))
   const { sockets } = silentSockets(context)
-  const central = new CentralClient(directory, linkOperations(), {} as ControlPeers)
+  const central = new CentralClient(directory, operations, {} as ControlPeers)
   context.after(() => central.close())
   await central.init()
   return { central, sockets }
 }
+
+test("workspace RPCs return the durable inventory lower bound for each successful write", async context => {
+  const directory = await mkdtemp(join(tmpdir(), "df-catalog-receipts-"))
+  context.after(() => rm(directory, { recursive: true, force: true }))
+  const operations = linkOperations()
+  context.mock.method(operations, "handle", async (method: string) => method === "workspaceDelete" ? null : { id: "20" })
+  const { sockets } = await linkClient(context, directory, operations)
+  const socket = sockets[0]!
+  socket.receive({ type: "ready", serverId: "server", machineId: "machine", teamId: "team" })
+  for (const method of ["workspaceCreate", "workspaceUpdate", "workspaceDelete"]) {
+    socket.receive({ type: "request", id: method, method, params: {} })
+  }
+  await setImmediate()
+  assert.deepEqual(socket.sent, [
+    { type: "response", id: "workspaceCreate", result: { id: "20", inventoryRevision: "1" } },
+    { type: "response", id: "workspaceUpdate", result: { id: "20", inventoryRevision: "2" } },
+    { type: "response", id: "workspaceDelete", result: { inventoryRevision: "3" } },
+  ])
+})
 
 test("remote MCP allows the full server budget plus network latency and never retries a timed-out write", async context => {
   const directory = await mkdtemp(join(tmpdir(), "df-remote-mcp-timeout-"))
@@ -738,4 +759,29 @@ test("closing the daemon cancels a quota retry before another request is sent", 
   await central.close()
   await rejection
   assert.equal(requests, 1)
+})
+
+test("RPC responses preserve active_session_limit errors for central clients", async context => {
+  const directory = await mkdtemp(join(tmpdir(), "df-rpc-limit-"))
+  const { sockets } = silentSockets(context)
+  context.mock.method(globalThis, "fetch", async () => Response.json({ lastEventSeq: "0" }))
+  await writeFile(join(directory, "central.json"), JSON.stringify({
+    serverUrl: "http://127.0.0.1:8080", serverId: "server", teamId: "team", machineId: "machine", token: "secret",
+  }))
+  const operations = {
+    ...linkOperations(),
+    handle: async () => { throw new SessionLimitReachedError() },
+  } as unknown as MachineOperations
+  const central = new CentralClient(directory, operations, {} as ControlPeers)
+  context.after(async () => { await central.close(); await rm(directory, { recursive: true, force: true }) })
+  await central.init()
+  const socket = sockets[0]!
+  socket.receive({ type: "ready", serverId: "server", machineId: "machine", teamId: "team" })
+  socket.receive({ type: "request", id: "restore-1", method: "_deskfleet/session/restore", params: { sessionId: "1", operationId: "op-1" } })
+  for (let index = 0; index < 10; index++) await setImmediate()
+  assert.deepEqual(socket.sent.find(message => (message as { id?: string }).id === "restore-1"), {
+    type: "response",
+    id: "restore-1",
+    error: { code: "active_session_limit", message: "Team Session allowance reached" },
+  })
 })

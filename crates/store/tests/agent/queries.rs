@@ -145,6 +145,13 @@ async fn command_revision_tracks_receipt_only_changes_and_survives_restart() {
     local.close().await.unwrap();
     let local = LocalCatalog::open(&file.0, "revisions").await.unwrap();
     let (commands, completed) = local.agent_commands_since(id, accepted).await.unwrap();
+    let index = local.agent_sync_index(&[]).await.unwrap();
+    assert_eq!(index.len(), 2);
+    let index = local.agent_sync_index(&[id]).await.unwrap();
+    assert_eq!(index.len(), 1);
+    assert_eq!(index[0]["commandRevision"], completed.to_string());
+    assert_eq!(index[0]["session"]["id"], id.to_string());
+    assert!(index[0].get("inputs").is_none());
     assert_eq!(commands, vec![receipt]);
     assert!(completed > accepted);
     assert_eq!(
@@ -225,6 +232,145 @@ async fn snapshot_pages_and_recovery_filter_keep_session_boundaries() {
 }
 
 #[tokio::test]
+async fn metadata_capture_skips_only_details_covered_by_the_receivers_ack() {
+    use deskfleet_store::HistoryCursor;
+    let local = LocalCatalog::open_in_memory("metadata-capture")
+        .await
+        .unwrap();
+    let session = create(&local).await.session;
+    let submitted = command(&local, Some(session.id)).await;
+    let input = input(&local, &submitted, 2).await;
+    let mut submit = transaction(&session);
+    submit.inputs.push(input.clone());
+    submit.command = Some(submitted);
+    submit.events = vec![
+        event(session.id, EventKind::Session, &session),
+        event(session.id, EventKind::Input, &input),
+    ];
+    let mut current = local.agent_commit(submit).await.unwrap().session.unwrap();
+    let mut rename = transaction(&current);
+    current.title = "After acknowledgement".into();
+    rename.session = Some(current.clone());
+    rename
+        .events
+        .push(event(current.id, EventKind::Session, &current));
+    local.agent_commit(rename).await.unwrap();
+    for (after, snapshot) in [(1, None), (2, None), (1, Some(2)), (2, Some(1))] {
+        let cursor = HistoryCursor {
+            after_seq: after.into(),
+            after_revision: (-1).into(),
+            snapshot_seq: snapshot.map(Into::into),
+        };
+        let capture = local
+            .agent_history_captures([(session.id, cursor)].into())
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(capture.snapshot.session.title, current.title);
+        assert_eq!(capture.events[0].seq.as_i64(), after + 1);
+        if snapshot.unwrap_or(after) == 1 {
+            assert!(capture.base_seq.is_none());
+            assert_eq!(capture.snapshot.inputs, std::slice::from_ref(&input));
+        } else {
+            assert_eq!(capture.base_seq.unwrap().as_i64(), 2);
+            assert!(capture.snapshot.inputs.is_empty());
+        }
+    }
+    local.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn history_capture_bounds_json_before_serialization_and_freezes_receipt_revision() {
+    use deskfleet_store::HistoryCursor;
+    let local = LocalCatalog::open_in_memory("history-bounds")
+        .await
+        .unwrap();
+    let session = create(&local).await.session;
+    let id = session.id;
+    let (_, start) = local.agent_commands_since(id, -1).await.unwrap();
+    let large = "界".repeat(750_000);
+    let mut receipts = Vec::new();
+    for index in 0..203 {
+        let mut row = command(&local, Some(id)).await;
+        if index == 1 {
+            row.params.insert("text".into(), large.clone().into());
+        }
+        receipts.push(row.id);
+        local
+            .agent_commit(AgentCommit {
+                command: Some(row),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    let mut changes = transaction(&session);
+    changes.events = ["a", large.as_str(), "b"]
+        .into_iter()
+        .map(|text| event(id, EventKind::Acp, json!({"text": text})))
+        .collect();
+    local.agent_commit(changes).await.unwrap();
+    let first = local
+        .agent_history_captures(
+            [(
+                id,
+                HistoryCursor {
+                    after_seq: 0.into(),
+                    after_revision: start.into(),
+                    snapshot_seq: None,
+                },
+            )]
+            .into(),
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(first.events.len(), 1);
+    assert_eq!(first.commands.len(), 1);
+    assert!(serde_json::to_vec(&first).unwrap().len() < 32_768);
+    for after in [1i64, 2] {
+        let events = local
+            .agent_history_pages([(id, after.into())].into())
+            .await
+            .unwrap();
+        assert_eq!(events[&id].len(), 1);
+        assert_eq!(events[&id][0].seq.as_i64(), after + 1);
+    }
+    let newer = command(&local, Some(id)).await;
+    local
+        .agent_commit(AgentCommit {
+            command: Some(newer.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut ids = vec![first.commands[0].id];
+    let mut cursor = first.next_receipt;
+    for expected in [1, 200, 1] {
+        let page = local
+            .agent_history_receipts(id, cursor.take().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(page.commands.len(), expected);
+        ids.extend(page.commands.into_iter().map(|row| row.id));
+        cursor = page.next_receipt;
+    }
+    assert!(cursor.is_none());
+    assert_eq!(ids, receipts);
+    assert_eq!(
+        local
+            .agent_commands_since(id, first.revision.as_i64())
+            .await
+            .unwrap()
+            .0,
+        vec![newer]
+    );
+    local.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn history_capture_pages_keep_independent_session_and_receipt_cursors() {
     use deskfleet_store::HistoryCursor;
     let local = LocalCatalog::open_in_memory("history-capture")
@@ -246,6 +392,7 @@ async fn history_capture_pages_keep_independent_session_and_receipt_cursors() {
             HistoryCursor {
                 after_seq: after.into(),
                 after_revision: after_revision.into(),
+                snapshot_seq: None,
             },
         );
         sessions.push((session.id, after_revision));

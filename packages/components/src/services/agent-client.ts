@@ -72,7 +72,9 @@ export class AgentClient {
     await connection
     if (this.#transport.ready !== connection) throw new Error("Agent connection closed")
     const session = this.#transport.current!
-    const request = method === "_deskfleet/session/subscribe" && session.historyRanges && object(params) ? { compact: true, ...params } : params
+    const request = !session.historyRanges || !object(params) ? params
+      : method === "_deskfleet/session/subscribe" ? { compact: true, ...params }
+      : method === "_deskfleet/session/history" ? { contentPage: 0, ...params } : params
     const compress = (method === "_deskfleet/session/history" || method === "_deskfleet/session/subscribe" && session.historyRestore)
       && object(request) && typeof DecompressionStream !== "undefined"
     const result = await new Promise<unknown>((resolve, reject) => {
@@ -184,7 +186,13 @@ export class AgentClient {
     if (!pending) return
     this.#pending.delete(value.id)
     clearTimeout(pending.timeout)
-    if (object(value.error)) pending.reject(new Error(typeof value.error.message === "string" ? value.error.message : "Agent operation failed"))
+    if (object(value.error)) {
+      const error = new Error(typeof value.error.message === "string" ? value.error.message : "Agent operation failed")
+      if (object(value.error.data) && typeof value.error.data.code === "string") {
+        Object.assign(error, { code: value.error.data.code })
+      }
+      pending.reject(error)
+    }
     else if ("result" in value) pending.resolve(value.result)
     else pending.reject(new Error("Invalid agent response"))
   }

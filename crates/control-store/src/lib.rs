@@ -51,6 +51,7 @@ pub use super_agent::{
     SuperAgentSessionSummary, TeamSuperAgentConfig, TeamSuperAgentConfigUpdate,
 };
 pub use team_turn::TeamTurnServer;
+pub use teams::AcceptInviteResult;
 pub use turn_usage::{TurnUsage, TurnUsageSide};
 
 use chrono::{SecondsFormat, Utc};
@@ -75,6 +76,8 @@ pub enum Error {
     Invalid(&'static str),
     #[error("{0}")]
     Conflict(&'static str),
+    #[error("history snapshot is missing")]
+    HistoryBaseMissing,
     #[error("{0}")]
     Limited(&'static str),
     #[error("stored record is invalid")]

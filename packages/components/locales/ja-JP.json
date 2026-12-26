@@ -475,6 +475,11 @@
     "metering_unavailable": {
       "title": "リレー接続は一時的に利用できません",
       "description": "リレー通信量を確認できませんでした。後でもう一度試すか、直接接続に対応したネットワークをご利用ください。"
+    },
+    "active_session_limit": {
+      "title": "アクティブなセッションの上限に達しました",
+      "description": "現在のチームプランの未アーカイブセッション上限に達しました。別のセッションをアーカイブするか、プランをアップグレードしてください。",
+      "mobileDescription": "現在のチームプランの未アーカイブセッション上限に達しました。別のセッションをアーカイブしてから続行してください。"
     }
   },
   "pullRequest": {
@@ -546,12 +551,49 @@
   "permissionsSettings": {
     "title": "権限",
     "description": "このコンピューターで DeskFleet に必要な権限を確認します。いつでも権限を変更し、状態を再確認できます。",
+    "mobileDescription": "このデバイスで DeskFleet に必要な権限を確認します。いつでも権限を変更し、状態を再確認できます。",
     "unavailable": "権限はデスクトップアプリで設定できます。",
     "noPermissions": "現在の構成では、追加のシステム権限は必要ありません。",
     "refresh": "権限を確認",
     "refreshing": "権限を確認中…",
     "restart": "この権限を変更した後は、DeskFleet を完全に終了して再起動し、ローカルエージェントに新しい権限を反映してください。",
-    "waylandShared": "画面共有とマウス・キーボード操作は、同じデスクトップ認証を使用します。"
+    "waylandShared": "画面共有とマウス・キーボード操作は、同じデスクトップ認証を使用します。",
+    "device": {
+      "notifications": {
+        "title": "通知",
+        "description": "エージェントがタスクを完了したときや入力が必要なときに、DeskFleet からのデスクトップ通知を許可します。",
+        "mobileDescription": "タスク通知の受信や、ポート転送など動作中のバックグラウンドサービスの通知表示を許可します。"
+      },
+      "microphone": {
+        "title": "マイク",
+        "description": "音声入力のために DeskFleet によるマイクへのアクセスを許可します。",
+        "mobileDescription": "音声入力やオーディオ連動機能のために、DeskFleet によるマイクへのアクセスを許可します。"
+      },
+      "speechRecognition": {
+        "title": "音声認識",
+        "description": "口述したメッセージを文字起こしするために、システムの音声認識の使用を許可します。"
+      },
+      "localNetwork": {
+        "title": "ローカルネットワーク",
+        "description": "ターミナル、Agent セッション、ファイル、リモートデスクトップのために、ローカルネットワーク上のマシンへ直接接続することを許可します。"
+      },
+      "screenCapture": {
+        "title": "画面収録とシステムオーディオ録音",
+        "description": "オーディオ連動アウトラインのシステム音声取得や、リモートデスクトップ有効時の画面共有のために許可します。"
+      },
+      "status": {
+        "checking": "権限を確認中…",
+        "default": "まだ権限がリクエストされていません",
+        "granted": "権限が許可されています",
+        "denied": "システム設定で権限が拒否されています",
+        "requesting": "システムの許可を待っています…",
+        "attempted": "リクエストを送信しました。システム設定で権限が有効になっているか確認してください。",
+        "unavailable": "現在この権限を確認またはリクエストできません。",
+        "not-required": "追加の権限は不要です",
+        "unsupported": "このデバイスでは利用できません",
+        "error": "権限を確認できませんでした"
+      }
+    }
   },
   "auvPermissions": {
     "description": "AI エージェントが AUV を使ってスクリーンショットを撮影し、マウスとキーボードを操作できるようにします。",
@@ -2232,6 +2274,7 @@
     "copyFailed": "メッセージをコピーできませんでした。もう一度お試しください。",
     "working": "作業中",
     "unread": "未読の結果",
+    "markedUnread": "未読としてマーク済み",
     "markUnread": "未読にする",
     "workingFor": "{duration} 作業中",
     "worked": "作業完了",
@@ -2244,6 +2287,13 @@
       "other": "{n} 個のツールを使用 | {n} 個のツールを使用"
     },
     "openInNewWindow": "新しいウィンドウで開く",
+    "peek": {
+      "openSession": "セッションを開く",
+      "loading": "プレビューを読み込み中…",
+      "empty": "このセッションにはまだメッセージがありません。",
+      "offline": "マシンがオフラインのためプレビューできません。",
+      "recentNotice": "最近のメッセージを表示中"
+    },
     "pin": "セッションをピン留め",
     "unpin": "セッションのピン留めを解除",
     "sessionActions": "セッションの操作",
@@ -2466,7 +2516,7 @@
     "turnRemoveTitle": "独自の TURN サーバーを削除しますか？",
     "turnRemoveDescription": "URL と共有シークレットが削除されます。新しい接続にはプランに応じてサイトの中継が使われます。",
     "activeSessions": "アクティブなセッション",
-    "activeSessionsHint": "アーカイブ済みを含む、削除されていないセッション。",
+    "activeSessionsHint": "登録済みマシン上のアーカイブされていないセッション。アーカイブすると履歴を保持したまま枠を解放できます。",
     "usageMembers": "チームメンバー",
     "usageMembersHint": "オーナー、管理者、メンバーの合計。招待中のユーザーは含みません。",
     "unlimited": "無制限",
@@ -2938,10 +2988,12 @@
       "direct": "直接接続",
       "teamTurn": "独自の TURN サーバー",
       "included": "含まれる",
-      "monthlyReset": "年間プランでも中継通信量の利用枠は毎月リセットされます。"
+      "monthlyReset": "年間プランでも中継通信量の利用枠は毎月リセットされます。",
+      "memberLimitExceeded": "チームメンバーが {max} 人以下の場合に選択できます。"
     },
     "plan": {
       "free": "Free",
+      "solo": "Solo",
       "go": "Go",
       "pro": "Pro",
       "enterprise": "Enterprise",
