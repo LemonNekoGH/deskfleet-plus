@@ -6,8 +6,10 @@ import { useRouter, type RouteLocationRaw } from "vue-router"
 import { useAccountSession } from "../../composables/useAccountSession.ts"
 import { useSessionLabel } from "../../composables/useSessionLabel.ts"
 import { sessionUnreadKind, type SessionActivity, type SessionUnreadKind } from "../../services/agent-conversation.ts"
+import { pushMachineRoute } from "../../services/workspace-agent-navigation.ts"
 import { resolveSessionIndicator } from "../../services/workspace-agent-sidebar.ts"
 import { useAgentSessionsStore } from "../../stores/agent-sessions.ts"
+import { useCatalogEditsStore } from "../../stores/catalog-edits.ts"
 import type { AgentSessionSummary } from "../../stores/fleet-types.ts"
 import UiButton from "../common/UiButton.vue"
 import SessionContextMenu from "../session/SessionContextMenu.vue"
@@ -38,7 +40,8 @@ const router = useRouter()
 const account = useAccountSession()
 const sessionLabel = useSessionLabel()
 const agents = useAgentSessionsStore()
-const label = computed(() => sessionLabel(props.session))
+const edits = useCatalogEditsStore()
+const label = computed(() => edits.pendingTitle(props.session.id) || sessionLabel(props.session))
 const indicator = computed(() => props.workingOverride !== undefined
   ? props.workingOverride
   : resolveSessionIndicator(props.session, agents.isWorking))
@@ -47,7 +50,7 @@ const unreadKind = computed<SessionUnreadKind | false>(() => {
   if (props.unreadOverride === true) return sessionUnreadKind(props.session) || "completed"
   return props.unreadOverride
 })
-const openFromPeek = () => account && props.machineId ? account.openMachineRoute(props.machineId, props.to) : void router.push(props.to)
+const openFromPeek = () => pushMachineRoute(router, account, props.machineId, props.to)
 </script>
 
 <template>

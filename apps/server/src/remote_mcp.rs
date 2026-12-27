@@ -69,8 +69,11 @@ fn scheduling_summary(status: &Value) -> Value {
 }
 
 mod exchanges;
+pub(crate) mod scheduled_reports;
 mod team_objective;
-pub(crate) use team_objective::published_conclusions;
+pub(crate) use team_objective::{
+    StopWork, control_work, published_conclusions, published_work, stop_work,
+};
 
 #[cfg(test)]
 mod tests;
@@ -112,6 +115,7 @@ pub async fn call(
     .await
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Source<'a> {
     pub login_id: Option<&'a str>,
     pub team_id: &'a str,
@@ -149,6 +153,36 @@ pub(crate) async fn dispatch(
             .await
             .map(web::Json);
     }
+    dispatch_machine(
+        state,
+        source,
+        actor,
+        operation,
+        machine_id,
+        arguments,
+        DispatchBinding::Direct,
+    )
+    .await
+}
+
+enum DispatchBinding<'a> {
+    Direct,
+    ReviewSource(&'a str),
+    ExistingRegistration {
+        id: &'a str,
+        continued_from: Option<&'a str>,
+    },
+}
+
+async fn dispatch_machine(
+    state: &web::Data<AppState>,
+    source: Source<'_>,
+    actor: PeerActor,
+    operation: RemoteMcpOperation,
+    machine_id: Option<&str>,
+    arguments: &Value,
+    binding: DispatchBinding<'_>,
+) -> Result<web::Json<Value>> {
     let source_context = match source.machine_id {
         Some(id) if source.super_agent => {
             json!({"teamId": source.team_id, "machineId": id, "kind": "superAgent", "sessionId": source.session_id})
@@ -299,6 +333,11 @@ pub(crate) async fn dispatch(
         .store
         .authorize_registration(&actor.user_id, source.team_id, machine_id, action)
         .await?;
+    if let DispatchBinding::ExistingRegistration { id, .. } = &binding
+        && *id != target.id
+    {
+        return Err(ApiError::forbidden());
+    }
     if operation == RemoteMcpOperation::PortForward {
         return crate::peers::port_forward(state, actor, &source_context, &target, arguments).await;
     }
@@ -309,18 +348,24 @@ pub(crate) async fn dispatch(
         operation,
         RemoteMcpOperation::SessionCreate | RemoteMcpOperation::SessionSend
     ) {
-        exchanges::bind_assignment(state, &source, &actor, operation, &target, arguments).await?;
+        exchanges::bind_assignment(
+            state, &source, &actor, operation, &target, arguments, binding,
+        )
+        .await?;
+    }
+    let mut envelope =
+        json!({"source": source_context, "operation": operation, "arguments": arguments});
+    if operation == RemoteMcpOperation::ScheduleCreate
+        && source.machine_id.is_none()
+        && arguments["schedule"]["target"]["kind"] == "new"
+        && arguments["schedule"]["target"]["context"] == "worktree"
+    {
+        envelope["scheduleSubscription"] =
+            json!(scheduled_reports::bind(state, source, &actor, &target, arguments).await?);
     }
     let result = state
         .hub
-        .request(
-            &target.id,
-            "remoteMcp",
-            json!({
-                "source": source_context, "operation": operation, "arguments": arguments,
-            }),
-            Some(actor),
-        )
+        .request(&target.id, "remoteMcp", envelope, Some(actor))
         .await?;
     Ok(web::Json(result))
 }

@@ -121,8 +121,9 @@ pub fn viewer_send_chord(session_id: String, codes: Vec<String>) {
 
 #[napi]
 pub fn viewer_stop(session_id: String) {
-    surfaces().lock().remove(&session_id);
+    let surface = surfaces().lock().remove(&session_id);
     crate::android::stop_session(&session_id);
+    drop(surface);
 }
 
 #[napi]
@@ -227,6 +228,55 @@ pub fn viewer_send_touch(session_id: String, kind: i32, x: f64, y: f64, dx: f64,
     crate::android::send_touch(&session_id, kind, x, y, dx, dy);
 }
 
+#[allow(clippy::too_many_arguments)]
+#[napi]
+pub fn viewer_send_touch_frame(
+    session_id: String,
+    cancelled: bool,
+    flags: u32,
+    density: f64,
+    count: u32,
+    id0: i32,
+    x0: f64,
+    y0: f64,
+    id1: i32,
+    x1: f64,
+    y1: f64,
+    id2: i32,
+    x2: f64,
+    y2: f64,
+) {
+    crate::android::send_touch_frame(
+        &session_id,
+        cancelled,
+        flags,
+        density,
+        [
+            crate::touch_gesture::TouchContact {
+                id: i64::from(id0),
+                x: x0,
+                y: y0,
+            },
+            crate::touch_gesture::TouchContact {
+                id: i64::from(id1),
+                x: x1,
+                y: y1,
+            },
+            crate::touch_gesture::TouchContact {
+                id: i64::from(id2),
+                x: x2,
+                y: y2,
+            },
+        ],
+        u8::try_from(count.min(3)).unwrap_or(0),
+    );
+}
+
+#[napi]
+pub fn viewer_reset_touch(session_id: String) {
+    crate::android::reset_touch_gestures(&session_id);
+}
+
 #[napi]
 pub fn ports_init(
     #[napi(ts_arg_type = "(payload: string) => void")] on_event: ThreadsafeFunction<
@@ -264,10 +314,22 @@ pub fn test_nat(
         false,
     >,
 ) {
-    let _ = std::thread::Builder::new()
-        .name("ohos nat probe".into())
-        .spawn(move || {
-            let json = crate::android::test_nat_json(&server);
-            let _ = on_done.call(json, ThreadsafeFunctionCallMode::NonBlocking);
+    let reply = move |result| {
+        let payload = crate::android::format_nat_response(result);
+        let status = on_done.call(payload, ThreadsafeFunctionCallMode::NonBlocking);
+        if status != Status::Ok {
+            tracing::warn!(?status, "OHOS NAT callback unavailable");
+        }
+    };
+    let runtime = match deskfleet_native::rtc::mobile_runtime() {
+        Ok(runtime) => runtime,
+        Err(error) => return reply(Err(error)),
+    };
+    let probe = runtime.spawn(async move { deskfleet_native::nat::test_nat(&server).await });
+    runtime.spawn(async move {
+        reply(match probe.await {
+            Ok(result) => result.map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
         });
+    });
 }

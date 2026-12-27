@@ -50,6 +50,8 @@ pub(super) async fn ask(
                 kind: "assignment".into(),
                 operation: "local".into(),
                 request_id: id.into(),
+                review_objective: None,
+                continued_from: None,
                 input: json!({}),
             }
         } else {
@@ -113,6 +115,8 @@ pub(super) async fn ask(
         kind: "question".into(),
         operation: if to_owner { "askOwner" } else { "ask" }.into(),
         request_id: id,
+        review_objective: None,
+        continued_from: None,
         input,
     };
     let row = bind(state, team, actor, &binding).await?;

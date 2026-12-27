@@ -15,6 +15,7 @@ import type { TerminalListener } from "@deskfleet/components/services/terminal-c
 import en from "@deskfleet/components/locales/en-US.json"
 import ja from "@deskfleet/components/locales/ja-JP.json"
 import zh from "@deskfleet/components/locales/zh-cmn-Hans-CN.json"
+import { createShellScope } from "@deskfleet/components/services/shell-scope.ts"
 import { isCompactSettingsViewport } from "@deskfleet/components/services/navigation-motion.ts"
 import { configuration, demoPatch, demoProviders, fixtures, input } from "./product-demo-fixtures.ts"
 
@@ -93,7 +94,9 @@ export async function mountProductDemoApp(target: HTMLElement, options: ProductD
   // The narrow session uses the mobile windows without the portaled sidebar drawer.
   const standaloneSession = options.standaloneSession ?? false
   Reflect.set(layout, "compact", ref(standaloneSession))
-  layout.standaloneSession = standaloneSession
+  if (standaloneSession) {
+    Reflect.set(layout, "shellScope", ref(createShellScope({ mode: "chromeless", path: "/", windowKey: "demo" })))
+  }
   // Embedded applications get independent, nonpersistent layout preferences.
   const sidebarOpen = !standaloneSession && (options.sidebar ?? target.clientWidth >= 700)
   for (const [key, value] of Object.entries({ sidebarOpen, sidebarWidth: 260, sessionContext: "worktree" })) Reflect.set(layout, key, ref(value))
@@ -137,6 +140,7 @@ export async function mountProductDemoApp(target: HTMLElement, options: ProductD
   fleet.localDesktopTarget = { id: "demo-machine", name: "Studio Mac", online: true, desktop: true }
   fleet.targetWorkspaceId = "201"
   Reflect.set(fleet, "canManageCatalog", ref(true))
+  fleet.refreshViews = () => {}
   fleet.refreshLocal = fleet.refreshLocalCatalog = async () => {}
   fleet.refreshLocalDesktop = async () => fleet.localDesktopTarget
   terminals.refresh = async () => {}

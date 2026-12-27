@@ -1,8 +1,15 @@
 //! Durable planning for a hosted or machine-backed Team coordinator. Workers
 //! remain registration-owned and are reached through existing Session MCP tools.
+mod control;
+pub(crate) use control::control_work;
+mod dispatch;
+mod follow_up;
+pub(super) use follow_up::start_review;
 mod model;
 mod published;
-pub(crate) use published::published_conclusions;
+mod stop;
+pub(crate) use published::{published_conclusions, published_work};
+pub(crate) use stop::{StopWork, stop_work};
 mod sources;
 #[cfg(test)]
 mod tests;
@@ -395,7 +402,7 @@ fn report_view(reports: &[Value], args: &Value) -> Result<Value> {
 }
 
 pub(super) async fn handle(
-    state: &AppState,
+    state: &actix_web::web::Data<AppState>,
     src: &Source<'_>,
     actor: &PeerActor,
     args: &Value,
@@ -467,8 +474,14 @@ pub(super) async fn handle(
         reconcile(state, src, actor, &owner, &mut obj, None).await?;
     }
     let mut published = false;
+    let mut stop_scope = None;
     match action {
         "create" | "advance" => {}
+        // Only use commands from the durable revision. Scheduling here could
+        // create a new attempt that the coordinator has never seen.
+        "dispatch" => {
+            return dispatch::stored_command(state, src, actor, &owner, &obj, args, &row.id).await;
+        }
         "revise" => revise(&mut obj, args)?,
         "retry" => {
             let mut retry_args = args.clone();
@@ -479,7 +492,22 @@ pub(super) async fn handle(
             let retry: RetryBranch = read(&retry_args)?;
             obj.retry(retry)?;
         }
-        "stop" => obj.stop(args["assignmentKey"].as_str())?,
+        "stop" => {
+            if (src.machine_id.is_none() || args.get("expectedRevision").is_some())
+                && args["expectedRevision"].as_u64() != Some(u64::from(obj.revision))
+            {
+                return Err(changed());
+            }
+            // A passive reconnect may retry only the already-fenced attempts
+            // below. Calling stop(None) here would cancel unrelated branches.
+            if args["resumeOnly"] != true {
+                let key = args
+                    .get("assignmentKey")
+                    .map(|_| string(args, "assignmentKey"))
+                    .transpose()?;
+                stop_scope = Some(obj.stop(key)?);
+            }
+        }
         "accept" => {
             if args["expectedRevision"].as_u64() != Some(u64::from(obj.revision)) {
                 return Err(changed());
@@ -507,8 +535,10 @@ pub(super) async fn handle(
         }
         _ => return Err(ApiError::bad("Unknown objective action")),
     }
-    obj.schedule();
-    obj.bind_commands(src.machine_id);
+    if action != "stop" || args["resumeOnly"] != true {
+        obj.schedule();
+        obj.bind_commands(src.machine_id);
+    }
     if action != "stop" {
         sources::attach(state, src, actor, &owner, &mut obj).await?;
     }
@@ -537,7 +567,10 @@ pub(super) async fn handle(
                     &a.request_id,
                 )
                 .await?;
-                let status = stop["status"].as_str().unwrap_or("unconfirmed");
+                let status = stop["status"]
+                    .as_str()
+                    .filter(|s| matches!(*s, "stopped" | "finished" | "not_dispatched" | "pending"))
+                    .unwrap_or("unconfirmed");
                 if a.stop_status.as_deref() != Some(status) {
                     a.stop_status = Some(status.into());
                     changed_stop = true;
@@ -560,6 +593,16 @@ pub(super) async fn handle(
         }
     }
     if action == "stop" {
+        // Pending stops on other branches must not change this receipt.
+        let pending = obj.branches.iter().any(|branch| {
+            stop_scope
+                .as_ref()
+                .is_none_or(|keys| keys.contains(&branch.plan.key))
+                && branch
+                    .attempts
+                    .iter()
+                    .any(|a| matches!(a.stop_status.as_deref(), Some("pending" | "unconfirmed")))
+        });
         let branches: Vec<_> = obj
             .branches
             .iter()
@@ -572,7 +615,7 @@ pub(super) async fn handle(
             .collect();
         return Ok(json!({
             "objectiveId": id, "revision": obj.revision, "status": obj.status(),
-            "newConclusion": false, "assignments": branches,
+            "newConclusion": false, "assignments": branches, "stopPending": pending,
         }));
     }
     let mut view = obj.view(&id);

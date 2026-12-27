@@ -18,6 +18,7 @@ import { mockSuperAgentApi } from "../test/super-agent.ts"
 import { fakeCentral, machineFixture } from "../test/central.ts"
 import { accountSessionKey, createAccountSession, type AccountSession } from "../composables/useAccountSession.ts"
 import { captureAnalyticsContext, trackEvent } from "../services/analytics.ts"
+import { quintTraces } from "../../../../scripts/quint-traces.ts"
 
 vi.mock("../services/analytics.ts", () => { const trackEvent = vi.fn(); return { trackEvent, captureAnalyticsContext: vi.fn(() => trackEvent) } })
 
@@ -263,6 +264,22 @@ test("failed workspace creation does not record a successful creation", async ()
   expect(trackEvent).not.toHaveBeenCalled()
 })
 
+test("a lost creation reply is recovered by live paths on retry without creating again", async () => {
+  const store = setup()
+  await store.refreshLocalCatalog()
+  const paths = [{ path: "C:\\code\\new" }]
+  const create = vi.spyOn(platformClient.catalog, "createWorkspace").mockRejectedValueOnce(new Error("Reply lost"))
+  await expect(store.createWorkspace("New", paths)).rejects.toThrow("Reply lost")
+  const snapshot = catalogFixture()
+  snapshot.workspaces.push({ id: "20", name: "New", worktrees: [{ id: "21", directories: [{ path: "c:/code/new/" }] }] })
+  const list = vi.spyOn(platformClient.catalog, "list").mockResolvedValueOnce(snapshot)
+  const recovered = await store.createWorkspace("New", paths)
+  expect(list).toHaveBeenLastCalledWith({ live: true })
+  expect(create).toHaveBeenCalledOnce()
+  expect(recovered.id).toBe("20")
+  expect(store.newSessionTarget!.workspace!.id).toBe("20")
+})
+
 test("workspace completion uses the context captured before its request", async () => {
   const store = setup()
   await store.refreshLocalCatalog()
@@ -482,6 +499,28 @@ function remoteFleet() {
   return { store: setup(), read, remote, machine, state, emit, central, rpc: vi.mocked(central.rpc), sessions: vi.mocked(central.sessions) }
 }
 
+test("focus publishes remote summaries before inventory and shares the provider read", async ({ onTestFinished }) => {
+  const { store, read, remote, sessions, rpc } = remoteFleet()
+  onTestFinished(remote.dispose)
+  const agents = useAgentSessionsStore()
+  agents.sessions["90"] = { ...agentSnapshot().session, id: "90" }
+  const hold = pendingCatalog()
+  read.mockReturnValueOnce(hold.promise)
+  rpc.mockResolvedValue([])
+  sessions.mockResolvedValue([agentSnapshot()])
+  store.refreshViews()
+  store.refreshViews()
+  await flushPromises()
+  expect(agents.sessions["30"]).toBeDefined()
+  expect(agents.sessions["90"]).toBeDefined()
+  expect(read).toHaveBeenCalledOnce()
+  expect(sessions).toHaveBeenCalledOnce()
+  hold.resolve(catalogFixture())
+  await flushPromises()
+  expect(agents.sessions["90"]).toBeUndefined()
+  expect(read).toHaveBeenCalledOnce()
+})
+
 test("a provider inventory burst shares one catalog and bounds each unscoped reconciliation", async ({ onTestFinished }) => {
   const { store, read, remote, machine, emit, rpc, sessions, central } = remoteFleet()
   onTestFinished(remote.dispose)
@@ -525,6 +564,109 @@ test("a single Session notification through the machine adapter skips catalog, t
   expect(sessions).toHaveBeenCalledExactlyOnceWith(machine.teamId, machine.id, snapshot.session.id)
   expect(rpc).not.toHaveBeenCalled()
   expect(read).not.toHaveBeenCalled()
+})
+
+interface WorkspaceStep {
+  op: string
+  revision: number
+  project: number
+  visible: number
+  selected: "home" | "machine" | "project"
+}
+
+for (const { file, steps } of quintTraces<WorkspaceStep>("client_workspace_catalog")) {
+  test(`Quint workspace catalog ${file}`, async ({ onTestFinished }) => {
+    vi.useFakeTimers()
+    const { store, read, rpc, remote } = remoteFleet()
+    onTestFinished(remote.dispose)
+    const id = "20"
+    const directories = (version: number) => [{ path: `/code/${version}` }]
+    const project = (version: number) => ({
+      id, name: `Project ${version}`, worktrees: [{ id: "21", workspaceId: id, directories: directories(version) }],
+    })
+    const inventory = (revision: number, version: number) => {
+      const snapshot = catalogFixture()
+      if (version) snapshot.workspaces.push(project(version))
+      return { ...snapshot, inventoryRevision: String(revision) }
+    }
+    read.mockResolvedValueOnce(inventory(1, 0))
+    await store.refreshLocal()
+    let creation: (() => Promise<unknown>) | undefined
+    let loading: ((failed: boolean) => Promise<void>) | undefined
+    for (const step of steps) {
+      const { revision, op, visible, selected } = step
+      const inventoryRevision = String(revision)
+      switch (op) {
+        case "create": {
+          const value = { ...project(revision), inventoryRevision }
+          const reply = Promise.withResolvers<typeof value>()
+          rpc.mockReturnValueOnce(reply.promise)
+          const creating = store.createWorkspace(value.name, directories(revision))
+          creation = () => { reply.resolve(value); return creating }
+          break
+        }
+        case "receipt": await creation!(); break
+        case "choose": store.targetWorkspace(null); break
+        case "rename": {
+          const value = project(revision)
+          rpc.mockResolvedValueOnce({ ...value, inventoryRevision })
+          await store.updateWorkspace(id, value.name, directories(revision))
+          break
+        }
+        case "delete":
+          rpc.mockResolvedValueOnce({ inventoryRevision })
+          await store.deleteWorkspace(id)
+          break
+        case "peer": break // Only a subsequent inventory can reveal the peer's rename.
+        case "read": {
+          const reply = Promise.withResolvers<CatalogSnapshot>()
+          const captured = inventory(revision, step.project)
+          read.mockReturnValueOnce(reply.promise)
+          const refreshing = store.refreshLocalCatalog({ background: true })
+          loading = failed => {
+            if (failed) reply.reject(new Error("Read timed out"))
+            else reply.resolve(captured)
+            return refreshing
+          }
+          break
+        }
+        case "fail":
+          read.mockResolvedValueOnce(inventory(revision, step.project))
+          await loading!(true)
+          break
+        case "reply": await loading!(false); break
+        default: throw new Error(`Unknown catalog transition ${op}`)
+      }
+      const row = store.findWorkspace(id)?.workspace
+      expect(store.catalogError, op).toBeNull()
+      expect(store.canManageCatalog, op).toBe(true)
+      expect(row?.name, op).toBe(visible ? project(visible).name : undefined)
+      expect(row?.directories.map(d => d.path), op).toEqual(visible ? [directories(visible)[0]!.path] : undefined)
+      expect(store.newSessionTarget?.workspace?.id, op).toBe(selected === "project" ? id : selected === "home" ? workspaceId : undefined)
+    }
+  })
+}
+
+test("a direct creation preserves a newer target and only a fresh read failure disables writes", async () => {
+  vi.useFakeTimers()
+  const store = setup()
+  await store.refreshLocalCatalog()
+  const old = Promise.withResolvers<CatalogSnapshot>()
+  const list = vi.mocked(platformClient.catalog.list).mockReturnValueOnce(old.promise)
+    .mockRejectedValueOnce(new Error("Daemon disconnected"))
+  const loading = store.refreshLocalCatalog({ background: true })
+  const created = { id: "20", name: "Created", worktrees: [] }
+  vi.spyOn(platformClient.catalog, "createWorkspace").mockResolvedValueOnce(created)
+  const creating = store.createWorkspace(created.name, [{ path: "/code/new" }])
+  store.targetWorkspace(null)
+  await creating
+  old.reject(new Error("Previous read timed out"))
+  await loading
+  expect(list).toHaveBeenCalledTimes(3)
+  expect(store.catalogError).toBe("Daemon disconnected")
+  expect(store.canManageCatalog).toBe(false)
+  expect(store.findWorkspace(created.id)?.workspace.name).toBe(created.name)
+  expect(store.newSessionTarget?.workspace).toBeUndefined()
 })
 
 test("late catalog responses cannot undo confirmed remote creation, rename or deletion", async ({ onTestFinished }) => {

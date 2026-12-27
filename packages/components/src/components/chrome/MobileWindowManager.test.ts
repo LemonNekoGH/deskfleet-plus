@@ -11,6 +11,7 @@ import { router } from "../../router/index.ts"
 import { windowsSdkKey } from "../../sdk/index.ts"
 import { useFleetStore } from "../../stores/fleet.ts"
 import { useLayoutStore } from "../../stores/layout.ts"
+import { openPreviewFromAction } from "../../stores/previews.ts"
 import { useTerminalsStore } from "../../stores/terminals.ts"
 import { catalogFixture, sessionId, workspaceId } from "../../test/catalog.ts"
 import { createTestUiShell, type TestUiShellContext } from "../../test/ui-shell.ts"
@@ -288,7 +289,7 @@ test("mobile overview flows full-width new-window actions beneath the card grid 
   expect(stage.style.paddingTop).toBe("120px")
 
   const buttons = actions.findAll("button")
-  expect(buttons.map(button => button.text())).toEqual(["Add GitHub tab", "New terminal", "New web preview"])
+  expect(buttons.map(button => button.text())).toEqual(["Add GitHub tab", "New terminal", "New web preview", "New Android emulator preview"])
   for (const button of buttons) {
     expect(button.classes()).toEqual(expect.arrayContaining(["w-full", "min-h-11", "@[40rem]/overview-actions:w-auto"]))
   }
@@ -298,7 +299,7 @@ test("mobile overview flows full-width new-window actions beneath the card grid 
   await flushPromises()
   await view.get("[data-open-overview]").trigger("click")
   await flushPromises()
-  expect(view.findAll("[data-overview-actions] button").map(button => button.text())).toEqual(["New terminal", "New web preview"])
+  expect(view.findAll("[data-overview-actions] button").map(button => button.text())).toEqual(["New terminal", "New web preview", "New Android emulator preview"])
 
   view.unmount()
   const emptyView = await setup({ platform: "web", mobile: false, ports: undefined })
@@ -341,8 +342,7 @@ test("Owner Agent surfaces share SessionWorkspaceView mobile chrome for workspac
   expect(wrapper.get("h1").text()).toBe("storefront")
   expect(wrapper.get("[data-workspace-entry]").attributes("data-workspace-id")).toBe(workspaceId)
 
-  const layout = useLayoutStore(pinia)
-  expect(layout.requestSessionWindow({ kind: "preview", item: { kind: "markdown", text: "# Hi", title: "Preview" } })).toBe(true)
+  expect(openPreviewFromAction({ kind: "markdown", text: "# Hi", title: "Preview" }, activeShell.uiShell)).toBe(true)
   await flushPromises()
   expect(wrapper.find('[data-mobile-view^="preview:"]').exists()).toBe(true)
 

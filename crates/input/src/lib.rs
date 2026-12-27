@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 mod focus;
 pub use focus::TextInputFocus;
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+mod background_poll;
+
 #[macro_use]
 mod physical_keys;
 pub use physical_keys::NativeKeyCode;
@@ -39,7 +42,14 @@ mod windows_keys;
 use windows::PlatformInput;
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 mod linux;
-#[cfg(any(target_os = "linux", target_os = "android", test))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android",
+    test
+))]
+#[allow(dead_code)]
 mod linux_keys;
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use linux::PlatformInput;
@@ -79,6 +89,18 @@ pub enum InputError {
 
 /// Result returned by the input backend.
 pub type Result<T> = std::result::Result<T, InputError>;
+
+/// Map a physical W3C DOM `KeyboardEvent.code` to a Linux evdev key code.
+#[cfg(any(
+    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "macos",
+    target_os = "windows",
+    test
+))]
+#[must_use]
+pub fn evdev_key_code(code: &str) -> Option<u32> {
+    linux_keys::keycode(code)
+}
 
 /// Check Accessibility consent without prompting or initializing input.
 ///
@@ -221,6 +243,11 @@ pub trait Backend {
     fn set_clipboard(&mut self, _text: &str) -> Result<()> {
         Ok(())
     }
+    /// Can a repeated write rely on the last observed clipboard value?
+    /// Asynchronous readers may already have a newer host copy in flight.
+    fn clipboard_unchanged(&self) -> bool {
+        true
+    }
     /// Poll the remote desktop clipboard for newly copied text.
     ///
     /// # Errors
@@ -250,7 +277,7 @@ pub trait Backend {
 pub struct OsBackend(PlatformInput);
 
 impl Backend for OsBackend {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn prepare(&mut self) -> Result<bool> {
         self.0.prepare()
     }
@@ -273,6 +300,10 @@ impl Backend for OsBackend {
     ))]
     fn set_clipboard(&mut self, text: &str) -> Result<()> {
         self.0.set_clipboard(text)
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    fn clipboard_unchanged(&self) -> bool {
+        self.0.clipboard_unchanged()
     }
     #[cfg(any(
         target_os = "windows",

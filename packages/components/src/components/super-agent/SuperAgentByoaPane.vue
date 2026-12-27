@@ -1,15 +1,17 @@
 <script setup lang="ts">
 import { Cpu, ExternalLink, Layers3, ListTree, LoaderCircle } from "@lucide/vue"
 import { watchImmediate } from "@vueuse/core"
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from "vue"
+import { inject, computed, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from "vue"
 import { useI18n } from "vue-i18n"
+import { routerKey } from "vue-router"
 import type { Machine } from "@deskfleet/client/central"
 import type { SuperAgentByoaTarget, SuperAgentSession } from "@deskfleet/client/super-agent"
 import { useAccountSession } from "../../composables/useAccountSession.ts"
+import { router as appRouter } from "../../router/index.ts"
+import { pushMachineRoute } from "../../services/workspace-agent-navigation.ts"
 import { useAgentSessionRecovery } from "../../composables/useAgentSessionRecovery.ts"
 import { useConversationProjection } from "../../composables/useConversationProjection.ts"
 import { useFileTarget } from "../../composables/useFileTarget.ts"
-import { useMachineClient } from "../../composables/usePlatformClient.ts"
 import { useSessionDraft } from "../../composables/useSessionDraft.ts"
 import { liveTurnStates, promotedPendingInputs } from "../../services/agent-conversation.ts"
 import { createAgentUsageSelector } from "../../services/agent-usage.ts"
@@ -23,6 +25,7 @@ import SessionComposer from "../composer/SessionComposer.vue"
 import AgentAuthStatus from "../session/AgentAuthStatus.vue"
 import AgentBacklog from "../session/AgentBacklog.vue"
 import SuperAgentConclusions from "./SuperAgentConclusions.vue"
+import SuperAgentWork from "./SuperAgentWork.vue"
 import { useSuperAgentConclusions } from "../../composables/useSuperAgentConclusions.ts"
 import AgentConversation from "../session/AgentConversation.vue"
 import AgentNotice from "../session/AgentNotice.vue"
@@ -46,7 +49,7 @@ const props = defineProps<{
 }>()
 
 const { t } = useI18n()
-const client = useMachineClient()
+const activeRouter = inject(routerKey, undefined) ?? appRouter
 const account = useAccountSession()
 const fleet = useFleetStore()
 const agents = useAgentSessionsStore()
@@ -58,13 +61,7 @@ const selectUsage = createAgentUsageSelector()
 let disposed = false
 onBeforeUnmount(() => { disposed = true })
 
-const refreshMachine = () => {
-  void fleet.refreshLocal({ background: true }).then(() => {
-    if (fleet.localDesktopTarget.online || client.agent.history) void agents.refresh(undefined, { background: true })
-    if (fleet.localDesktopTarget.online || client.providers.display) void providers.refresh({ background: true })
-  })
-}
-onMounted(refreshMachine)
+onMounted(() => fleet.refreshViews())
 
 const machineSummary = computed(() => fleet.machines[0] ?? {
   id: props.machine.id,
@@ -96,9 +93,10 @@ const resourceTarget = useFileTarget(() => props.machine.id)
 const view = computed(() => props.sessionId ? agents.views[props.sessionId] : undefined)
 const snapshot = computed(() => view.value?.snapshot ?? null)
 const projection = useConversationProjection(() => view.value?.events ?? [], snapshot)
+const activity = computed(() => JSON.stringify([props.machine.online, snapshot.value?.session.lastCompletedSeq, snapshot.value?.turns.at(-1)?.state]))
 const { conclusions, error: conclusionError, refresh: refreshConclusions } = useSuperAgentConclusions(
   () => props.teamId, () => props.sessionId, () => props.machine.id,
-  () => JSON.stringify([props.machine.online, snapshot.value?.session.lastCompletedSeq, snapshot.value?.turns.at(-1)?.state]),
+  () => activity.value,
 )
 const readingRevision = computed(() => [projection.value, conclusions.value])
 const usage = computed(() => selectUsage(view.value?.events ?? []))
@@ -112,19 +110,39 @@ watch([archiveState, () => props.sessionMeta], ([state, session]) => {
   if (!!session.archived !== archived) props.onSessionChange({ ...session, archived }, false)
 })
 const connected = computed(() => agents.state === "connected")
+const connectionStatus = computed<"connected" | "connecting" | "offline" | "error">(() => {
+  if (!props.machine.online) return "offline"
+  if (!props.sessionId) return "connected"
+  if (view.value?.loading || view.value?.syncing || agents.state === "connecting") return "connecting"
+  if (!connected.value || view.value?.error) return "error"
+  return "connected"
+})
+const connectionErrorOpen = ref(false)
+watch(connectionStatus, status => {
+  if (status === "connected" || status === "offline") connectionErrorOpen.value = false
+})
+const hasConnectionErrorIcon = computed(() => active.value && !!location.value)
+const showConnectionError = computed(() =>
+  connectionStatus.value === "error" && (!hasConnectionErrorIcon.value || connectionErrorOpen.value),
+)
+function closeConnectionError(): void {
+  connectionErrorOpen.value = false
+  composer.value?.focusMachineStatus()
+}
 const canSteer = computed(() => !!snapshot.value?.session.capabilities?.steering && !!activeTurn.value && activeTurn.value.state !== "cancelling")
 const promotedInputIds = computed(() => promotedPendingInputs(snapshot.value, view.value?.events).map(input => input.id))
 const readingId = computed(() => JSON.stringify(["super-agent-byoa", props.teamId, props.machine.id, props.sessionId ?? "new"]))
 
 const draftKey = computed(() => props.sessionId ?? `super-agent-new:${props.machine.id}`)
-const { draft, attachments, mentions, canSubmitDraft, submitToSession, createAndSubmit } = useSessionDraft(draftKey, resourceTarget)
+const { draft, attachments, mentions, canSubmitDraft, pendingSubmission, canSubmitToSession, submitToSession, createAndSubmit } = useSessionDraft(draftKey, resourceTarget)
 
 interface PendingByoaSession {
   sessionId: string
   targetKey: string
 }
 
-const busy = ref(false)
+const running = ref(new Set<string>())
+const busy = computed(() => running.value.has("send"))
 const actionError = shallowRef<unknown>()
 const draftError = computed(() => actionError.value ?? (props.sessionId ? agents.draftErrors[props.sessionId] : undefined))
 const pendingCreation = shallowRef<PendingByoaSession>()
@@ -134,8 +152,10 @@ watch(() => props.target?.yolo, value => {
   if (!props.sessionId && !pendingCreation.value) byoaDraftYolo.value = !!value
 })
 
-watchImmediate(() => props.sessionId, id => {
+watchImmediate([() => props.sessionId, () => props.machine.id, () => props.teamId], ([id]) => {
+  running.value = new Set()
   actionError.value = undefined
+  connectionErrorOpen.value = false
   if (id) {
     pendingCreation.value = undefined
     byoaDraftYolo.value = !!props.target?.yolo
@@ -154,26 +174,51 @@ function suggest(prompt: string): void {
   composer.value?.focus()
 }
 
-async function runAction(operation: () => Promise<unknown>): Promise<void> {
-  if (busy.value) return
-  busy.value = true
+async function runAction(operation: () => Promise<unknown>, key = "send"): Promise<void> {
+  const owner = running.value
+  if (owner.has(key)) return
+  owner.add(key)
   actionError.value = undefined
   try { await operation() }
-  catch (reason) { actionError.value = reason }
-  finally { busy.value = false }
+  catch (reason) { if (!disposed && running.value === owner) actionError.value = reason }
+  finally { owner.delete(key) }
+}
+
+// Last-active metadata is advisory. Keep one write and one replacement per
+// registration and Session. Only initial registration gates first delivery.
+type MetadataWrite = () => Promise<SuperAgentSession>
+const metadata = new Map<string, { next?: MetadataWrite }>()
+async function updateMetadata(key: string, write: MetadataWrite): Promise<void> {
+  const active = metadata.get(key)
+  if (active) { active.next = write; return }
+  const queue: { next?: MetadataWrite } = { next: write }
+  metadata.set(key, queue)
+  try {
+    while (queue.next && !disposed && readingId.value === key) {
+      const send = queue.next, owner = running.value
+      queue.next = undefined
+      const updated = await send().catch(() => undefined)
+      if (updated && !queue.next && !disposed && running.value === owner && readingId.value === key) {
+        props.onSessionChange({ ...updated, archived: archiveState.value === "archived" }, false)
+      }
+    }
+  } finally { metadata.delete(key) }
 }
 
 async function submit(delivery: "backlog" | "steer"): Promise<void> {
-  if (busy.value || !canSubmitDraft()) return
+  if (busy.value || composerDisabled.value || !canSubmitDraft()) return
+  const teamId = props.teamId, machineId = props.machine.id, machineName = props.machine.name
+  const providerName = effectiveProviderName.value || null
+  const owner = running.value
   if (!props.sessionId) {
     const providerId = props.target?.providerId
     if (!providerId || !props.machine.online) return
     const cwd = props.target?.cwd ?? undefined
     const enableYolo = byoaDraftYolo.value
-    const targetKey = JSON.stringify([props.machine.id, providerId, cwd ?? null])
+    const targetKey = JSON.stringify([teamId, machineId, providerId, cwd ?? null])
     let registered: SuperAgentSession | undefined
     await runAction(() => createAndSubmit({
-      machineId: props.machine.id,
+      machineId,
       async create(title) {
         const pending = pendingCreation.value
         const existing = pending?.targetKey === targetKey ? agents.sessions[pending.sessionId] : undefined
@@ -189,17 +234,17 @@ async function submit(delivery: "backlog" | "steer"): Promise<void> {
       },
       async afterCreate(id, title) {
         registered = account
-          ? await account.central.registerSuperAgentMachineSession(props.teamId, {
-            machineId: props.machine.id, sessionId: id, providerId, providerName: effectiveProviderName.value || null, title, lastActiveAt: Date.now(),
+          ? await account.central.registerSuperAgentMachineSession(teamId, {
+            machineId, sessionId: id, providerId, providerName, title, lastActiveAt: Date.now(),
           })
           : {
             sessionId: id, title, lastActiveAt: Date.now(), engine: "byoa",
-            machineId: props.machine.id, machineName: props.machine.name, providerId, providerName: effectiveProviderName.value || null,
+            machineId, machineName, providerId, providerName,
           }
         if (pendingCreation.value?.sessionId === id) pendingCreation.value = undefined
       },
       onTransition() {
-        if (!disposed && registered) {
+        if (!disposed && running.value === owner && registered) {
           byoaDraftYolo.value = !!props.target?.yolo
           props.onSessionChange(registered, true)
         }
@@ -209,19 +254,15 @@ async function submit(delivery: "backlog" | "steer"): Promise<void> {
   }
   const sessionId = props.sessionId
   await runAction(async () => {
-    const currentDraft = draft.value
-    const currentAttachments = attachments.value
-    const providerId = snapshot.value?.session.provider ?? effectiveProviderId.value
+    const key = readingId.value
+    const title = snapshot.value?.session.title || props.sessionMeta?.title || sessionTitleFromDraft(draft.value, attachments.value)
+    const providerId = snapshot.value?.session.provider ?? agents.sessions[sessionId]?.provider ?? effectiveProviderId.value
     if (!await submitToSession(sessionId, delivery, activeTurn.value?.id, providerId)) return
-    if (account && providerId) {
-      const updated = await account.central.registerSuperAgentMachineSession(props.teamId, {
-        machineId: props.machine.id, sessionId, providerId, providerName: effectiveProviderName.value || null,
-        title: snapshot.value?.session.title || props.sessionMeta?.title || sessionTitleFromDraft(currentDraft, currentAttachments),
-        lastActiveAt: Date.now(),
-      }).catch(() => undefined)
-      if (updated && !disposed && props.sessionId === sessionId) {
-        props.onSessionChange({ ...updated, archived: archiveState.value === "archived" }, false)
-      }
+    if (account && providerId && running.value === owner) {
+      const lastActiveAt = Date.now()
+      void updateMetadata(key, () => account.central.registerSuperAgentMachineSession(teamId, {
+        machineId, sessionId, providerId, providerName, title, lastActiveAt,
+      }))
     }
   })
 }
@@ -230,10 +271,7 @@ const contextLabel = computed(() => t("superAgent.byoaRunningOn", { machine: pro
 
 const composerDisabled = computed(() => {
   if (!props.machine.online) return true
-  if (props.sessionId) {
-    const lifecycle = snapshot.value?.session.lifecycle
-    return !connected.value || !!view.value?.syncing || !!view.value?.error || (lifecycle !== "ready" && lifecycle !== "provisioning")
-  }
+  if (props.sessionId) return !canSubmitToSession(props.sessionId, { allowProvisioning: true })
   return !props.target?.providerId
 })
 
@@ -243,6 +281,16 @@ defineExpose({
 </script>
 
 <template>
+  <SuperAgentWork
+    @follow="prompt => suggest(prompt + draft)"
+    v-if="sessionId"
+    :team-id="teamId"
+    :machine-id="machine.id"
+    :session-id="sessionId"
+    :activity="activity"
+    :running="!!activeTurn"
+    :archived="!active"
+  />
   <SessionConversationPane
     ref="conversationPane"
     :reading-id="readingId"
@@ -266,7 +314,7 @@ defineExpose({
           :optimistic-input="agents.optimisticInputs[sessionId]"
           :resource-target="resourceTarget"
           :notices="agents.notices[sessionId]"
-          :disabled="!active || !connected || busy || !!view?.syncing || !!view?.error"
+          :disabled="!active || !connected || !!view?.syncing || !!view?.error"
           :locate-entry="focusedEntry"
           @dismiss-notice="agents.dismissNotice(sessionId, $event)"
         >
@@ -296,18 +344,30 @@ defineExpose({
         <UiButton v-if="canConfigure" size="sm" @click="onOpenConfig">{{ t("superAgent.configure") }}</UiButton>
         <UiButton v-if="canConfigure && hostedConfigured" size="sm" @click="onSwitchToCloud">{{ t("superAgent.switchToCloud") }}</UiButton>
       </AgentNotice>
-      <ErrorNotice v-if="draftError" :error="draftError" />
-      <ErrorNotice v-if="sessionId && !view?.syncing && !view?.loading && machine.online && (!connected || view?.error)" :title="t('agent.disconnected')" :error="view?.error || agents.error" :relay-denied-reason="view?.error ? view.relayDeniedReason : agents.error ? agents.relayDeniedReason : undefined">
-        <UiButton type="button" size="sm" :disabled="agents.state === 'connecting'" @click="runAction(() => agents.open(sessionId!))">{{ t("agent.reconnect") }}</UiButton>
+      <ErrorNotice v-if="pendingSubmission?.error" :title="t('agent.operationPending')" :error="pendingSubmission.error">
+        <UiButton type="button" :disabled="running.has('check') || !connected" @click="runAction(() => agents.checkOperation(pendingSubmission!.operationId), 'check')">{{ t("agent.checkResult") }}</UiButton>
+      </ErrorNotice>
+      <ErrorNotice v-else-if="draftError" :error="draftError" />
+      <ErrorNotice
+        v-if="showConnectionError"
+        :title="t('agent.disconnected')"
+        :description="view?.error || agents.error ? undefined : ''"
+        :error="view?.error || agents.error"
+        :relay-denied-reason="view?.error ? view.relayDeniedReason : agents.error ? agents.relayDeniedReason : undefined"
+        details-open
+        :dismissible="hasConnectionErrorIcon"
+        @close="closeConnectionError"
+      >
+        <UiButton type="button" size="sm" :disabled="agents.state === 'connecting'" @click="agents.open(sessionId!)">{{ t("agent.reconnect") }}</UiButton>
       </ErrorNotice>
       <template v-if="sessionId && snapshot">
         <AgentNotice v-if="!active" :text="t(archiveState === 'archiving' ? 'agent.archiving' : 'agent.archived')" />
         <ErrorNotice v-if="snapshot.session.lifecycle === 'provision_failed'" :title="t('agent.lifecycle.provision_failed')" :error="snapshot.session.error" />
         <ErrorNotice v-else-if="snapshot.session.error" :error="snapshot.session.error" />
         <AgentNotice v-if="run?.state === 'stopping'" tone="progress" :text="t(`agent.runState.${run.state}`)" />
-        <AgentPermissions :permissions="snapshot.permissions" :disabled="!active || !connected || busy || !!view?.syncing || !!view?.error" @respond="(id, option) => runAction(() => agents.respond(sessionId!, id, option))" />
+        <AgentPermissions :permissions="snapshot.permissions" :disabled="!active || !connected || running.has('permission') || !!view?.syncing || !!view?.error" @respond="(id, option) => runAction(() => agents.respond(sessionId!, id, option), 'permission')" />
         <SessionAllowance :snapshot="snapshot" />
-        <AgentBacklog :inputs="snapshot.inputs" :exclude-input-ids="promotedInputIds" :can-steer="canSteer" :disabled="!active || !connected || busy || !!view?.syncing || !!view?.error" @steer="id => runAction(() => agents.steer(sessionId!, id, activeTurn!.id))" @withdraw="id => runAction(() => agents.withdraw(sessionId!, id))" @retry="id => runAction(() => agents.retry(sessionId!, id))" />
+        <AgentBacklog :inputs="snapshot.inputs" :pending-actions="running" :exclude-input-ids="promotedInputIds" :can-steer="canSteer" :disabled="!active || !connected || !!view?.syncing || !!view?.error" @steer="id => runAction(() => agents.steer(sessionId!, id, activeTurn!.id), `input:${id}`)" @withdraw="id => runAction(() => agents.withdraw(sessionId!, id), `input:${id}`)" @retry="id => runAction(() => agents.retry(sessionId!, id), `input:${id}`)" />
       </template>
     </template>
 
@@ -320,14 +380,18 @@ defineExpose({
         v-model:mentions="mentions"
         v-model:draft-yolo="byoaDraftYolo"
         :location="location"
+        :connection-status="connectionStatus"
+        :connection-error-open="connectionErrorOpen"
         :usage="sessionId ? usage : undefined"
         :disabled="composerDisabled"
+        :backlog-only="view?.loading || view?.syncing"
         :submitting="busy || (!!sessionId && !!agents.preparingDrafts[sessionId])"
         :active-turn="!!activeTurn"
         :can-steer="canSteer"
-        :can-cancel="!!sessionId && !!activeTurn && activeTurn.state !== 'cancelling' && connected && !busy && !view?.syncing && !view?.error"
+        :can-cancel="!!sessionId && !!activeTurn && activeTurn.state !== 'cancelling' && connected && !running.has('cancel') && !view?.syncing && !view?.error"
         @submit="submit"
-        @cancel="sessionId && activeTurn && runAction(() => agents.cancel(sessionId!, activeTurn!.id))"
+        @cancel="sessionId && activeTurn && runAction(() => agents.cancel(sessionId!, activeTurn!.id), 'cancel')"
+        @toggle-connection-error="connectionErrorOpen = !connectionErrorOpen"
       >
         <template #context>
           <div class="flex min-w-0 items-center gap-2 text-xs text-ui-text-muted">
@@ -337,7 +401,7 @@ defineExpose({
               v-if="sessionId"
               type="button"
               class="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-ui-text-muted ui-motion hover:bg-ui-hover hover:text-ui-text"
-              @click="account?.openSession(machine.id, sessionId)"
+              @click="pushMachineRoute(activeRouter, account, machine.id, { name: 'session', params: { sessionId } })"
             >
               <ExternalLink :size="12" aria-hidden="true" />{{ t("superAgent.openInSession") }}
             </button>

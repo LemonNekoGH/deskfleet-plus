@@ -13,6 +13,7 @@ import { useTerminalsStore } from "./terminals.ts"
 import { useAgentSessionsStore } from "./agent-sessions.ts"
 import { usePinnedSessionsStore } from "./pinned-sessions.ts"
 import { useProvidersStore } from "./providers.ts"
+import { pathKey } from "../services/workspace-path.ts"
 
 export interface WorkspaceLocation {
   machine: MachineSummary
@@ -111,6 +112,7 @@ export const useFleetStore = defineStore("fleet", () => {
   const catalogReady = ref(false)
   const targetWorkspaceId = ref<string | null>(null)
   let noWorkspaceSelected = false
+  let targetGeneration = 0
   const collapsedMachineIds = ref(new Set<string>())
   const expandedHiddenFolders = ref(new Set<string>())
   const expandedGroups = ref(new Set<string>())
@@ -216,7 +218,8 @@ export const useFleetStore = defineStore("fleet", () => {
   let refreshRequested = false
   let refreshBackground = true
   let disposed = false
-  let directWriteGeneration = 0
+  let writeGeneration = 0
+  let lastDirectWrite = 0
   const pendingWrites = new Map<string, bigint>()
   let retries = 0
   const retry = useTimeoutFn(() => {
@@ -261,7 +264,9 @@ export const useFleetStore = defineStore("fleet", () => {
       if (version <= BigInt(catalog.value?.inventoryRevision ?? "0") || version <= (pendingWrites.get(id) ?? 0n)) return false
       pendingWrites.set(id, version)
       retryCatalog()
-    } else directWriteGeneration++
+    }
+    writeGeneration++
+    if (!revision) lastDirectWrite = writeGeneration
     return true
   }
   function applySnapshot(snapshot: CatalogSnapshot, generation: number): void {
@@ -273,7 +278,7 @@ export const useFleetStore = defineStore("fleet", () => {
     }
     // Direct reads have no durable revision. Discard only those that
     // crossed a successful write, never a read invalidated by a hint alone.
-    if (generation !== directWriteGeneration) {
+    if (generation < lastDirectWrite) {
       refreshRequested = true
       return
     }
@@ -316,14 +321,16 @@ export const useFleetStore = defineStore("fleet", () => {
       try {
         do {
           const background = refreshBackground
+          const generation = writeGeneration
           refreshRequested = false
           refreshBackground = true
           try {
-            const generation = directWriteGeneration
             const snapshot = await platformClient.catalog.list(background ? { background: true } : undefined)
             if (!disposed) applySnapshot(snapshot, generation)
           } catch (error) {
-            // A newer notification still needs a read when this request fails.
+            // A failure has no revision. Recheck a read overtaken by a
+            // confirmed write before marking the entire catalog read-only.
+            if (generation !== writeGeneration) refreshRequested = true
             if (!disposed && !refreshRequested) {
               catalogError.value = error instanceof Error ? error.message : String(error)
               catalogReady.value = false
@@ -341,6 +348,33 @@ export const useFleetStore = defineStore("fleet", () => {
   async function refreshLocal(options?: { background?: boolean }): Promise<void> {
     await refreshLocalDesktop(options)
     await refreshLocalCatalog(options)
+  }
+  // Focus and sidebar mount can happen in the same tick. A registration's
+  // Central reads have a fixed identity and do not depend on the roster RPC.
+  let starting = false
+  function refreshViews(): void {
+    if (disposed || starting) return
+    starting = true
+    queueMicrotask(() => { starting = false })
+    const options = { background: true }
+    const presence = refreshLocalDesktop(options)
+    const history = platformClient.agent.history
+    const display = platformClient.providers.display
+    const inventory = history || display ? refreshLocalCatalog(options) : undefined
+    if (history) {
+      void agents.refresh(undefined, {
+        background: true,
+        inventory: inventory!.then(() => !disposed && !catalogError.value ? catalog.value : null),
+      })
+    }
+    if (display) void providers.refresh(options)
+    void presence.then(current => {
+      if (disposed) return
+      if (!inventory) void refreshLocalCatalog(options)
+      if (!current.online) return
+      if (!history) void agents.refresh(undefined, options)
+      if (!display) void providers.refresh(options)
+    })
   }
   async function waitForCatalogRefresh(): Promise<void> {
     // A roster refresh starts its inventory read only after resolving the target.
@@ -379,19 +413,64 @@ export const useFleetStore = defineStore("fleet", () => {
     if (!location || location.machine.id !== targetId) throw new Error("Workspace is not on the local daemon")
     return location
   }
+  function dismissWorkspaceCreation(): void { targetGeneration++ }
+  const uncertainCreates = new Map<string, Set<string>>()
+  const creating = new Map<string, { name: string; trusted: boolean; request: Promise<CatalogWorkspace> }>()
+  const directoryKey = (directories: CatalogDirectory[]) => JSON.stringify(directories.map(directory => pathKey(directory.path)))
+  const hasPaths = (workspace: CatalogWorkspace, key: string) => workspace.worktrees.some(tree => !tree.sessionId && directoryKey(tree.directories) === key)
   async function createWorkspace(name: string, directories: CatalogDirectory[], trusted?: boolean): Promise<CatalogWorkspace> {
+    const key = directoryKey(directories)
+    const active = creating.get(key)
+    if (active) {
+      if (active.name !== name || active.trusted !== !!trusted) throw new Error("A workspace for these directories is being created")
+      return active.request
+    }
+    const request = create(key, name, directories, trusted).finally(() => creating.delete(key))
+    creating.set(key, { name, trusted: !!trusted, request })
+    return request
+  }
+  async function create(key: string, name: string, directories: CatalogDirectory[], trusted?: boolean): Promise<CatalogWorkspace> {
     requireLocalCatalog()
+    const selection = ++targetGeneration
     const track = captureAnalyticsContext()
-    const value = trusted === undefined
-      ? await platformClient.catalog.createWorkspace(name, directories)
-      : await platformClient.catalog.createWorkspace(name, directories, trusted)
+    // A timeout can mean a committed write. Only an explicit retry performs
+    // this live lookup. Never treat a pre-existing or mismatched row as ours.
+    const before = uncertainCreates.get(key)
+    let value: Awaited<ReturnType<typeof platformClient.catalog.createWorkspace>> | undefined
+    if (before) {
+      const generation = writeGeneration
+      const current = await platformClient.catalog.list({ live: true })
+      requireLocalCatalog()
+      const matches = current.workspaces.filter(workspace => !before.has(workspace.id) && hasPaths(workspace, key))
+      if (matches.length) {
+        const match = matches[0]!
+        if (matches.length !== 1 || match.name !== name || Boolean(match.trusted) !== Boolean(trusted) || generation !== writeGeneration) {
+          void refreshLocalCatalog({ background: true })
+          throw new Error("Workspace changed. Review its name and directories before retrying.")
+        }
+        value = { ...match, inventoryRevision: current.inventoryRevision }
+      }
+    }
+    if (!value) {
+      const ids = new Set(catalog.value!.workspaces.filter(workspace => hasPaths(workspace, key)).map(workspace => workspace.id))
+      try {
+        value = trusted === undefined
+          ? await platformClient.catalog.createWorkspace(name, directories)
+          : await platformClient.catalog.createWorkspace(name, directories, trusted)
+      } catch (error) {
+        uncertainCreates.set(key, ids)
+        throw error
+      }
+    }
+    uncertainCreates.delete(key)
+    if (disposed) return value
     if (acceptWorkspaceWrite(value.id, value.inventoryRevision)) {
       const workspaces = catalog.value!.workspaces
       const index = workspaces.findIndex(workspace => workspace.id === value.id)
       if (index === -1) workspaces.push(value)
       else workspaces[index] = value
     }
-    if (findWorkspace(value.id)) {
+    if (selection === targetGeneration && findWorkspace(value.id)) {
       noWorkspaceSelected = false
       targetWorkspaceId.value = value.id
     }
@@ -430,16 +509,20 @@ export const useFleetStore = defineStore("fleet", () => {
     catalog.value!.workspaces = catalog.value!.workspaces.filter(workspace => workspace.id !== id)
     reconcileTarget()
   }
-  function findSession(sessionId: string): SessionLocation | null {
+  const sessionLocations = computed(() => {
+    const locations = new Map<string, SessionLocation>()
     for (const machine of machines.value) {
-      const orphan = machine.sessions.find(session => session.id === sessionId)
-      if (orphan) return { machine, session: orphan, worktree: orphan.worktree }
+      for (const session of machine.sessions) locations.set(session.id, { machine, session, worktree: session.worktree })
       for (const workspace of machine.workspaces) {
-        const session = workspace.sessions.find(session => session.id === sessionId)
-        if (session) return { machine, workspace, session, worktree: session.worktree }
+        for (const session of workspace.sessions) {
+          if (!locations.has(session.id)) locations.set(session.id, { machine, workspace, session, worktree: session.worktree })
+        }
       }
     }
-    return null
+    return locations
+  })
+  function findSession(sessionId: string): SessionLocation | null {
+    return sessionLocations.value.get(sessionId) ?? null
   }
   function findTerminal(id: string): TerminalLocation | null {
     for (const location of terminalLocations(machines.value)) {
@@ -451,6 +534,7 @@ export const useFleetStore = defineStore("fleet", () => {
   function isCollapsed(id: string): boolean { return collapsedMachineIds.value.has(id) }
   function toggleMachine(id: string): void { if (!collapsedMachineIds.value.delete(id)) collapsedMachineIds.value.add(id) }
   function targetWorkspace(id: string | null): void {
+    targetGeneration++
     noWorkspaceSelected = id === null
     targetWorkspaceId.value = id
   }
@@ -462,8 +546,8 @@ export const useFleetStore = defineStore("fleet", () => {
 
   return {
     targetId, machines, catalog, catalogIdentity, catalogError, catalogLoading, catalogReady, canManageCatalog,
-    localDesktopTarget, refreshLocalDesktop, refreshLocalCatalog, refreshLocal, waitForCatalogRefresh,
-    createWorkspace, updateWorkspace, deleteWorkspace, setHistoryLinks,
+    localDesktopTarget, refreshLocalDesktop, refreshLocalCatalog, refreshLocal, refreshViews, waitForCatalogRefresh,
+    createWorkspace, dismissWorkspaceCreation, updateWorkspace, deleteWorkspace, setHistoryLinks,
     newSessionTarget, findMachine, findWorkspace, findWorktree, findSession, findTerminal,
     collapsedMachineIds, expandedHiddenFolders, expandedGroups,
     isCollapsed, toggleMachine, targetWorkspaceId, targetWorkspace,

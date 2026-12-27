@@ -1,5 +1,86 @@
 {
   "superAgent": {
+    "memory": {
+      "title": "Memory",
+      "description": "These notes carry across hosted chats. Save only details you can share with this Team.",
+      "empty": "No notes yet. Add a preference or ask Super Agent to remember one.",
+      "suggestions": "Suggested · waiting for your approval",
+      "accept": "Remember",
+      "dismiss": "Dismiss",
+      "saved": "Saved notes",
+      "changed": "Changes saved",
+      "forget": "Forget",
+      "forgetTitle": "Forget “{key}” and its history?",
+      "forgetDetail": "This can’t be undone. Previous chat messages stay in the conversation.",
+      "undo": "Undo last edit",
+      "edit": "Edit",
+      "add": "Add note",
+      "save": "Save",
+      "close": "Close",
+      "key": "Topic",
+      "fact": "Note",
+      "kind": "Category",
+      "history": "Edit history",
+      "source": "From a conversation",
+      "manual": "Manual edit",
+      "missing": "This note has changed. Check the refreshed list.",
+      "kinds": {
+        "role": "Role",
+        "preference": "Preference",
+        "decision": "Decision",
+        "lesson": "Lesson",
+        "fact": "Fact"
+      }
+    },
+    "work": {
+      "follow": "Follow up",
+      "followPrompt": "Continue the same task ({id}). ",
+      "stop": "Stop task",
+      "stopDescription": "Stop “{title}” and its pending work? You can still read past results.",
+      "refresh": "Check again",
+      "stopError": "Could not confirm the stop",
+      "hint": {
+        "unverified": "The worker ended without a verified result. Check the session before following up.",
+        "reported": "Check the worker’s report to verify the outcome.",
+        "unavailable": "Unable to reach the worker or confirm access. Checking again automatically.",
+        "stopping": "The worker may still be running. Checking for confirmation.",
+        "blocked": "Check the worker’s last result before retrying."
+      },
+      "tasks": "Tasks ({n})",
+      "workers": "Workers",
+      "open": "Open on {machine}",
+      "readError": "Could not load tasks",
+      "status": {
+        "unverified": "Result unverified",
+        "reported": "Worker replied",
+        "unavailable": "Status unknown",
+        "stopping": "Awaiting stop confirmation",
+        "planned": "Planned",
+        "working": "Working",
+        "reviewing": "In review",
+        "waiting": "Waiting for worker",
+        "needs_you": "Needs you",
+        "blocked": "Blocked",
+        "stopped": "Stopped",
+        "completed": "Completed"
+      },
+      "input": {
+        "permission": "Permission requested",
+        "question": "Awaiting an answer"
+      },
+      "receipt": {
+        "completed": "Worker reported back",
+        "failed": "Worker turn failed",
+        "cancelled": "Worker turn cancelled",
+        "interrupted": "Worker turn interrupted",
+        "unverified": "Worker result unverified"
+      },
+      "role": {
+        "work": "Worker",
+        "implement": "Implementation",
+        "verify": "Verification"
+      }
+    },
     "acceptedOutcome": "Accepted outcome",
     "objectiveRevision": "Revision {n}",
     "acceptedEvidence": "Evidence ({n})",
@@ -938,6 +1019,22 @@
     "busy": "Wait for the current MCP server operation to finish."
   },
   "schedules": {
+    "baseBranch": "Base branch (optional)",
+    "baseBranchHint": "Each run uses the local copy of this branch. Leave blank to use the current checkout.",
+    "reportsToChat": "Reports go to the original Super Agent chat.",
+    "reportExceptionsToChat": "Only failures, blockers, skipped runs and unverified results go to the original Super Agent chat.",
+    "outcome": {
+      "reported_success": "Worker reported success",
+      "reported_failure": "Worker reported failure",
+      "reported_blocked": "Worker reported a blocker",
+      "unverified": "Result unverified"
+    },
+    "delivery": {
+      "pending": "Sending report…",
+      "delivered": "Report delivered",
+      "not_requested": "Success notifications are off",
+      "unavailable": "Report not delivered"
+    },
     "title": "Schedules",
     "description": "Agent tasks that run on {machine} at set times or on demand.",
     "create": "New task",
@@ -1545,6 +1642,7 @@
     "workingDirectoryClear": "Use the default working directory",
     "machine": "Machine",
     "machineChoice": "Machine: {machine}",
+    "machineConnectionError": "{machine}: Connection error",
     "workspace": "Workspace",
     "workspaceChoice": "Workspace: {workspace}",
     "noWorkspace": "No workspace",
@@ -2230,6 +2328,8 @@
     "stopQuestion": "Stop this agent? Its conversation and worktree will remain.",
     "deleteQuestion": "Delete this session, its conversation, and its managed worktree?",
     "loading": "Restoring conversation…",
+    "loadingHistory": "Loading conversation history…",
+    "connecting": "Connecting…",
     "disconnected": "Connection lost. The agent continues on its machine.",
     "reconnect": "Reconnect",
     "operationPending": "The operation result needs to be checked.",
@@ -3183,6 +3283,36 @@
     "startAction": "Start",
     "starting": "Starting…",
     "startFailed": "Failed to start the local daemon. Check LocalDevVPN or JIT status and try again."
+  },
+  "androidPreview": {
+    "title": "Android Emulator",
+    "new": "New Android emulator preview",
+    "refresh": "Refresh emulators",
+    "selectEmulator": "Select Android emulator",
+    "selectPlaceholder": "Select or start an emulator…",
+    "runningGroup": "Running",
+    "stoppedGroup": "Installed AVDs",
+    "stopped": "stopped",
+    "connect": "Connect",
+    "startAndPreview": "Start & preview",
+    "starting": "Starting {name}…",
+    "connecting": "Connecting emulator stream…",
+    "back": "Back",
+    "home": "Home",
+    "recents": "Recents",
+    "rotate": "Rotate",
+    "stop": "Stop emulator",
+    "resumeVideo": "Resume video",
+    "emptyTitle": "Preview an Android Emulator",
+    "emptyDescription": "Connect to a running emulator or start an installed AVD on this machine.",
+    "noEmulators": "No running emulators or installed AVDs found on this machine.",
+    "offlineTitle": "Machine is offline",
+    "offlineDescription": "Reconnect this machine to preview its Android emulators.",
+    "errorTitle": "Android emulator preview failed",
+    "connectionFailed": "Could not connect to the Android emulator.",
+    "noCommonCodec": "No common hardware video codec is available for this emulator.",
+    "retry": "Retry",
+    "unavailable": "Android emulator preview is unavailable on this machine."
   },
   "privacyScreen": {
     "coveredTitle": "DeskFleet is controlling this computer",

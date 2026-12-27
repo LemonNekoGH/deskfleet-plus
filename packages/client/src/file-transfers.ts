@@ -10,6 +10,10 @@ const reasonOf = (error: unknown) => error instanceof Error ? error.message : St
 interface Job { value: FileTransfer; conflict: FileConflict; cancelled: boolean; committing?: boolean; stop: AbortController; run?: Promise<void>; abort?: () => Promise<void> }
 interface ManifestEntry { file: FileEntry; relative: string }
 
+function immutableLocation({ path, target }: FileTransfer["source"]): FileTransfer["source"] {
+  return Object.freeze({ path, target: Object.freeze({ ...target }) })
+}
+
 async function runBounded<T>(items: readonly T[], concurrency: number, worker: (item: T) => Promise<void>): Promise<void> {
   if (!items.length) return
   let next = 0, failure: { error: unknown } | undefined
@@ -38,7 +42,7 @@ function mimeType(name: string): string {
 /** The app/account owns this queue; closing a view never interrupts a transfer. */
 export class FileTransferManager implements FilesApi {
   readonly #factory: (target: FileTarget) => Promise<FileEndpoint>
-  readonly #choose: () => Promise<FileListing | null>
+  readonly #choose: (purpose?: "download") => Promise<FileListing | null>
   readonly #unlimitedPreview?: (target: FileTarget) => Promise<boolean>
   readonly #endpoints = new Map<string, Promise<FileEndpoint>>()
   readonly #jobs: Job[] = []
@@ -48,7 +52,7 @@ export class FileTransferManager implements FilesApi {
 
   constructor(options: {
     endpoint(target: FileTarget): Promise<FileEndpoint>
-    chooseLocalDirectory(): Promise<FileListing | null>
+    chooseLocalDirectory(purpose?: "download"): Promise<FileListing | null>
     /** Host-owned policy; callers cannot raise the preview limit through FilesApi. */
     unlimitedPreview?(target: FileTarget): Promise<boolean>
   }) {
@@ -78,14 +82,20 @@ export class FileTransferManager implements FilesApi {
     this.#listeners.add(listener)
     return () => { this.#listeners.delete(listener) }
   }
-  #snapshot(): FileTransfer[] { return this.#jobs.map(job => structuredClone(job.value)) }
-  #emit(): void { for (const listener of this.#listeners) listener(this.#snapshot()) }
+  #snapshot(): FileTransfer[] { return structuredClone(this.#jobs.map(job => job.value)) }
+  #emit(): void {
+    // Locations are immutable. Snapshot just the mutable fields and share
+    // completed rows without retaining a second copy of the queue.
+    for (const listener of this.#listeners) {
+      listener(this.#jobs.map(({ value }) => value.state === "completed" ? value : { ...value }))
+    }
+  }
 
   async enqueue(request: FileTransferRequest): Promise<string> {
     if (this.#closed) throw new Error("File transfers are closed")
     const name = request.source.path.split(/[\\/]/u).filter(Boolean).at(-1) ?? request.source.path
     const job: Job = {
-      value: { id: crypto.randomUUID(), name, kind: request.kind ?? "file", source: structuredClone(request.source), destination: structuredClone(request.destination), state: "queued", transferredBytes: 0, totalBytes: null, bytesPerSecond: 0 },
+      value: { id: crypto.randomUUID(), name, kind: request.kind ?? "file", source: immutableLocation(request.source), destination: immutableLocation(request.destination), state: "queued", transferredBytes: 0, totalBytes: null, bytesPerSecond: 0 },
       conflict: request.conflict ?? "ask", cancelled: false, stop: new AbortController(),
     }
     this.#jobs.push(job)
@@ -112,12 +122,16 @@ export class FileTransferManager implements FilesApi {
   }
   async cancel(id: string): Promise<void> {
     const job = this.#job(id)
-    if (["completed", "cancelled"].includes(job.value.state)) return
+    if (job.cancelled || ["completed", "cancelled"].includes(job.value.state)) return job.run
     job.cancelled = true
     job.stop.abort()
-    job.value.state = "cancelled"
-    job.value.bytesPerSecond = 0
-    this.#emit()
+    // A commit already in flight may still win. Keep the row active until
+    // the destination confirms publication or the abort takes effect.
+    if (!job.committing) {
+      job.value.state = "cancelled"
+      job.value.bytesPerSecond = 0
+      this.#emit()
+    }
     // The receiver may still be publishing browser files after all network bytes
     // arrived. Abort immediately instead of waiting for that copy to finish.
     await Promise.all([job.run, job.abort?.().catch(() => {})])
@@ -125,8 +139,11 @@ export class FileTransferManager implements FilesApi {
   async retry(id: string, conflict?: FileConflict): Promise<void> {
     const job = this.#job(id)
     if (!["failed", "cancelled", "conflict"].includes(job.value.state)) throw new Error("This transfer is still active")
+    const attempt = job.stop
     await job.run
     if (this.#closed) throw new Error("File transfers are closed")
+    // Two windows may have retried the same attempt during cleanup.
+    if (job.stop !== attempt || !["failed", "cancelled", "conflict"].includes(job.value.state)) return
     job.cancelled = false
     job.stop = new AbortController()
     job.conflict = conflict ?? job.conflict
@@ -277,6 +294,9 @@ export class FileTransferManager implements FilesApi {
       if (!committed.value.skipped) job.value.destinationPath = committed.value.path
       job.value.state = committed.value.skipped ? "cancelled" : "completed"
     } catch (error) {
+      // A lost commit reply can mean the file already exists. The next
+      // begin must recheck the destination before renaming or replacing.
+      if (job.committing) job.conflict = "ask"
       if (job.cancelled || this.#closed) {
         job.value.state = "cancelled"
         if (error instanceof Error && "code" in error && error.code === "partial_copy") job.value.error = reasonOf(error)
@@ -295,7 +315,8 @@ export class FileTransferManager implements FilesApi {
       job.value.bytesPerSecond = 0
       // A terminal failure observed through transfers() also means receiver
       // cleanup has settled, including any cleanup error reported above.
-      if (failedState && !job.cancelled && !this.#closed) job.value.state = failedState
+      if (failedState) job.value.state = job.cancelled || this.#closed ? "cancelled" : failedState
+      if (job.value.state === "completed") Object.freeze(job.value)
       this.#emit()
     }
   }
@@ -336,18 +357,36 @@ export class FileTransferManager implements FilesApi {
     }
     return { data, name: file.name, mimeType: mimeType(file.name) }
   }
-  async saveResource(request: FileResourceRequest): Promise<string | null> {
+  async #downloadDestination() {
     // Browser directory pickers require the user gesture to precede network reads.
-    const directory = await this.#choose()
+    const directory = await this.#choose("download")
     if (!directory) return null
-    const file = await this.resolveResource(request)
     const target: FileTarget = { kind: "local", ...(directory.grantId ? { grantId: directory.grantId } : {}) }
-    return this.enqueue({ source: { target: request.target, path: file.path }, destination: { target, path: directory.path }, kind: file.kind })
+    return { target, path: directory.path }
+  }
+  async saveResource(request: FileResourceRequest): Promise<string | null> {
+    const destination = await this.#downloadDestination()
+    if (!destination) return null
+    const file = await this.resolveResource(request)
+    return this.enqueue({ source: { target: request.target, path: file.path }, destination, kind: file.kind })
+  }
+  async saveBytes(name: string, data: Uint8Array): Promise<string | null> {
+    const destination = await this.#downloadDestination()
+    if (!destination) return null
+    const result = await this.#writeFile({ target: destination.target, name, data }, { directory: destination.path })
+    return result.path
   }
   async uploadAttachment(request: FileAttachmentUploadRequest, options?: FileAttachmentUploadOptions): Promise<FileAttachmentUploadResult> {
     if (Boolean(request.sessionId) === Boolean(request.draftId)) {
       throw new Error("Choose either a Session or draft attachment target")
     }
+    return this.#writeFile(request, request.sessionId ? { sessionId: request.sessionId } : { draftId: request.draftId! }, options)
+  }
+  async #writeFile(
+    request: FileAttachmentUploadRequest,
+    destination: { directory: string } | { sessionId: string } | { draftId: string },
+    options?: FileAttachmentUploadOptions,
+  ): Promise<FileAttachmentUploadResult> {
     const check = () => {
       if (this.#closed) throw new Error("File transfers are closed")
       options?.signal?.throwIfAborted()
@@ -363,13 +402,13 @@ export class FileTransferManager implements FilesApi {
     const endpoint = await this.#endpoint(request.target)
     check()
     const started = (await endpoint.call("begin", {
-      ...(request.sessionId ? { sessionId: request.sessionId } : { draftId: request.draftId }),
+      ...destination,
       name: request.name,
       kind: "file",
       conflict: "rename",
     })).value
     const transferId = started.transferId
-    if (!transferId) throw new Error("Receiver did not open the attachment transfer")
+    if (!transferId) throw new Error("Receiver did not open the file transfer")
     try {
       let transferredBytes = 0
       const progress = (bytes: number) => {

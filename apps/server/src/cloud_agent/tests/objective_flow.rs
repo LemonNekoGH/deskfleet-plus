@@ -2,6 +2,17 @@ use super::*;
 use deskfleet_control_store::{MachineRegistration, secret};
 use deskfleet_protocol::control::{ControlMessage, RemoteMcpOperation as Op};
 use std::{collections::HashMap, sync::Mutex};
+mod input;
+mod work;
+
+const CHECKOUT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+#[derive(Default)]
+struct WorkerJournal {
+    inputs: HashMap<String, Value>,
+    stops: usize,
+    hold_status: Option<tokio::sync::oneshot::Sender<(String, String, Value)>>,
+}
 
 /// Records the effect before returning its receipt, like the target daemon journal.
 /// The first implementation receipt for each request is deliberately lost.
@@ -9,11 +20,8 @@ async fn target(
     state: &AppState,
     registration: &MachineRegistration,
     lose_receipt: bool,
-) -> (
-    Arc<Mutex<HashMap<String, Value>>>,
-    tokio::task::JoinHandle<()>,
-) {
-    let inputs = Arc::new(Mutex::new(HashMap::new()));
+) -> (Arc<Mutex<WorkerJournal>>, tokio::task::JoinHandle<()>) {
+    let inputs = Arc::new(Mutex::new(WorkerJournal::default()));
     let journal = Arc::clone(&inputs);
     let (out, mut incoming) = crate::hub::outbox::testing::channel(32);
     let (shutdown, _) = tokio::sync::watch::channel(None);
@@ -44,22 +52,59 @@ async fn target(
                 Some("sessionCreate" | "sessionSend") => {
                     let request = args["requestId"].as_str().unwrap().to_owned();
                     let mut journal = journal.lock().unwrap();
-                    let first = !journal.contains_key(&request);
-                    let input = journal.entry(request).or_insert_with(|| args.clone());
+                    let first = !journal.inputs.contains_key(&request);
+                    let input = journal
+                        .inputs
+                        .entry(request)
+                        .or_insert_with(|| args.clone());
                     assert_eq!(input, args, "retry must replay the exact instruction");
-                    if first && lose_receipt {
+                    if first && (lose_receipt || args["prompt"] == work::LOST_DISPATCH) {
                         Err(ApiError::bad(
                             "test transport dropped the committed receipt",
                         ))
+                    } else if params["operation"] == "sessionSend" {
+                        Ok(json!({"sessionId":args["sessionId"],"inputId":"103"}))
                     } else {
                         Ok(
                             json!({"session":{"id":"worker"},"delegationReceipt":{"sessionId":"worker","inputId":"101"}}),
                         )
                     }
                 }
-                Some("sessionAssignmentStop") => Ok(
-                    json!({"status": if journal.lock().unwrap().contains_key(args["requestId"].as_str().unwrap()) { "stopped" } else { "not_dispatched" }}),
-                ),
+                Some("sessionAssignmentStatus") => {
+                    let mut journal = journal.lock().unwrap();
+                    if let Some(hold) = journal.hold_status.take() {
+                        hold.send((id.clone(), rpc, args["requestIds"].clone()))
+                            .unwrap();
+                        continue;
+                    }
+                    Ok(Value::Array(args["requestIds"].as_array().unwrap().iter()
+                        .filter(|request| journal.inputs.contains_key(request.as_str().unwrap()))
+                        .map(|request| {
+                            match journal.inputs[request.as_str().unwrap()]["prompt"].as_str() {
+                                Some(work::LOST_DISPATCH) => json!({"requestId":request,"sessionId":"worker","status":"working"}),
+                                Some(work::MISMATCHED_SESSION) => json!({"requestId":request,"sessionId":"other","status":"waiting"}),
+                                _ => json!({"requestId":request,"sessionId":"worker","status":"needs_you","inputKind":"permission"}),
+                            }
+                        })
+                        .collect()))
+                }
+                Some("sessionAssignmentStop") => {
+                    let mut journal = journal.lock().unwrap();
+                    journal.stops += 1;
+                    let status = match journal.inputs.get_mut(args["requestId"].as_str().unwrap()) {
+                        Some(input)
+                            if input["prompt"]
+                                .as_str()
+                                .is_some_and(|s| s.contains("Lose one stop receipt")) =>
+                        {
+                            input["prompt"] = json!("Retry the fenced stop");
+                            "unconfirmed"
+                        }
+                        Some(_) => "stopped",
+                        None => "not_dispatched",
+                    };
+                    Ok(json!({"status":status}))
+                }
                 Some("sessionExchangeDelivery") if args["proof"]["reportPage"].is_object() => {
                     if args["proof"]["turnId"] == "missing-journal" {
                         Err(ApiError::bad("The original worker journal is unavailable"))
@@ -86,6 +131,9 @@ async fn target(
                         }
                     }
                 }
+                Some("sessionExchangeDelivery") if args["proof"]["checkCheckout"] == true => {
+                    Ok(json!({"authorized":true,"checkoutRevision":CHECKOUT}))
+                }
                 Some("sessionExchangeDelivery") => {
                     Ok(json!({"authorized":true,"sessionId":"worker","inputId":"102"}))
                 }
@@ -104,7 +152,18 @@ async fn visible_conclusions(
     session: &str,
     machine: Option<&str>,
 ) -> (u16, Value) {
-    let mut path = format!("/api/teams/{team}/super-agent/sessions/{session}/conclusions");
+    visible_resource(state, token, team, session, machine, "conclusions").await
+}
+
+async fn visible_resource(
+    state: &web::Data<AppState>,
+    token: &str,
+    team: &str,
+    session: &str,
+    machine: Option<&str>,
+    resource: &str,
+) -> (u16, Value) {
+    let mut path = format!("/api/teams/{team}/super-agent/sessions/{session}/{resource}");
     if let Some(machine) = machine {
         path.push_str(&format!("?machineId={machine}"));
     }
@@ -165,7 +224,16 @@ impl Conversation<'_> {
             }
             let mut principal = json!({"authenticator":"deskfleet","principalType":"user","principalId":self.user,
                 "attributes":{"loginId":self.login,"teamId":self.team,"sessionId":self.session}});
-            if let Some(hash) = user_request_hash {
+            // Interactive mutations model a human turn. Stored dispatch,
+            // reconciliation and status checks still run without this proof.
+            let interactive = matches!(
+                op,
+                Op::SessionCreate | Op::SessionSend | Op::SessionCancel | Op::SessionStop
+            ) || op == Op::TeamObjective
+                && matches!(args["action"].as_str(), Some("stop" | "retry"));
+            if let Some(hash) = user_request_hash
+                .or_else(|| interactive.then(|| human_request_hash("Manage this task")))
+            {
                 principal["attributes"]["userRequestHash"] = json!(hash);
             }
             test::TestRequest::post().uri("/api/super-agent/mcp")
@@ -219,13 +287,25 @@ impl Conversation<'_> {
         .await
     }
 
+    async fn dispatch(&self, id: &str, command: &Value) -> std::result::Result<Value, String> {
+        if self.machine.is_some() {
+            return self.assign(command).await;
+        }
+        self.call(
+            "deskfleet_team_objective",
+            Op::TeamObjective,
+            None,
+            json!({"action":"dispatch","objectiveId":id,"requestId":command["arguments"]["requestId"]}),
+        ).await
+    }
+
     async fn report(&self, owner: &Conversation<'_>, request: &Value, verdict: &str) -> Value {
         let mut address =
             json!({"teamId":owner.team,"sessionId":owner.session,"kind":"superAgent"});
         if let Some((machine, _)) = owner.machine {
             address["machineId"] = json!(machine);
         }
-        let evidence = json!({"verdict":verdict,"artifact":"commit-a01","conclusion":format!("{verdict} fixture output"),
+        let evidence = json!({"verdict":verdict,"artifact":CHECKOUT,"conclusion":format!("{verdict} fixture output"),
             "references":[format!("{}:worker/turn-2",self.machine.unwrap().0)]});
         let report = format!("Work complete\n\n```deskfleet-result\n{evidence}\n```");
         self.call(
@@ -362,8 +442,8 @@ async fn postgres_objective_cross_machine_review_survives_disconnect_and_replay(
         let constraint = "Use fixtures/orders.json";
         let request = format!("Fix the parser, then verify it independently. {constraint}.");
         let assignments = json!([
-            {"key":"fix","scope":"Edit the parser","role":"implement","machineId":implementation.machine_id,"workspaceId":"1","provider":"codex","dependsOn":[],"required":true},
-            {"key":"review","scope":"Verify the revision","role":"verify","machineId":review.machine_id,"workspaceId":"1","provider":"codex","dependsOn":["fix"],"required":true}
+            {"key":"fix","scope":"Edit the parser","role":"implement","machineId":implementation.machine_id,"workspaceId":"1","provider":"codex","context":"worktree","dependsOn":[],"required":true},
+            {"key":"review","scope":"Verify the revision","role":"verify","machineId":review.machine_id,"workspaceId":"1","provider":"codex","context":"worktree","dependsOn":["fix"],"required":true}
         ]);
         owner.objective(&id,"create",json!({"userRequest":request,"criteria":"Parser handles orders","sharedConstraints":[constraint],"assignments":assignments})).await;
         let ready = owner.objective(&id, "advance", json!({})).await;
@@ -376,21 +456,79 @@ async fn postgres_objective_cross_machine_review_survives_disconnect_and_replay(
                 .unwrap()
                 .contains(constraint)
         );
-        assert!(owner.assign(fix).await.unwrap_err().contains("dropped"));
-        let (one, two) = tokio::join!(owner.assign(fix), owner.assign(fix));
-        assert_eq!(one.unwrap(), two.unwrap());
-        assert_eq!(imp_journal.lock().unwrap().len(), index + 1);
-        coder
-            .report(owner, &fix["arguments"]["requestId"], "delivered")
-            .await;
+        if owner.machine.is_none() {
+            let invalid = json!({"action":"dispatch","objectiveId":id,
+                "requestId":fix["arguments"]["requestId"],"machineId":review.machine_id});
+            assert!(
+                owner
+                    .call("deskfleet_team_objective", Op::TeamObjective, None, invalid)
+                    .await
+                    .is_err()
+            );
+            assert!(imp_journal.lock().unwrap().inputs.is_empty());
+            assert!(rev_journal.lock().unwrap().inputs.is_empty());
+        }
+        assert!(
+            owner
+                .dispatch(&id, fix)
+                .await
+                .unwrap_err()
+                .contains("dropped")
+        );
+        let (one, two) = tokio::join!(owner.dispatch(&id, fix), owner.dispatch(&id, fix));
+        let receipt = one.unwrap();
+        assert_eq!(receipt, two.unwrap());
+        if owner.machine.is_none() {
+            assert_eq!(
+                receipt,
+                json!({"status":"dispatched","machineId":implementation.machine_id,
+                "sessionId":"worker","inputId":"101","objectiveId":id,"requestId":fix["arguments"]["requestId"]})
+            );
+        }
+        assert_eq!(imp_journal.lock().unwrap().inputs.len(), index + 1);
+        let token = raw["token"].as_str().unwrap();
+        let machine = owner.machine.map(|(machine, _)| machine);
+        let (status, work) =
+            visible_resource(&state, token, &team.id, owner.session, machine, "work").await;
+        assert_eq!(status, 200);
+        assert_eq!(work.as_array().unwrap().len(), 1, "{work}");
+        assert_eq!(work[0]["objectiveId"], id);
+        assert_eq!(work[0]["status"], "needs_you", "{work}");
+        assert_eq!(
+            work[0]["workers"][0]["machineId"],
+            implementation.machine_id
+        );
+        assert_eq!(work[0]["workers"][0]["sessionId"], "worker");
+        assert_eq!(work[0]["workers"][0]["inputKind"], "permission");
+        assert_eq!(work[0]["workers"][1]["status"], "planned");
+        assert!(!work.to_string().contains(constraint));
+        // A repeated report uses the persisted checkout, even though the host
+        // only returns the proof when asked on the very first observation.
+        for _ in 0..2 {
+            coder
+                .report(owner, &fix["arguments"]["requestId"], "delivered")
+                .await;
+        }
+        if owner.machine.is_none() {
+            assert_eq!(
+                rev_journal.lock().unwrap().inputs.len(),
+                index + 1,
+                "a delivered implementation should release one stored review without a model call"
+            );
+            assert_eq!(
+                owner.dispatch(&id, fix).await.unwrap()["status"],
+                "reported"
+            );
+        }
         let ready = owner.objective(&id, "advance", json!({})).await;
         let verify = &ready["commands"][0];
+        assert_eq!(verify["arguments"]["reviewRevision"], CHECKOUT);
         let text = verify["arguments"]["prompt"].as_str().unwrap();
         assert!(
-            text.contains("commit-a01") && text.contains(constraint),
+            text.contains(CHECKOUT) && text.contains(constraint),
             "{text}"
         );
-        owner.assign(verify).await.unwrap();
+        owner.dispatch(&id, verify).await.unwrap();
         let question = reviewer.call("deskfleet_session_ask",Op::SessionAsk,Some(&implementation.machine_id),
             json!({"requestId":uuid::Uuid::new_v4(),"sessionId":"worker","question":"Which fixture line shows the repaired record?",
                 "waitContext":{"inputId":"101","turnId":"1"}})).await.unwrap();
@@ -427,8 +565,9 @@ async fn postgres_objective_cross_machine_review_survives_disconnect_and_replay(
         owner.objective(&id, "advance", json!({})).await;
         let conclusion = "The delivered parser revision passes independent verification.";
         let accept = json!({"expectedRevision":1,"conclusion":conclusion});
-        let token = raw["token"].as_str().unwrap();
-        let machine = owner.machine.map(|(machine, _)| machine);
+        let (_, work) =
+            visible_resource(&state, token, &team.id, owner.session, machine, "work").await;
+        assert_eq!(work[0]["status"], "reviewing");
         assert_eq!(
             visible_conclusions(&state, token, &team.id, owner.session, machine).await,
             (200, json!([]))
@@ -440,6 +579,9 @@ async fn postgres_objective_cross_machine_review_survives_disconnect_and_replay(
             visible_conclusions(&state, token, &team.id, owner.session, machine).await;
         assert_eq!(status, 200);
         assert_eq!(results.as_array().unwrap().len(), 1);
+        let (_, work) =
+            visible_resource(&state, token, &team.id, owner.session, machine, "work").await;
+        assert_eq!(work[0]["status"], "completed");
         let accepted = &results[0];
         assert_eq!(accepted["objectiveId"], id);
         assert_eq!(accepted["conclusion"], conclusion);
@@ -459,7 +601,7 @@ async fn postgres_objective_cross_machine_review_survives_disconnect_and_replay(
             visible_conclusions(&state, token, &team.id, owner.session, machine).await,
             (200, results)
         );
-        assert_eq!(rev_journal.lock().unwrap().len(), index + 1);
+        assert_eq!(rev_journal.lock().unwrap().inputs.len(), index + 1);
     }
     assert_eq!(
         received.lock().unwrap().len(),
@@ -479,8 +621,10 @@ async fn postgres_objective_cross_machine_review_survives_disconnect_and_replay(
             if dispatched {
                 assert!(owner.assign(fetched).await.unwrap_err().contains("dropped"));
             }
-            let size = imp_journal.lock().unwrap().len();
-            let stopped = owner.objective(&id, "stop", json!({})).await;
+            let size = imp_journal.lock().unwrap().inputs.len();
+            let stopped = owner
+                .objective(&id, "stop", json!({"expectedRevision":ready["revision"]}))
+                .await;
             assert_eq!(stopped["status"], "stopped");
             let status = if dispatched {
                 "stopped"
@@ -495,7 +639,7 @@ async fn postgres_objective_cross_machine_review_survives_disconnect_and_replay(
                 owner.assign(fetched).await.is_err(),
                 "a command fetched before stop must be fenced at dispatch"
             );
-            assert_eq!(imp_journal.lock().unwrap().len(), size);
+            assert_eq!(imp_journal.lock().unwrap().inputs.len(), size);
             if dispatched {
                 coder.report(owner, request, "delivered").await;
                 let waits = owner
@@ -510,7 +654,7 @@ async fn postgres_objective_cross_machine_review_survives_disconnect_and_replay(
                     .unwrap();
                 assert_eq!(wait["status"], "stopped");
                 assert!(
-                    wait["answer"].as_str().unwrap().contains("commit-a01"),
+                    wait["answer"].as_str().unwrap().contains(CHECKOUT),
                     "late evidence stays inspectable"
                 );
             }
@@ -645,6 +789,7 @@ async fn postgres_objective_cross_machine_review_survives_disconnect_and_replay(
     // Match the archived/readable conversation scope, including a second
     // registration of the same physical Machine in a different Team.
     let token = raw["token"].as_str().unwrap();
+    work::check_direct_assignment(&cloud, &reviewer, token).await;
     let other = store.create_team(&user.id, "Other team").await.unwrap();
     sdk.override_gate(rollout::GATE, true, Some(&other.id));
     let (same_machine, _) = store
@@ -702,7 +847,25 @@ async fn postgres_objective_cross_machine_review_survives_disconnect_and_replay(
         .await
         .unwrap();
     let member_login = store.new_session(&member.id).await.unwrap();
+    let reader = Conversation {
+        user: &member.id,
+        login: member_login["sessionId"].as_str().unwrap(),
+        ..cloud
+    };
+    work::check_task_control(&cloud, &reader, &review.machine_id, &rev_journal).await;
     for owner in [&cloud, &own] {
+        assert_eq!(
+            visible_resource(
+                &state,
+                member_login["token"].as_str().unwrap(),
+                &team.id,
+                owner.session,
+                owner.machine.map(|(machine, _)| machine),
+                "work"
+            )
+            .await,
+            (200, json!([]))
+        );
         assert_eq!(
             visible_conclusions(
                 &state,
@@ -761,6 +924,16 @@ async fn postgres_objective_cross_machine_review_survives_disconnect_and_replay(
         1
     );
     store.revoke_machine(&user.id, &review.id).await.unwrap();
+    let (status, work) = visible_resource(&state, token, &team.id, "cloud", None, "work").await;
+    assert_eq!(status, 200);
+    let direct = work
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["title"] == "Check release notes")
+        .unwrap();
+    assert!(direct["workers"][0].get("sessionId").is_none());
+    assert!(direct["workers"][0].get("machineId").is_none());
     let (status, remaining) =
         visible_conclusions(&state, token, &team.id, "903", Some(&byoa.machine_id)).await;
     assert_eq!(status, 200);

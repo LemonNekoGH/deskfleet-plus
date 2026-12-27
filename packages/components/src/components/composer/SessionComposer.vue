@@ -11,7 +11,7 @@ import ConfirmDialog from "../common/ConfirmDialog.vue"
 import FilePickerDialog from "../common/FilePickerDialog.vue"
 import FolderPickerDialog from "../common/FolderPickerDialog.vue"
 import UiCheckbox from "../common/UiCheckbox.vue"
-import { ArrowUp, ChevronDown, ChevronUp, CircleAlert, CircleDot, CornerDownRight, File, FileText, Folder, FolderOpen, GitBranch, GitPullRequest, HardDrive, Laptop, MessageCircle, MessageSquare, Mic, Monitor, Plus, RotateCw, Sparkles, Square, Unplug, Upload, X, Zap } from "@lucide/vue"
+import { ArrowUp, ChevronDown, ChevronUp, CircleAlert, CircleDot, CornerDownRight, File, FileText, Folder, FolderOpen, GitBranch, GitPullRequest, HardDrive, Laptop, LoaderCircle, MessageCircle, MessageSquare, Mic, Monitor, Plus, RotateCw, Sparkles, Square, Unplug, Upload, X, Zap } from "@lucide/vue"
 import { useConfirmDialog, useTextareaAutosize } from "@vueuse/core"
 import { getActivePinia } from "pinia"
 import { computed, onBeforeUnmount, reactive, ref, useId, useTemplateRef, watch } from "vue"
@@ -19,6 +19,7 @@ import { useI18n } from "vue-i18n"
 import { RouterLink } from "vue-router"
 import type { AgentSessionContext } from "@deskfleet/protocol/agent"
 import type { GitPreparationSnapshot } from "@deskfleet/protocol/git"
+import { intlLocale, type AppLocale } from "@deskfleet/client/i18n"
 import type { FileEntry } from "@deskfleet/client/files"
 import { useAccountSession } from "../../composables/useAccountSession.ts"
 import { useFileTarget } from "../../composables/useFileTarget.ts"
@@ -75,6 +76,8 @@ const props = defineProps<{
   showTarget?: boolean
   disabled?: boolean
   submitting?: boolean
+  /** A known Session can accept a prompt while its turn and settings are still loading. */
+  backlogOnly?: boolean
   activeTurn?: boolean
   canSteer?: boolean
   coordinatorUsage?: { used: number; size?: number }
@@ -82,6 +85,10 @@ const props = defineProps<{
   /** Whether the active turn can be cancelled. */
   canCancel?: boolean
   cancelLabel?: string
+  /** Machine / Session connection state shown on the bottom toolbar machine icon. */
+  connectionStatus?: "connected" | "connecting" | "offline" | "error"
+  /** Whether the connection error panel controlled by the machine status button is open. */
+  connectionErrorOpen?: boolean
 }>()
 const draft = defineModel<string>({ default: "" })
 const attachments = defineModel<ComposerAttachment[]>("attachments", { default: () => [] })
@@ -141,7 +148,7 @@ const preparedBranches = ref<string[]>([])
 const preparationButton = useTemplateRef<InstanceType<typeof SessionPreparation>>("preparationButton")
 const branchLabel = computed(() => preparedBranches.value.length
   ? t("composer.prepare.base", { branches: preparedBranches.value.join(", ") }) : baseBranch.value)
-const emit = defineEmits<{ submit: [delivery: "backlog" | "steer"]; cancel: []; selectMachine: [machineId: string]; selectWorkspace: [workspaceId: string | null] }>()
+const emit = defineEmits<{ submit: [delivery: "backlog" | "steer"]; cancel: []; selectMachine: [machineId: string]; selectWorkspace: [workspaceId: string | null]; toggleConnectionError: [] }>()
 const { t, locale } = useI18n()
 const account = useAccountSession()
 const agents = machineClient && useAgentSessionsStore()
@@ -184,6 +191,29 @@ function selectWorkspace(workspaceId: unknown): void {
   emit("selectWorkspace", next)
 }
 const textarea = useTemplateRef<HTMLTextAreaElement>("textarea")
+const machineStatusButton = useTemplateRef<HTMLButtonElement>("machineStatusButton")
+const machineStatus = computed<"connected" | "connecting" | "offline" | "error">(() => {
+  if (props.connectionStatus) return props.connectionStatus
+  if (props.location?.machine.online === false) return "offline"
+  return "connected"
+})
+const machineLastSeen = computed(() => {
+  const raw = props.location?.machine.lastSeen ?? account?.machines.value.find(item => item.id === props.location?.machine.id)?.lastSeenAt
+  if (!raw) return undefined
+  const date = new Date(raw)
+  if (Number.isNaN(date.getTime())) return undefined
+  const time = new Intl.DateTimeFormat(intlLocale(locale.value as AppLocale), {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(date)
+  return t("machine.lastSeen", { time })
+})
+const machineTitle = computed(() => {
+  if (machineStatus.value === "error") return t("agent.disconnected")
+  if (machineStatus.value === "offline") return machineLastSeen.value ?? t("machine.offline")
+  if (machineStatus.value === "connecting") return t("agent.connecting")
+  return props.location?.machine.local ? t("machine.local") : undefined
+})
 const configurationSelector = useTemplateRef<InstanceType<typeof AgentConfigurationSelector>>("configurationSelector")
 const configuration = ref<AgentConfiguration | null>(null)
 const sessionId = computed(() => props.location?.session?.id)
@@ -191,14 +221,16 @@ const activeSessionId = computed(() => sessionId.value ?? props.hosted?.sessionI
 const inlineComments = getActivePinia() ? useInlineCommentsStore() : undefined
 const pendingCommentThreads = computed(() => activeSessionId.value && inlineComments ? inlineComments.pendingThreads(activeSessionId.value) : [])
 const canCompose = computed(() => !!(props.location || props.hosted))
-const hostedScope = computed(() => props.hosted && JSON.stringify([
-  account?.account.value.serverUrl, account?.account.value.user?.id, account?.teamId.value, props.hosted.sessionId,
+const draftScope = computed(() => JSON.stringify([
+  account?.account?.value.serverUrl, account?.account?.value.user?.id, account?.teamId?.value,
+  ...(props.hosted ? ["hosted", props.hosted.sessionId] : ["machine", account?.machineId?.value,
+    props.location?.machine.id, props.location?.workspace?.id, sessionId.value, props.workspaceAgent?.key]),
 ]))
 const dictation = reactive(useComposerDictation({
   api: client.speech,
   enabled: useDictationPreference(),
   locale: () => locale.value === "zh-cmn-Hans-CN" ? "zh-Hans-CN" : locale.value,
-  scope: () => hostedScope.value ?? JSON.stringify([account?.teamId?.value, account?.machineId?.value, props.location?.machine.id, props.location?.workspace?.id, sessionId.value]),
+  scope: () => draftScope.value,
   disabled: () => !!(props.disabled || props.submitting || !canCompose.value),
   draft, mentions, textarea,
 }))
@@ -206,15 +238,17 @@ const dictationLabel = computed(() => t(dictation.error ? `dictation.errors.${di
 const yoloEnabled = computed(() => sessionId.value ? !!agents?.sessions[sessionId.value]?.yolo : (draftYolo.value ?? agents?.draftYolo ?? false))
 const yoloConfirmation = useConfirmDialog()
 const { isRevealed: confirmingYolo } = yoloConfirmation
+const settingsDisabled = computed(() => props.disabled || props.submitting || props.backlogOnly)
 watch([
   () => props.location?.machine.id,
   () => props.location?.workspace?.id,
   sessionId,
   () => props.disabled,
   () => props.submitting,
+  () => props.backlogOnly,
 ], () => yoloConfirmation.cancel())
 async function toggleYolo(): Promise<void> {
-  if (!agents || !props.location || props.disabled || props.submitting || confirmingYolo.value) return
+  if (!agents || !props.location || settingsDisabled.value || confirmingYolo.value) return
   const id = sessionId.value
   const next = !yoloEnabled.value
   if (next && (await yoloConfirmation.reveal()).isCanceled) return
@@ -239,6 +273,14 @@ const fileTarget = useFileTarget(() => props.location?.machine.id)
 const filesApi = computed(() => client.files)
 const readingFiles = ref(0)
 const fileReadError = ref("")
+let fileGeneration = 0
+let fileQueue = Promise.resolve()
+watch(draftScope, () => {
+  fileGeneration++
+  fileQueue = Promise.resolve()
+  readingFiles.value = 0
+  fileReadError.value = ""
+}, { flush: "sync" })
 const preparingAttachments = computed(() => !!readingFiles.value || !!fileReadError.value || (!props.hosted && hasIncompleteAttachmentUploads(attachments.value, fileTarget.value)))
 const initialPickerPath = computed(() => props.location?.worktree?.directories[0]?.path ?? props.location?.workspace?.directories[0]?.path)
 const empty = computed(() => !hasSubmittableText(draft.value, attachments.value) &&
@@ -247,7 +289,7 @@ const empty = computed(() => !hasSubmittableText(draft.value, attachments.value)
   !(props.workspaceAgent && attachments.value.length))
 const commandInput = computed(() => commandDraft(draft.value) || mentions.value.some(mention => mention.reference.kind === "skill" && mention.reference.invocation.startsWith("/")))
 const runningSendBehavior = useRunningSendBehavior()
-const steerOnSend = computed(() => !!(!props.hosted && props.activeTurn && props.canSteer && !commandInput.value && runningSendBehavior.value === "steer"))
+const steerOnSend = computed(() => !!(!props.hosted && !props.backlogOnly && props.activeTurn && props.canSteer && !commandInput.value && runningSendBehavior.value === "steer"))
 const sendLabel = computed(() => t(steerOnSend.value ? "agent.steer" : props.activeTurn && !props.hosted ? "agent.addToBacklog" : "composer.send"))
 const placeholder = computed(() => t(props.workspaceAgent ? "superAgent.placeholder" : !props.activeTurn || props.hosted ? "composer.placeholder" : steerOnSend.value ? "agent.steerHint" : "agent.backlogHint"))
 const git = machineClient && useSessionGit(
@@ -372,15 +414,23 @@ function itemThumbnailSrc(item: ComposerAttachment): string | undefined {
 
 async function addFiles(files: Iterable<File>): Promise<void> {
   if (props.hosted && (props.disabled || props.submitting)) return
-  const scope = hostedScope.value
+  const generation = fileGeneration
+  const batch = Array.from(files)
   readingFiles.value++
   fileReadError.value = ""
-  try {
-    const added = await attachmentsFromFiles(files)
-    if (scope === hostedScope.value && added.length) attachments.value = [...attachments.value, ...added]
-  } catch (reason) {
-    fileReadError.value = reason instanceof Error ? reason.message : t("composer.uploadFailed")
-  } finally { readingFiles.value-- }
+  // Preserve pick order within one draft without holding up its replacement.
+  fileQueue = fileQueue.then(async () => {
+    if (generation !== fileGeneration) return
+    try {
+      const added = await attachmentsFromFiles(batch, () => generation === fileGeneration)
+      if (generation === fileGeneration && added.length) attachments.value = [...attachments.value, ...added]
+    } catch (reason) {
+      if (generation === fileGeneration) fileReadError.value = reason instanceof Error ? reason.message : t("composer.uploadFailed")
+    } finally {
+      if (generation === fileGeneration) readingFiles.value--
+    }
+  })
+  await fileQueue
 }
 async function onFilesPicked(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement
@@ -482,9 +532,11 @@ defineExpose({
     el.focus()
     if (moveToEnd) el.setSelectionRange(el.value.length, el.value.length)
   },
+  focusMachineStatus: () => { machineStatusButton.value?.focus() },
 })
 
 onBeforeUnmount(() => {
+  fileGeneration++
   yoloConfirmation.cancel()
   for (const [id] of attachmentPreviewUrls) removeAttachmentPreviewUrl(id)
 })
@@ -494,12 +546,15 @@ onBeforeUnmount(() => {
   <div class="@container/session-composer mx-auto flex w-full max-w-3xl shrink-0 flex-col gap-2 px-6 pb-[calc(1.25rem+var(--safe-area-bottom,0px))]">
     <div v-if="location" class="flex min-h-9 min-w-0 items-center gap-2.5 squircle-xl border border-ui-border bg-ui-surface px-3 py-0.5 text-[13px] text-ui-text-muted @max-[36rem]/session-composer:h-auto @max-[36rem]/session-composer:min-h-9 @max-[36rem]/session-composer:flex-wrap @max-[36rem]/session-composer:gap-y-1 @max-[36rem]/session-composer:py-1 @max-[36rem]/session-composer:[&>[aria-hidden=true]]:hidden @max-[36rem]/session-composer:[&>:is([data-composer-context],[data-composer-branch])]:max-w-full @max-[36rem]/session-composer:[&>:is([data-composer-context],[data-composer-branch])]:shrink-0" role="group" :aria-label="t('composer.context')">
       <UiDropdownMenu v-if="showTarget" :label="t('composer.machineChoice', { machine: location.machine.name })" :menu-label="t('composer.machine')"
-        :title="location.machine.local ? t('machine.local') : undefined" :disabled="preparing || submitting" side="top" menu-class="max-h-64 w-64" scrollable
+        :title="machineTitle" :disabled="preparing || submitting" side="top" menu-class="max-h-64 w-64" scrollable
         trigger-class="-mx-1 inline-flex min-h-7 min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-0.5 text-ui-text ui-motion hover:bg-ui-hover"
-        :trigger-attrs="{ 'data-composer-context': '', 'data-composer-machine': '' }"
+        :trigger-attrs="{ 'data-composer-context': '', 'data-composer-machine': '', 'data-composer-machine-status': machineStatus }"
       >
         <template #trigger>
-          <component :is="location.machine.local ? Laptop : Monitor" :size="15" :stroke-width="1.75" class="shrink-0 text-ui-text-muted" aria-hidden="true" /><span class="truncate">{{ location.machine.name }}</span><span v-if="location.machine.local" class="sr-only">{{ t("machine.local") }}</span><ChevronDown :size="14" :stroke-width="2" class="shrink-0 text-ui-text-muted" aria-hidden="true" />
+          <CircleAlert v-if="machineStatus === 'error'" :size="15" :stroke-width="2" class="shrink-0 text-ui-danger" aria-hidden="true" />
+          <Unplug v-else-if="machineStatus === 'offline'" :size="15" :stroke-width="1.75" class="shrink-0 text-ui-warning" aria-hidden="true" />
+          <LoaderCircle v-else-if="machineStatus === 'connecting'" :size="15" :stroke-width="2" class="shrink-0 animate-spin text-ui-text-muted" aria-hidden="true" />
+          <component v-else :is="location.machine.local ? Laptop : Monitor" :size="15" :stroke-width="1.75" class="shrink-0 text-ui-text-muted" aria-hidden="true" /><span class="truncate">{{ location.machine.name }}</span><span v-if="location.machine.local" class="sr-only">{{ t("machine.local") }}</span><ChevronDown :size="14" :stroke-width="2" class="shrink-0 text-ui-text-muted" aria-hidden="true" />
         </template>
         <UiMenuRadioGroup :model-value="location.machine.id">
           <UiMenuRadioItem v-for="machine in availableMachines" :key="machine.id" :value="machine.id" :icon="machine.local ? Laptop : Monitor" @select="selectMachine(machine.id)">
@@ -510,7 +565,34 @@ onBeforeUnmount(() => {
           </UiMenuRadioItem>
         </UiMenuRadioGroup>
       </UiDropdownMenu>
-      <span v-else class="inline-flex min-w-0 items-center gap-1.5" :title="location.machine.local ? t('machine.local') : undefined" data-composer-context><component :is="location.machine.local ? Laptop : Monitor" :size="15" :stroke-width="1.75" class="shrink-0" aria-hidden="true" /><span class="truncate">{{ location.machine.name }}</span></span>
+      <button
+        v-else-if="machineStatus === 'error'"
+        ref="machineStatusButton"
+        type="button"
+        class="-mx-1.5 inline-flex min-h-7 min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-0.5 text-ui-text-muted outline-offset-2 ui-motion hover:bg-ui-hover hover:text-ui-text focus-visible:outline focus-visible:outline-2 focus-visible:outline-ui-accent"
+        :class="connectionErrorOpen && 'bg-ui-danger/10 text-ui-danger hover:bg-ui-danger/15 hover:text-ui-danger'"
+        :title="machineTitle"
+        :aria-label="t('composer.machineConnectionError', { machine: location.machine.name })"
+        :aria-expanded="!!connectionErrorOpen"
+        data-composer-context
+        data-composer-machine-status="error"
+        @click="emit('toggleConnectionError')"
+      >
+        <CircleAlert :size="15" :stroke-width="2" class="shrink-0 text-ui-danger" aria-hidden="true" />
+        <span class="truncate">{{ location.machine.name }}</span>
+      </button>
+      <span
+        v-else
+        class="inline-flex min-w-0 items-center gap-1.5"
+        :title="machineTitle"
+        data-composer-context
+        :data-composer-machine-status="machineStatus"
+      >
+        <Unplug v-if="machineStatus === 'offline'" :size="15" :stroke-width="1.75" class="shrink-0 text-ui-warning" aria-hidden="true" />
+        <LoaderCircle v-else-if="machineStatus === 'connecting'" :size="15" :stroke-width="2" class="shrink-0 animate-spin text-ui-text-muted" aria-hidden="true" />
+        <component v-else :is="location.machine.local ? Laptop : Monitor" :size="15" :stroke-width="1.75" class="shrink-0" aria-hidden="true" />
+        <span class="truncate">{{ location.machine.name }}</span>
+      </span>
       <template v-if="showTarget ? location.workspace || availableWorkspaces.length : location.workspace">
         <span class="h-4 w-px shrink-0 bg-ui-border" aria-hidden="true" />
         <UiDropdownMenu v-if="showTarget" :label="t('composer.workspaceChoice', { workspace: location.workspace?.name ?? t('composer.noWorkspace') })" :menu-label="t('composer.workspace')"
@@ -712,7 +794,7 @@ onBeforeUnmount(() => {
           <UiMenuItem v-if="location" :icon="HardDrive" :disabled="!fileTarget || !filesApi" data-attach-machine @select="filePickerOpen = true">{{ t("composer.chooseMachineFiles") }}</UiMenuItem>
         </UiDropdownMenu>
         <slot name="toolbar" />
-        <AgentConfigurationSelector v-if="location && !workspaceAgent" ref="configurationSelector" :workspace-id="location.workspace?.id" :session-id="location.session?.id" :machine-name="location.machine.name" :disabled="disabled || submitting || activeTurn" @loading="configurationLoading = $event" @configuration="configuration = $event" />
+        <AgentConfigurationSelector v-if="location && !workspaceAgent" ref="configurationSelector" :workspace-id="location.workspace?.id" :session-id="location.session?.id" :machine-name="location.machine.name" :disabled="settingsDisabled || activeTurn" @loading="configurationLoading = $event" @configuration="configuration = $event" />
         <button
           v-if="location && !workspaceAgent"
           type="button"
@@ -720,7 +802,7 @@ onBeforeUnmount(() => {
           :aria-pressed="yoloEnabled"
           :aria-label="t('composer.yoloHint')"
           :title="t('composer.yoloHint')"
-          :disabled="disabled || submitting"
+          :disabled="settingsDisabled"
           data-composer-yolo
           @click="toggleYolo"
         >

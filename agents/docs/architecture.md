@@ -193,6 +193,25 @@ change. [Super Agent setup](../../apps/super-agent/README.md) describes
 runtime configuration and the API, and [billing](identity-billing.md#monthly-credits)
 defines the allowance.
 
+The hosted coordinator uses the same authenticated relay for its direct tools
+and its searchable MCP connection. It loads the sender's current task summary
+at turn start. `deskfleet/work` and the Team work endpoint share a projection of
+objective revisions, assignment receipts and live Worker status. The target
+registration verifies the original submission before returning a Worker link
+or a pending input type. The private `deskfleet/work/control` method uses
+the sender's task IDs for follow-ups, recovery and stops. The server resolves
+the original registration and checks the current delivery's human authority.
+The conversation retains the final decision. See
+[Super Agent delegation](super-agent-delegation.md) for the ownership rules.
+
+Eve's notes provider calls the private memory endpoint using the same current
+sender. The control store scopes notes and edit receipts to Team membership,
+and deletes them with that membership. Automated Worker deliveries have a
+distinct issuer and no human request proof. They can reconcile an existing
+objective but cannot edit or recall notes, supply new criteria or create,
+modify, delete or run a schedule. A shared conversation can contain facts
+already disclosed in replies even after the sender forgets them.
+
 The Team conversation list includes active and archived Super Agent Sessions.
 For hosted conversations, the Team binding records the archive flag. Archive
 requests cancellation in Eve and preserves read access. Restore reopens the
@@ -229,9 +248,12 @@ already authorized WebRTC connection or stop the daemon's execution.
 
 Control-plane congestion is scoped to its work, not interpreted as Machine
 offline. Each socket coalesces catalog, roster, and presence invalidations
-separately from its bounded command queue. Catalog hints for different Sessions
-on one `(Team, Machine)` promote to a whole-Machine refresh. If the bounded set of
-distinct invalidations fills, the server reconnects only that viewer's signaling
+separately from its bounded command queue. Up to eight pending Session IDs per
+`(Team, Machine)` keep their individual hints. The ninth or an inventory
+change replaces them with one whole-Machine refresh at the first affected
+queue position. Under pressure the socket can also coalesce hints within
+other registrations. If the bounded set of distinct invalidations still
+fills, the server reconnects only that viewer's signaling
 socket with code 1012. Old and new clients use their existing reconnect and
 authoritative roster recovery; no new wire event is required. The retired queue
 rejects further sends and wakes pending producers. This does not disconnect the
@@ -271,6 +293,15 @@ database failure or lease loss still cancels pending dispatch, marks routing
 unhealthy, and closes old sockets before recovery.
 Cross-instance requests retain their original expiry while waiting for the
 registration gate; an expired request is retired without enqueueing it later.
+
+A batch of Session heads uses one Team membership read and one PostgreSQL
+fan-out statement. Each Session retains its own notification. The API node
+polls the inbox alongside an ordered worker with 32 waiting control slots.
+Only catalog and machine-list invalidations may pass a slow control delivery.
+A disconnect is a barrier for all later notifications. A full worker queue
+applies backpressure. Lease loss cancels both futures. Inbox consumption
+remains at most once, so a heartbeat alone cannot establish that a viewer
+has caught up.
 
 An established control socket is not recovered by its close handshake alone: a
 dead peer never answers it and the WebSocket implementation has no closing
@@ -1841,9 +1872,11 @@ machines; DeskFleet does not create a global Project or synchronize repository
 contents automatically.
 
 [Schedule tool definitions](../../packages/mcp/src/remote-tools.json) supply both
-remote and local MCP tools. Local tools inherit their Workspace and expose the
-detailed schedule fields. Both daemons validate the relay request, and the
-destination checks the caller's permissions before operating on its schedules.
+remote and local MCP tools. Both expose the full trigger and target fields.
+Local tools inherit their Workspace. Remote mutations carry a caller-supplied
+operation UUID through to the scheduler for receipt replay. Both daemons
+validate the relay request. The destination checks the caller's permissions
+before operating on its schedules.
 
 The independent `@deskfleet/mcp` stdio server is injected into managed ACP
 Sessions. Its built-in tools share the same operations as human clients, with a
@@ -2046,6 +2079,17 @@ Keep reusable Rust logic separate from napi-rs wrappers, following Heron's
 core-crate, binding, and TypeScript-service structure. Native operations must
 avoid blocking Node's event loop. Keep capture and encoding data in native code
 where passing frames through JavaScript would add unnecessary copies.
+
+Use Tokio for asynchronous Rust work and bounded channels for backpressure.
+Use `spawn_blocking` for synchronous calls that could stall async tasks.
+For CPU-intensive work that benefits from parallelism, use Rayon and return
+results to Tokio without blocking its async workers. Prefer wgpu for color
+space and pixel format conversions, reusing GPU-resident surfaces and the
+rendering device where possible. Keep a CPU fallback for unsupported paths.
+Keep thread-affine OS state on its owning thread and scope worker lifetimes
+to the resource they serve. `mise run check:architecture-ratchet` checks
+common thread creation and unbounded async channel calls in application Rust
+code. Its exception list records adapters that require dedicated threads.
 
 Bun packages the daemon and native addon with the pinned runtime.
 Bun loads the embedded addon through Node-API. See the
