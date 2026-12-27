@@ -188,6 +188,35 @@ const yoloLocation: SessionTarget = {
   session: { id: "yolo-session", title: "YOLO confirmation", provider: "codex", archiveState: "active", context: "directory" },
 }
 
+test.each(["resolve", "reject"] as const)("an old file read cannot affect another draft or a return visit (%s)", async outcome => {
+  pinia = createPinia()
+  const wrapper = mount(SessionComposer, {
+    props: { location: yoloLocation, modelValue: "Keep typing" },
+    global: { plugins: [pinia, router, i18n], stubs: { AgentConfigurationSelector: true } },
+  })
+  const gate = Promise.withResolvers<ArrayBuffer>()
+  const file = new File(["abc"], "image.png", { type: "image/png" })
+  const read = vi.spyOn(file, "arrayBuffer").mockReturnValue(gate.promise)
+  const input = wrapper.get<HTMLInputElement>("[data-composer-file-input]")
+  Object.defineProperty(input.element, "files", { value: [file] })
+  const send = () => wrapper.get<HTMLButtonElement>(".composer-send").element
+  try {
+    await input.trigger("change")
+    await flushPromises()
+    expect(read).toHaveBeenCalledOnce()
+    expect(send().disabled).toBe(true)
+    await wrapper.setProps({ location: { ...yoloLocation, session: { ...yoloLocation.session!, id: "other" } } })
+    expect(send().disabled).toBe(false)
+    await wrapper.setProps({ location: yoloLocation })
+    if (outcome === "resolve") gate.resolve(new ArrayBuffer(3))
+    else gate.reject(new Error("Old draft failed"))
+    await flushPromises()
+    expect(wrapper.emitted("update:attachments")).toBeUndefined()
+    expect(wrapper.text()).not.toContain("Old draft failed")
+    expect(send().disabled).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
 test("new-session composer picks, cancels, clears, and defaults the working directory", async () => {
   const home = {
     path: "/home/agent",
@@ -680,6 +709,49 @@ test("mobile session composer lets Enter insert a newline instead of submitting"
 
     await wrapper.get("button.composer-send").trigger("click")
     expect(wrapper.emitted("submit")).toEqual([["backlog"]])
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+test("renders machine connection states on the bottom context bar and toggles error details on click", async () => {
+  pinia = createPinia()
+  const location: WorkspaceLocation = {
+    machine: { id: "local-daemon", name: "Studio Mac", local: true, online: true, desktop: true, workspaces: [], sessions: [], terminals: [] },
+    workspace: { id: workspaceId, name: "DeskFleet", directories: [{ path: "/repo", git: undefined }], sessions: [], terminals: [] },
+  }
+  const wrapper = mount(SessionComposer, {
+    props: { location, connectionStatus: "connected" },
+    global: { plugins: [pinia, router, i18n], stubs: { AgentConfigurationSelector: true } },
+  })
+  try {
+    expect(wrapper.get("[data-composer-machine-status]").attributes("data-composer-machine-status")).toBe("connected")
+    expect(wrapper.get("[data-composer-machine-status]").element.tagName).toBe("SPAN")
+
+    await wrapper.setProps({ connectionStatus: "connecting" })
+    expect(wrapper.get("[data-composer-machine-status]").attributes("data-composer-machine-status")).toBe("connecting")
+    expect(wrapper.get("[data-composer-machine-status] svg").classes()).toContain("animate-spin")
+
+    await wrapper.setProps({ connectionStatus: "offline" })
+    expect(wrapper.get("[data-composer-machine-status]").attributes("data-composer-machine-status")).toBe("offline")
+    expect(wrapper.get("[data-composer-machine-status]").attributes("title")).toBe(i18n.global.t("machine.offline"))
+    expect(wrapper.get("[data-composer-machine-status] svg").classes()).toContain("text-ui-warning")
+
+    await wrapper.setProps({
+      location: { ...location, machine: { ...location.machine, online: false, lastSeen: "2026-10-28T09:15:00Z" } },
+      connectionStatus: "offline",
+    })
+    expect(wrapper.get("[data-composer-machine-status]").attributes("title")).toContain("Last seen")
+
+    await wrapper.setProps({ connectionStatus: "error", connectionErrorOpen: false })
+    const button = wrapper.get('button[data-composer-machine-status="error"]')
+    expect(button.attributes("aria-expanded")).toBe("false")
+    expect(button.get("svg").classes()).toContain("text-ui-danger")
+    await button.trigger("click")
+    expect(wrapper.emitted("toggleConnectionError")).toHaveLength(1)
+
+    await wrapper.setProps({ connectionErrorOpen: true })
+    expect(wrapper.get('button[data-composer-machine-status="error"]').attributes("aria-expanded")).toBe("true")
   } finally {
     wrapper.unmount()
   }

@@ -40,12 +40,13 @@ import SessionWorkingIndicator from "../components/sidebar/SessionWorkingIndicat
 import { useFleetStore } from "../stores/fleet.ts"
 import { useLayoutStore } from "../stores/layout.ts"
 import { useAgentSessionsStore } from "../stores/agent-sessions.ts"
+import { useCatalogEditsStore } from "../stores/catalog-edits.ts"
 import { useProvidersStore } from "../stores/providers.ts"
-import { canOpenSessionInNewWindow, openSessionInNewWindow } from "@deskfleet/client/session-window"
 import { useAgentSessionRecovery } from "../composables/useAgentSessionRecovery.ts"
 import { useAccountSession } from "../composables/useAccountSession.ts"
 import { isActiveSessionLimitError, useActiveSessionLimit } from "../composables/useActiveSessionLimit.ts"
 import { useFileTarget } from "../composables/useFileTarget.ts"
+import { useOpenInNewWindow } from "../composables/useOpenInNewWindow.ts"
 import { useSessionDraft } from "../composables/useSessionDraft.ts"
 import { useSessionLabel } from "../composables/useSessionLabel.ts"
 import { useSessionRead } from "../composables/useSessionRead.ts"
@@ -76,9 +77,16 @@ const account = useAccountSession()
 const sessionLimit = useActiveSessionLimit(account)
 const fleet = useFleetStore()
 const agents = useAgentSessionsStore()
+const edits = useCatalogEditsStore()
 const providers = useProvidersStore()
-const { compact, sessionContext, standaloneSession } = storeToRefs(useLayoutStore())
-const canOpenInNewWindow = computed(() => !standaloneSession.value && canOpenSessionInNewWindow(client))
+const newWindow = useOpenInNewWindow()
+const { compact, sessionContext, shellScope } = storeToRefs(useLayoutStore())
+const canOpenInNewWindow = computed(() =>
+  Boolean(props.sessionId && !shellScope.value.chromeless && newWindow.canOpen({
+    mode: "chromeless",
+    path: `/sessions/${encodeURIComponent(props.sessionId)}`,
+  })),
+)
 const location = computed(() => props.sessionId ? fleet.findSession(props.sessionId) : fleet.newSessionTarget)
 watchImmediate(
   () => [!props.sessionId ? location.value?.machine.id : undefined, location.value?.machine.online] as const,
@@ -101,7 +109,7 @@ const isOwnerAgentWorker = computed(() => {
   return saSummaryStore.isWorkerSession(summaryMachineId.value, props.sessionId)
 })
 watchImmediate(
-  () => [standaloneSession.value, workspaceMode.value, summaryMachineId.value, !!client.superAgent] as const,
+  () => [shellScope.value.chromeless, workspaceMode.value, summaryMachineId.value, !!client.superAgent] as const,
   ([standalone, enabled, machineId, hasSummary]) => {
     if (!standalone || !enabled || !machineId || !hasSummary) return
     if (saSummaryStore.machineState(machineId)?.status === "ready") return
@@ -138,11 +146,31 @@ const activeTurn = computed(() => snapshot.value?.turns.find(turn => liveTurnSta
 const archiveState = computed(() => snapshot.value?.session.archiveState ?? location.value?.session?.archiveState)
 const active = computed(() => !archiveState.value || archiveState.value === "active")
 const connected = computed(() => agents.state === "connected")
-useAgentSessionRecovery(() => props.sessionId, () => {
+const machineOnline = computed(() => {
   // The machine target can recover before the account roster catches up.
   if (fleet.localDesktopTarget.online) return true
   return account?.machines.value.find(machine => machine.id === fleet.targetId)?.online ?? location.value?.machine.online
 })
+useAgentSessionRecovery(() => props.sessionId, () => machineOnline.value)
+const connectionStatus = computed<"connected" | "connecting" | "offline" | "error">(() => {
+  if (machineOnline.value === false) return "offline"
+  if (!props.sessionId) return "connected"
+  if (view.value?.loading || view.value?.syncing || agents.state === "connecting") return "connecting"
+  if (!connected.value || view.value?.error) return "error"
+  return "connected"
+})
+const connectionErrorOpen = ref(false)
+watch(connectionStatus, status => {
+  if (status === "connected" || status === "offline") connectionErrorOpen.value = false
+})
+const hasConnectionErrorIcon = computed(() => active.value && !!location.value)
+const showConnectionError = computed(() =>
+  connectionStatus.value === "error" && (!hasConnectionErrorIcon.value || connectionErrorOpen.value),
+)
+function closeConnectionError(): void {
+  connectionErrorOpen.value = false
+  composer.value?.focusMachineStatus()
+}
 const canResume = computed(() => !snapshot.value?.session.providerSessionId || !!snapshot.value.session.capabilities?.resume)
 const canSteer = computed(() => !!snapshot.value?.session.capabilities?.steering && activeTurn.value?.state === "running")
 const runActive = computed(() => !!run.value && ["starting", "running"].includes(run.value.state))
@@ -169,13 +197,12 @@ const draftKey = computed(() => {
   if (!target) return "draft"
   return target.workspace ? `workspace:${target.workspace.id}` : `machine:${target.machine.id}`
 })
-const { draft, attachments, mentions, canSubmitDraft, submitToSession, createAndSubmit } = useSessionDraft(draftKey, resourceTarget)
+const { draft, attachments, mentions, canSubmitDraft, canSubmitToSession, submitToSession, createAndSubmit } = useSessionDraft(draftKey, resourceTarget)
 const baseBranch = ref<string>()
 const baseRevisions = ref<GitPreparationSnapshot["baseRevisions"]>()
 const workingDirectory = ref<string>()
 const composer = useTemplateRef<InstanceType<typeof SessionComposer>>("composer")
 const firstTaskGuide = useTemplateRef<InstanceType<typeof FirstTaskGuide>>("firstTaskGuide")
-const unresolvedSubmission = computed(() => !!props.sessionId && Object.values(agents.operations).some(operation => operation.sessionId === props.sessionId && operation.text === draft.value))
 const pending = computed(() => props.sessionId ? Object.values(agents.operations).filter(operation => operation.sessionId === props.sessionId && operation.error) : [])
 const applicationTarget = computed(() => props.sessionId && client.platform !== "web" && location.value?.machine.local && client.applications && snapshot.value?.session.lifecycle === "ready" && (active.value || snapshot.value.session.context === "directory") && location.value.worktree && location.value.worktree.directories.length > 0
   ? { api: client.applications, machineId: location.value.machine.id, worktreeId: location.value.worktree.id } : undefined)
@@ -184,7 +211,11 @@ const sessionMenu = useTemplateRef<InstanceType<typeof UiDropdownMenu>>("session
 const conversationPane = useTemplateRef<InstanceType<typeof SessionConversationPane>>("conversationPane")
 let skipSessionMenuCloseFocus = false
 const empty = computed(() => !!props.sessionId && !view.value?.loading && !agents.optimisticInputs[props.sessionId] && !snapshot.value?.inputs.length && !snapshot.value?.elicitations.length && !view.value?.events.some(event => event.kind === "acp" || event.kind === "input") && snapshot.value?.session.lifecycle !== "provisioning" && run.value?.state !== "starting")
-const busy = ref(false)
+// Bind work to the original route instance. A late A → B → A reply
+// cannot unlock the replacement view or open its confirmation dialog.
+const running = ref(new Set<string>())
+const busy = computed(() => running.value.has("lifecycle"))
+const sending = computed(() => running.value.has("send") || !!agents.preparingDrafts[draftKey.value])
 const forkOpen = ref(false)
 const expectedForkTurn = ref<string>()
 const renameOpen = ref(false)
@@ -219,21 +250,22 @@ const history = computed(() => view.value ? { view: view.value, store: agents, p
 const scrollRevision = computed(() => [view.value?.events[0]?.seq, view.value?.events.length, view.value?.syncing])
 const faces = useSessionFaces(() => props.sessionId)
 const composerDisabled = computed(() => props.sessionId
-  ? !connected.value || !!view.value?.syncing || !!view.value?.error || snapshot.value?.session.lifecycle !== "ready" || unresolvedSubmission.value || (run.value?.state !== "running" && !canResume.value)
+  ? !canSubmitToSession(props.sessionId)
   : !location.value?.machine.online || !providers.ready || !providers.selectedId)
 const paneMotion = computed(() => {
   const current = motion.value
   if (!current || (compact.value && props.sessionId)) return undefined
   return hasPendingSentMessageOrigin() ? { key: current.key, motion: "none" as const } : current
 })
-watchImmediate(() => props.sessionId, (id, _, onCleanup) => {
-  busy.value = false
+watchImmediate([() => props.sessionId, () => fleet.targetId, () => account?.teamId.value], ([id], _, onCleanup) => {
+  running.value = new Set()
   forkOpen.value = false
   expectedForkTurn.value = undefined
   renameOpen.value = false
   confirmingAction.value = null
   sessionLimitOpen.value = false
   actionError.value = null
+  connectionErrorOpen.value = false
   if (id) {
     baseRevisions.value = undefined
     onCleanup(() => agents.releaseHistory(id))
@@ -248,36 +280,38 @@ watchImmediate([() => props.sessionId, () => agents.state], ([id, connection], _
   void agents.attend(id).then(present => { if (left && present) void agents.leave(id) })
 })
 useSessionRead(() => props.sessionId)
-async function action(operation: () => Promise<unknown>): Promise<void> {
-  if (busy.value) return
-  const sessionId = props.sessionId
-  busy.value = true
+async function action(operation: () => Promise<unknown>, key = "lifecycle"): Promise<void> {
+  const owner = running.value
+  if (owner.has(key)) return
+  owner.add(key)
   actionError.value = null
   try { await operation() } catch (reason) {
-    if (props.sessionId === sessionId) {
+    if (!disposed && owner === running.value) {
       if (isActiveSessionLimitError(reason)) sessionLimitOpen.value = true
       else actionError.value = reason
     }
-  }
-  finally { if (props.sessionId === sessionId) busy.value = false }
+  } finally { owner.delete(key) }
 }
-async function requestHeaderRestore(): Promise<void> {
-  if (await sessionLimit.isReached()) sessionLimitOpen.value = true
-  else confirmingAction.value = "restore"
-}
-async function restoreInlineSession(): Promise<void> {
-  if (!props.sessionId || busy.value) return
-  if (await sessionLimit.isReached()) sessionLimitOpen.value = true
-  else await action(() => agents.restore(props.sessionId!))
+function requestRestore(confirm: boolean): void {
+  const id = props.sessionId, owner = running.value
+  if (!id) return
+  void action(async () => {
+    const reached = await sessionLimit.isReached()
+    if (disposed || running.value !== owner || props.sessionId !== id || archiveState.value !== "archived") return
+    if (reached) sessionLimitOpen.value = true
+    else if (confirm) confirmingAction.value = "restore"
+    else await agents.restore(id)
+  })
 }
 function submit(delivery: "backlog" | "steer"): void {
   if (props.sessionId) {
+    if (composerDisabled.value || sending.value || busy.value) return
     const id = props.sessionId
-    void action(() => submitToSession(id, delivery, activeTurn.value?.id))
+    void action(() => submitToSession(id, delivery, activeTurn.value?.id), "send")
     return
   }
   const target = fleet.newSessionTarget
-  if (!target || busy.value || !canSubmitDraft() || !providers.ready || !providers.selectedId) return
+  if (!target || sending.value || !canSubmitDraft() || !providers.ready || !providers.selectedId) return
   const providerId = providers.selectedId
   const guided = !!firstTaskGuide.value?.guided
   const context = target.workspace ? sessionContext.value : "directory"
@@ -297,7 +331,7 @@ function submit(delivery: "backlog" | "steer"): void {
         await router.push({ name: "session", params: { sessionId: id }, query: guided ? { firstTask: "1" } : undefined })
       }
     },
-  }))
+  }), "send")
 }
 // A project reply links to the original dialog. Wait for the live subscription so a
 // cached reply cannot select an obsolete turn or an identically numbered remote Session.
@@ -336,42 +370,44 @@ async function showFork(forked: AgentSnapshot, sourceId: string): Promise<void> 
       : { name: "session", params: { sessionId: forked.session.id } }
     await router.push(destination)
   }
-  await fleet.refreshLocalCatalog().catch(() => undefined)
+  void fleet.refreshLocalCatalog().catch(() => undefined)
 }
 async function fork(context: AgentSessionContext): Promise<void> {
   const sourceId = props.sessionId
   if (!sourceId || busy.value) return
-  busy.value = true
+  const owner = running.value
+  owner.add("lifecycle")
   try {
     if (expectedForkTurn.value && (pendingFork.value && pendingFork.value.params.expectedTurnId !== expectedForkTurn.value || snapshot.value?.turns.at(-1)?.id !== expectedForkTurn.value)) {
       throw new Error(t("agent.forkStale"))
     }
-    await showFork(await agents.fork(sourceId, context, expectedForkTurn.value), sourceId)
+    const forked = await agents.fork(sourceId, context, expectedForkTurn.value)
+    if (owner === running.value) await showFork(forked, sourceId)
   }
-  finally { if (props.sessionId === sourceId) busy.value = false }
+  finally { owner.delete("lifecycle") }
 }
 async function checkOperation(operationId: string): Promise<void> {
+  const owner = running.value
   const operation = agents.operations[operationId]
   const result = await agents.checkOperation(operationId)
-  if (operation?.method === "_deskfleet/session/fork" && result) await showFork(result as AgentSnapshot, operation.sessionId!)
+  if (owner === running.value && operation?.method === "_deskfleet/session/fork" && result) await showFork(result as AgentSnapshot, operation.sessionId!)
 }
 function openInNewWindow(): void {
   if (!props.sessionId) return
   const machineId = location.value?.machine.id ?? account?.machineId.value ?? fleet.targetId
-  openSessionInNewWindow({
-    sessionId: props.sessionId,
-    ...(account?.teamId.value ? { teamId: account.teamId.value } : {}),
-    ...(machineId ? { machineId } : {}),
-  }, client)
+  newWindow.openRoute(
+    { name: "session", params: { sessionId: props.sessionId } },
+    { mode: "chromeless", ...(machineId ? { machineId } : {}) },
+  )
 }
 const incomingShare = useOptionalPluginService(incomingShareApiKey)
-let consumingIncomingShare = false
+const consumingIncomingShare = ref(false)
 async function consumeIncomingShare(): Promise<void> {
-  if (consumingIncomingShare || busy.value || !props.sessionId) return
+  if (consumingIncomingShare.value || busy.value || !props.sessionId) return
   const target = takePendingSessionShare(account?.teamId.value, fleet.targetId, props.sessionId)
   if (!target) return
-  consumingIncomingShare = true
-  busy.value = true
+  consumingIncomingShare.value = true
+  const owner = running.value
   actionError.value = null
   try {
     const files = client.files
@@ -396,15 +432,14 @@ async function consumeIncomingShare(): Promise<void> {
     if (target.message.trim()) blocks.push({ type: "text", text: target.message.trim() })
     await agents.submit(target.sessionId, blocks, "backlog", undefined, null)
   } catch (reason) {
-    if (!disposed && props.sessionId === target.sessionId) actionError.value = reason
+    if (!disposed && running.value === owner) actionError.value = reason
   } finally {
-    await incomingShare?.discard(target.shareId).catch(() => {})
-    if (!disposed && props.sessionId === target.sessionId) busy.value = false
-    consumingIncomingShare = false
+    consumingIncomingShare.value = false
+    void incomingShare?.discard(target.shareId).catch(() => {})
   }
 }
-watch([pendingSessionShare, () => props.sessionId, () => fleet.targetId, () => account?.teamId.value, busy], () => {
-  if (pendingSessionShare.value && !consumingIncomingShare && !busy.value) void consumeIncomingShare()
+watch([pendingSessionShare, () => props.sessionId, () => fleet.targetId, () => account?.teamId.value, busy, consumingIncomingShare], () => {
+  if (pendingSessionShare.value && !consumingIncomingShare.value && !busy.value) void consumeIncomingShare()
 }, { immediate: true })
 const sessionActionsDisabled = computed(() => !location.value?.machine.online || busy.value || !!pendingFork.value)
 function confirmSessionAction(): void {
@@ -427,7 +462,7 @@ function restoreSessionMenuFocus(event: Event): void { event.preventDefault(); s
 
 <template>
   <SessionHeader :has-actions="!!sessionId && (!!returnToWorkspace || isOwnerAgentWorker || !!snapshot || faces.length > 0)">
-    <template v-if="sessionId && location?.session">{{ snapshot?.session.title || sessionLabel(location.session) }}<ResourcePath :segments="[location.machine.name, ...(location.workspace ? [location.workspace.name] : [])]" /></template>
+    <template v-if="sessionId && location?.session">{{ edits.pendingTitle(sessionId) || snapshot?.session.title || sessionLabel(location.session) }}<ResourcePath :segments="[location.machine.name, ...(location.workspace ? [location.workspace.name] : [])]" /></template>
     <template #actions>
       <div v-if="sessionId && (returnToWorkspace || isOwnerAgentWorker || snapshot || faces.length)" data-session-window-actions class="app-no-drag flex items-center gap-1">
         <UiButton v-if="returnToWorkspace" size="sm" variant="ghost" @click="router.push(returnToWorkspace)"><ArrowLeft :size="14" aria-hidden="true" />{{ t("superAgent.back") }}</UiButton>
@@ -451,7 +486,7 @@ function restoreSessionMenuFocus(event: Event): void { event.preventDefault(); s
               <UiMenuItem :icon="Pencil" :disabled="sessionActionsDisabled" opens-dialog @select="renameOpen = true">{{ t("agent.rename") }}</UiMenuItem>
               <UiMenuItem v-if="canFork" :icon="GitFork" :disabled="sessionActionsDisabled || forkDisabled" opens-dialog @select="forkOpen = true">{{ t("agent.fork") }}</UiMenuItem>
               <UiMenuItem v-if="canStop" :icon="Square" :disabled="sessionActionsDisabled" @select="confirmingAction = 'stop'">{{ t("agent.stop") }}</UiMenuItem>
-              <UiMenuItem v-if="snapshot.session.archiveState === 'archived'" :icon="ArchiveRestore" :disabled="sessionActionsDisabled" @select="requestHeaderRestore">{{ t("agent.restore") }}</UiMenuItem>
+              <UiMenuItem v-if="snapshot.session.archiveState === 'archived'" :icon="ArchiveRestore" :disabled="sessionActionsDisabled" @select="requestRestore(true)">{{ t("agent.restore") }}</UiMenuItem>
               <UiMenuItem v-else :icon="Archive" :disabled="sessionActionsDisabled" @select="confirmingAction = 'archive'">{{ t(snapshot.session.archiveState === "archiving" ? "agent.retryArchive" : "agent.archive") }}</UiMenuItem>
               <template v-if="sessionOrigin">
                 <UiMenuSeparator />
@@ -495,7 +530,7 @@ function restoreSessionMenuFocus(event: Event): void { event.preventDefault(); s
     :composer-active="active"
   >
     <template #default="{ focusedEntry }">
-      <FirstTaskGuide v-if="!sessionId" ref="firstTaskGuide" :draft-key="draftKey" :creating="busy" @suggest="composer?.focus()" />
+      <FirstTaskGuide v-if="!sessionId" ref="firstTaskGuide" :draft-key="draftKey" :creating="sending" @suggest="composer?.focus()" />
       <template v-else>
         <ErrorNotice v-if="draftError && !location" :error="draftError" />
         <p v-if="view?.loading" class="m-auto flex items-center gap-2 text-sm text-ui-text-muted" role="status"><LoaderCircle :size="16" :stroke-width="2" class="animate-spin" aria-hidden="true" />{{ t('agent.loading') }}</p>
@@ -511,11 +546,20 @@ function restoreSessionMenuFocus(event: Event): void { event.preventDefault(); s
       <AgentOutline v-if="sessionId && snapshot" :paged="view?.hasEarlier || view?.hasLater" :events="view!.events" :snapshot="snapshot" :projection="projection" :active="activeEntry" class="absolute left-1 top-1/2 z-20 max-h-[calc(100%-2rem)] -translate-y-1/2" @select="locateEntry" />
     </template>
     <template #notices>
-      <ErrorNotice v-if="sessionId && !view?.syncing && !view?.loading && (!connected || view?.error)" :title="t('agent.disconnected')" :description="view?.error || agents.error ? undefined : ''" :error="view?.error || agents.error" :relay-denied-reason="view?.error ? view.relayDeniedReason : agents.error ? agents.relayDeniedReason : undefined">
-        <UiButton type="button" :disabled="agents.state === 'connecting'" @click="action(() => agents.open(sessionId!))">{{ t('agent.reconnect') }}</UiButton>
+      <ErrorNotice
+        v-if="showConnectionError"
+        :title="t('agent.disconnected')"
+        :description="view?.error || agents.error ? undefined : ''"
+        :error="view?.error || agents.error"
+        :relay-denied-reason="view?.error ? view.relayDeniedReason : agents.error ? agents.relayDeniedReason : undefined"
+        details-open
+        :dismissible="hasConnectionErrorIcon"
+        @close="closeConnectionError"
+      >
+        <UiButton type="button" :disabled="agents.state === 'connecting'" @click="agents.open(sessionId!)">{{ t('agent.reconnect') }}</UiButton>
       </ErrorNotice>
       <ErrorNotice v-for="operation in pending" :key="operation.operationId" :title="t('agent.operationPending')" description="" :error="operation.error">
-        <UiButton type="button" :disabled="busy" @click="action(() => checkOperation(operation.operationId))">{{ t('agent.checkResult') }}</UiButton>
+        <UiButton type="button" :disabled="running.has(operation.operationId)" @click="action(() => checkOperation(operation.operationId), operation.operationId)">{{ t('agent.checkResult') }}</UiButton>
       </ErrorNotice>
       <ErrorNotice v-if="draftError && (!sessionId || !!location) && !pending.some(operation => operation.error === draftErrorMessage)" :error="draftError" />
       <ErrorNotice
@@ -532,7 +576,7 @@ function restoreSessionMenuFocus(event: Event): void { event.preventDefault(); s
           <UiButton type="button" size="sm" class="shrink-0" @click="dismissFirstTaskHandoff">{{ t('firstTask.handoff.dismiss') }}</UiButton>
         </AgentNotice>
         <AgentNotice v-if="!active" :text="t(archiveState === 'archived' ? 'agent.archived' : 'agent.archiving')">
-          <UiButton v-if="archiveState === 'archived'" size="sm" type="button" class="shrink-0" :disabled="!location?.machine.online || busy" @click="restoreInlineSession">{{ t('agent.restore') }}</UiButton>
+          <UiButton v-if="archiveState === 'archived'" size="sm" type="button" class="shrink-0" :disabled="!location?.machine.online || busy" @click="requestRestore(false)">{{ t('agent.restore') }}</UiButton>
         </AgentNotice>
         <ErrorNotice v-if="snapshot.session.lifecycle === 'provision_failed'" :title="t('agent.lifecycle.provision_failed')" :error="snapshot.session.error" />
         <AgentNotice v-else-if="snapshot.session.lifecycle === 'deleting'" tone="progress" :text="t(`agent.lifecycle.${snapshot.session.lifecycle}`)" :detail="snapshot.session.error" />
@@ -540,16 +584,16 @@ function restoreSessionMenuFocus(event: Event): void { event.preventDefault(); s
         <AgentNotice v-if="additionalDirectoriesUnavailable" tone="warning" :text="t('agent.additionalDirectoriesUnavailable')" :detail="location?.worktree?.directories[0]?.path" />
         <AgentNotice v-if="run?.state === 'stopping'" tone="progress" :text="t(`agent.runState.${run.state}`)" />
         <AgentNotice v-else-if="resumeUnavailable && !runActive && snapshot.session.lifecycle === 'ready'" :text="t('agent.resumeUnavailable')" />
-        <AgentPermissions :permissions="snapshot.permissions" :disabled="!active || !connected || busy || !!view?.syncing || !!view?.error" @respond="(id, option) => action(() => agents.respond(sessionId!, id, option))" />
+        <AgentPermissions :permissions="snapshot.permissions" :disabled="!active || !connected || busy || running.has('permission') || !!view?.syncing || !!view?.error" @respond="(id, option) => action(() => agents.respond(sessionId!, id, option), 'permission')" />
         <SessionAllowance :snapshot="snapshot" />
-        <AgentBacklog :inputs="snapshot.inputs" :exclude-input-ids="promotedInputIds" :can-steer="canSteer" :disabled="!active || !connected || busy || !!view?.syncing || !!view?.error" @steer="id => action(() => agents.steer(sessionId!, id, activeTurn!.id))" @withdraw="id => action(() => agents.withdraw(sessionId!, id))" @retry="id => action(() => agents.retry(sessionId!, id))" />
+        <AgentBacklog :inputs="snapshot.inputs" :pending-actions="running" :exclude-input-ids="promotedInputIds" :can-steer="canSteer" :disabled="!active || !connected || busy || !!view?.syncing || !!view?.error" @steer="id => action(() => agents.steer(sessionId!, id, activeTurn!.id), `input:${id}`)" @withdraw="id => action(() => agents.withdraw(sessionId!, id), `input:${id}`)" @retry="id => action(() => agents.retry(sessionId!, id), `input:${id}`)" />
       </template>
     </template>
     <template #composer>
-      <SessionComposer v-if="active" ref="composer" v-model="draft" v-model:attachments="attachments" v-model:mentions="mentions" v-model:context="sessionContext" v-model:base-branch="baseBranch" v-model:base-revisions="baseRevisions" v-model:cwd="workingDirectory" :location="location" :usage="sessionId ? usage : undefined" :disabled="composerDisabled" :submitting="busy || (!!sessionId && !!agents.preparingDrafts[sessionId])" :show-target="!sessionId" :active-turn="!!activeTurn" :can-steer="canSteer" :can-cancel="!!sessionId && !!activeTurn && activeTurn.state !== 'cancelling' && connected && !busy && !view?.syncing && !view?.error" @submit="submit" @cancel="sessionId && activeTurn && action(() => agents.cancel(sessionId!, activeTurn!.id))" />
+      <SessionComposer v-if="active" ref="composer" v-model="draft" v-model:attachments="attachments" v-model:mentions="mentions" v-model:context="sessionContext" v-model:base-branch="baseBranch" v-model:base-revisions="baseRevisions" v-model:cwd="workingDirectory" :location="location" :connection-status="connectionStatus" :connection-error-open="connectionErrorOpen" :usage="sessionId ? usage : undefined" :disabled="composerDisabled" :backlog-only="view?.loading || view?.syncing" :submitting="busy || sending" :show-target="!sessionId" :active-turn="!!activeTurn" :can-steer="canSteer" :can-cancel="!!sessionId && !!activeTurn && activeTurn.state !== 'cancelling' && connected && !busy && !running.has('cancel') && !view?.syncing && !view?.error" @submit="submit" @cancel="sessionId && activeTurn && action(() => agents.cancel(sessionId!, activeTurn!.id), 'cancel')" @toggle-connection-error="connectionErrorOpen = !connectionErrorOpen" />
     </template>
   </SessionConversationPane>
-  <RenameSessionDialog v-if="sessionId && renameOpen && snapshot" :key="sessionId" :title="snapshot.session.title" :disabled="!location?.machine.online" :confirm="title => agents.rename(sessionId!, title)" @close="renameOpen = false" />
+  <RenameSessionDialog v-if="sessionId && renameOpen && snapshot" :key="sessionId" :session-id="sessionId" :title="snapshot.session.title" :disabled="!location?.machine.online" :confirm="title => agents.rename(sessionId!, title)" @close="renameOpen = false" />
   <ForkSessionDialog v-if="sessionId && forkOpen && snapshot" :key="sessionId" :context="forkContext" :allow-worktree="!!forkWorkspaceId" :retrying="!!pendingFork" :disabled="(!pendingFork && !canFork) || forkDisabled || !location?.machine.online || busy" :confirm="fork" @close="closeFork" />
   <LocalDaemonRecoveryDialog
     v-if="showingLocalDaemonRecovery"

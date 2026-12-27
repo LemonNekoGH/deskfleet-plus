@@ -488,6 +488,25 @@ credential setup and have no built-in login action; clear the path to use the bu
 Bundled version detection allows 30 seconds for cold startup. Timeouts and
 launch failures surface as detection errors rather than missing installations.
 
+On Windows the bundled ACP profile checks the session workspace before the
+first `workspace-write` PowerShell call. A user can have Modify access yet lack
+`WRITE_OWNER`, which Windows requires to set the sandbox's Low integrity label.
+The check covers the root and samples up to 64 immediate children. When the
+owner already has the required rights, the provider applies DSH's normal
+standing grant and checks the result before dispatch. Windows can label the
+root while leaving an existing child at a higher integrity level.
+
+For an affected owner-managed local workspace, the provider requests manual
+approval before running the command. Approval lets it temporarily grant the
+owner inheritable `WRITE_OWNER`, apply the normal DSH workspace rules and
+remove the temporary entry. The DSH capability, delete protection and Low
+label remain across sessions. A forced process termination during setup can
+interrupt cleanup. Parallel calls share the pending setup. An explicit
+rejection blocks that shell setup for the live session. If approval is
+cancelled or unavailable, or setup fails, a later call can request approval
+again. The agent can still use its file tools. Read-only sessions, custom
+runners and external installations keep their existing behavior.
+
 The Antigravity template runs the native
 [Antigravity CLI ACP server](https://antigravity.google/docs/cli/acp/) as
 `` `<binary> acp` ``, with `agy` as the default executable. Settings installs
@@ -742,6 +761,23 @@ timestamp. Those tombstones survive stale history and catalog replay; physical
 history cleanup is deferred. Session creation can retry history synchronization
 after its ID has reached the central catalog.
 
+The daemon retires outstanding catalog, head and resumable history sends on
+disconnect. A replacement connection can bootstrap before an old response
+returns. Only the current send can acknowledge membership or consume a dirty
+head, and only if its local change token still matches. When a new revision
+waits behind a catalog or head send for 500 ms, the scheduler cancels that send
+and schedules the latest state. It waits for a success before allowing another
+replacement. Schedules and hosted reports retain ordered delivery.
+
+The initial index compares local and Central progress for the registration.
+Automatic history passes reuse the admitted ID set and visit only dirty IDs,
+unfinished pages and due retries. Allocation and a receipt committed without
+an event wake that Session independently of provider startup. A membership
+change can retire IDs while a page is being sent. The next pass removes
+their cursors after the active pass has released them. Explicit drains
+still read the journal list. A fresh handshake recovers from a lost reply
+using the committed event, snapshot and receipt watermarks separately.
+
 The catalog transaction maintains `cp_catalog_members` per registration.
 Before the first complete inventory, uploads serialize with catalog writes.
 Afterward, a key-share lock preserves registration identity while the Session
@@ -767,6 +803,14 @@ omits the ID, or an acknowledged deletion, still clears it. Metadata follows the
 newest observed Session event sequence even while an older conversation snapshot
 or missing history pages are loading, so titles and archive state cannot regress
 during reconciliation.
+
+When a refresh reaches an offline reader already loading a checkpoint, the
+reader coalesces those hints into one follow-up check after that load. An
+unchanged partial checkpoint does not trigger polling. After transport retries
+are exhausted, transient summary failures stay pending by registration and
+Session. Retries back off from 500 ms to 30 seconds, with up to four concurrent
+retries per store. A new hint can satisfy the retry early. A missing filtered
+row gets at most three background rechecks and cannot establish deletion.
 
 Session metadata also owns shared unread state. Each live turn that finishes,
 is cancelled, fails, or is interrupted records its terminal event sequence in
@@ -1077,11 +1121,13 @@ are not recorded as making a decision. Standard selected responses are also
 supported and yield `_deskfleet/permission/receipt` notifications.
 
 The composer's YOLO toggle requires confirmation before activation, warning that
-all Agent permission requests in the Session will be approved automatically,
-including requests already pending. Enabling YOLO persists the flag and
+the Session will approve Agent permission requests automatically, including
+requests already pending. Requests marked `_meta["deskfleet/requireManualApproval"]`
+remain pending for an explicit response, including Windows DSH sandbox repair.
+Enabling YOLO persists the flag and
 authorizing actor on the Session via `_deskfleet/session/create` or
 `_deskfleet/session/yolo` so it remains active across connected and
-disconnected clients. The daemon immediately approves any pending requests and
+disconnected clients. The daemon immediately approves eligible pending requests and
 subsequent `session/request_permission` calls by selecting the offered
 `allow_once` option, falling back to `allow_always`, attributed to the
 authorizing actor. Cancelling the confirmation leaves YOLO disabled; turning it
@@ -1539,9 +1585,18 @@ as its snapshot watermark. The first read ends at this watermark, covering
 up to 1,000 events with a 256 KiB wire target. It prefers the last three
 completed turns and any active turn when a safe boundary exists. The daemon
 can read backward from the checkpoint, including within a single long turn.
+If the suffix contains only controls or a late delivery receipt, the viewer
+can read preceding pages within the same range. It stops at the completed
+turn's dispatch or acceptance, or at visible output for a running turn.
+The backward pass has an eight-page limit and the same 2 MiB staging
+budget. A failed optional page leaves the verified suffix readable.
+When a turn's dispatch is outside the window, a receipt after its output
+cannot start a duplicate response.
 Only a consistent snapshot permits advancing past an unloaded prefix. The
 remote preview uses a separate `preview=true` read that bounds the suffix
-to 256 KiB of PostgreSQL event text and never advances the live cursor.
+to 256 KiB of PostgreSQL event text per page. If a single oversized row
+cannot fit, the preview requests its first display part. Previews never
+advance the live cursor.
 Compact snapshots keep turn metadata, the latest run, actionable inputs
 and short labels for older or oversized delivered inputs. Viewer history
 can return a `historyPart` with an index and count. Large bodies use
@@ -1556,15 +1611,25 @@ replaces the previous part without changing the committed event.
 Full snapshots and original event bodies remain available to other readers.
 
 When the Machine is offline, Central applies a compact snapshot projection
-and limits each requested viewer range in PostgreSQL. The initial request
+and limits each requested viewer range in PostgreSQL. The snapshot can
+lead the replicated events. Both previews and offline reads stop at the
+earlier of the snapshot sequence and Central's contiguous event watermark.
+The viewer keeps the snapshot sequence and follows the available tail so
+reconnecting can catch up without a manual jump. The initial request
 can return a suffix. Earlier ranges advance forward in contiguous order,
 including one oversized event split into display pages. A page containing a
 large control is display-only. A newer authoritative snapshot must cover
 that sequence before the viewer can acknowledge the state change.
 
 The live journal covers a contiguous suffix `(historyAfter, historySeq]`.
-Live events beyond that suffix trigger gap recovery. An earlier reader window
-can move independently without replaying command side effects. A read receipt
+Live events beyond that suffix trigger gap recovery. Once the cursor is
+established, events beyond a gap stay buffered until it closes. An outstanding
+gap prevents writing the journal to the conversation cache. A cached
+preview stops at the first missing event. A jump to the latest page and
+forward paging at that gap share the live repair. If live events catch up
+first, the reader can continue without waiting for the repair response.
+An earlier reader window can move independently without replaying command
+side effects. A read receipt
 requires the displayed live suffix to cover the completion. Paging uses groups
 of up to six turns or 3,000 events, with up to two parallel reads targeting
 256 KiB each. The reader prefers complete turns and keeps the scroll anchor
@@ -1573,8 +1638,22 @@ JSON and includes a 2 MiB live suffix, a 2.25 MiB reader, a 2 MiB staged
 replacement, both in-flight reads, volatile previews and a display batch.
 The limit measures event data separately from snapshots, indexes and
 renderer heap usage. Automatic paging to fill a short viewport only adds
-events that fit alongside the displayed history. Scroll adjustments that keep a row in place
-after a page change or a new measurement do not trigger edge paging.
+events that fit alongside the displayed history. An explicit scroll crosses
+pages at the viewport edge. Wheel, keyboard and touch gestures there can
+page even if a short window has no scrollbar. Leaving the edge during a
+read cancels the swap. Scroll adjustments after a page change or a new
+measurement do not trigger edge paging. Jumping to the latest message
+supersedes an outstanding search or reading-position lookup even if the
+window is already attached. A failed lookup leaves both edges usable.
+The journal publishes an already fitted page without cutting it again from
+the live end. A prepend normally retains the visible row. If prepending
+chunks changes the response row key but preserves the whole suffix, the
+reader keeps its distance from the end. When a long response cannot fit,
+the windows meet at the next event and the reader lands at the adjoining
+edge of the new window.
+Explicit paging in either direction keeps the next adjacent event in view
+even if an old input anchor or a complete turn would exclude it. Moving
+the anchor while that page loads takes precedence.
 The reader assembles pages, measures cold events and prepares the conversation
 in batches with a 4 ms target. Ordinary scheduled tasks allow animation callbacks
 and display timers to run between batches. The reader rechecks the request,
@@ -1661,6 +1740,10 @@ from Session/run/turn state and retains drafts during navigation. Response loss
 leaves a visible operation with its original UUID; checking the result queries
 the daemon instead of blindly submitting again. Receiving an accepted input
 clears only the matching draft, preserving edits made while sending.
+While resolving references, the Session holds the draft across composer
+remounts. The pending operation takes over before that guard is released.
+A late receipt check refreshes the Session only if it is still active.
+It cannot select that Session or evict another reader's pending load.
 
 The Changes tab reads live Git state through the same connection. Its polling
 belongs to the visible panel and pauses when the window is hidden. After each

@@ -1,11 +1,16 @@
 import assert from "node:assert/strict"
-import { execFileSync, spawn } from "node:child_process"
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
+import type { EventEmitter } from "node:events"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { Readable, Writable } from "node:stream"
 import * as acp from "@agentclientprotocol/sdk/unstable"
 import { configureDshRuntime, dshAccountProcess, dshAcpProcess, sourceDshRuntime, type DshRuntime } from "./src/index.ts"
+
+// Each probe starts a fresh x64 Electron process and loads DSH plugins under Rosetta.
+const translated = process.platform === "darwin" && process.arch === "arm64" && process.env.DESKFLEET_BUILD_PLATFORM === "macos-x64"
+const probeTimeout = translated ? 90_000 : 30_000
 
 /** Exercise the selected host with no system Node/npm/dsh, credentials, or model request. */
 export async function smokeDsh(runtime: DshRuntime): Promise<void> {
@@ -20,12 +25,12 @@ export async function smokeDsh(runtime: DshRuntime): Promise<void> {
     configureDshRuntime(runtime)
     const manifest = JSON.parse(await readFile(join(dirname(runtime.entryPoint), "../package.json"), "utf8")) as { version: string }
     const version = execFileSync(runtime.command, [...runtime.args ?? [], runtime.entryPoint, "--version"], {
-      env, cwd: home, encoding: "utf8", timeout: 30_000, windowsHide: true,
+      env, cwd: home, encoding: "utf8", timeout: probeTimeout, windowsHide: true,
     }).trim()
     assert.equal(version, manifest.version)
     const probe = dshAccountProcess("status", env)
     assert.deepEqual(JSON.parse(execFileSync(probe.command, probe.args ?? [], {
-      env: { ...env, ...probe.env }, cwd: home, encoding: "utf8", timeout: 30_000, windowsHide: true,
+      env: { ...env, ...probe.env }, cwd: home, encoding: "utf8", timeout: probeTimeout, windowsHide: true,
     })), { auth: "unauthenticated" })
     smokeNativeHelpers(runtime, env, home)
     await smokeAcp(runtime, env, home)
@@ -75,7 +80,7 @@ function smokeNativeHelpers(runtime: DshRuntime, env: NodeJS.ProcessEnv, cwd: st
     })().then(() => {
       process.stdout.write('deskfleet-dsh-native-ok');
     }, error => { console.error(error); process.exitCode = 1; });
-  `, runtime.entryPoint], { env, cwd, encoding: "utf8", timeout: 30_000, windowsHide: true })
+  `, runtime.entryPoint], { env, cwd, encoding: "utf8", timeout: probeTimeout, windowsHide: true })
   assert.equal(output, "deskfleet-dsh-native-ok")
 }
 
@@ -85,6 +90,15 @@ async function smokeAcp(runtime: DshRuntime, env: NodeJS.ProcessEnv, cwd: string
   const child = spawn(launch.command, launch.args ?? [], {
     env: { ...env, ...launch.env }, cwd, windowsHide: true, stdio: ["pipe", "pipe", "inherit"],
   })
+  await checkDshAcp(child, cwd, translated)
+}
+
+type AcpChild = Pick<ChildProcessWithoutNullStreams, "stdin" | "stdout" | "kill"> & Pick<EventEmitter, "once">
+
+/** Exercise a fresh DSH profile and require a clean exit after stdin EOF. */
+export async function checkDshAcp(child: AcpChild, cwd: string, underRosetta: boolean): Promise<void> {
+  const start = performance.now()
+  const elapsed = () => `${Math.round(performance.now() - start)}ms`
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolveExit => {
     child.once("close", (code, signal) => resolveExit({ code, signal }))
   })
@@ -93,23 +107,38 @@ async function smokeAcp(runtime: DshRuntime, env: NodeJS.ProcessEnv, cwd: string
   ))
   child.once("error", error => connection.close(error))
   child.once("exit", (code, signal) => connection.close(new Error(`dsh ACP exited (${signal ?? code})`)))
-  const deadline = setTimeout(() => connection.close(new Error("dsh ACP smoke timed out")), 30_000)
+  // Cold profile startup under Rosetta exceeded three minutes on hosted macOS.
+  let phase = "initialize"
+  const deadline = setTimeout(() => connection.close(new Error(`dsh ACP ${phase} timed out after ${elapsed()}`)),
+    underRosetta ? 300_000 : 30_000)
   try {
     const initialization = await connection.agent.request(acp.methods.agent.initialize, {
       protocolVersion: acp.PROTOCOL_VERSION, clientInfo: { name: "deskfleet-dsh-smoke", version: "1" }, clientCapabilities: {},
     })
     assert.match(initialization.agentInfo?.name ?? "", /dsh|deepseek/iu)
     assert.equal(initialization.protocolVersion, acp.PROTOCOL_VERSION)
+    console.log(`dsh ACP initialized after ${elapsed()}`)
+    phase = "newSession"
     const session = await connection.agent.request(acp.methods.agent.session.new, { cwd, mcpServers: [] })
     assert.ok(session.sessionId)
+    console.log(`dsh ACP session created after ${elapsed()}`)
   } finally {
     clearTimeout(deadline)
+    const disconnect = performance.now()
     child.stdin.end()
     connection.close()
-    const shutdown = setTimeout(() => child.kill("SIGKILL"), 5_000)
-    try { assert.deepEqual(await exited, { code: 0, signal: null }, "dsh must exit cleanly after ACP disconnect") }
-    finally { clearTimeout(shutdown) }
+    // DSH starts its own five-second disposal timer only once it receives EOF.
+    // Allow time for delivery and process exit before enforcing our outer limit.
+    const shutdown = setTimeout(() => {
+      console.error("dsh ACP shutdown timed out, sending SIGKILL")
+      child.kill("SIGKILL")
+    }, underRosetta ? 30_000 : 10_000)
+    const { code, signal } = await exited
+    clearTimeout(shutdown)
+    console.log(`dsh ACP closed ${Math.round(performance.now() - disconnect)}ms after disconnect (${signal ?? code})`)
   }
+  // A forced shutdown on timeout must preserve the original ACP failure.
+  assert.deepEqual(await exited, { code: 0, signal: null }, "dsh must exit cleanly after ACP disconnect")
 }
 
 if (import.meta.main) await smokeDsh(sourceDshRuntime())

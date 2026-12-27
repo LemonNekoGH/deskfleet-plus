@@ -9,6 +9,11 @@ import type { AgentConfiguration } from "@deskfleet/protocol/agent-configuration
 import { agentElicitation, agentEvent, agentInput, agentPermission, agentSnapshot, actor } from "../test/agent.ts"
 import { catalogFixture } from "../test/catalog.ts"
 import { deferred } from "../test/desktop-media.ts"
+import { historyPeer, historyTraces } from "../test/session-history-replay.ts"
+import { replayReader, type ReaderStep } from "../test/session-reader-replay.ts"
+import { quintTraces } from "../../../../scripts/quint-traces.ts"
+import { replayInventory, type InventoryStep } from "../test/session-inventory-replay.ts"
+import { replaySessionProgress, type SessionProgressStep } from "../test/session-progress-replay.ts"
 import { useAgentSessionsStore } from "./agent-sessions.ts"
 import { eventBytes, liveBytes, readerBytes } from "./agent-history-turns.ts"
 import { useConversationHistory } from "../composables/useConversationHistory.ts"
@@ -16,6 +21,7 @@ import { useProvidersStore } from "./providers.ts"
 import { client as platformClient } from "@deskfleet/client/platform"
 import { captureAnalyticsContext, trackEvent } from "../services/analytics.ts"
 import { RelayConnectionError, type RelayDeniedReason } from "@deskfleet/client/relay"
+import { HttpError } from "@deskfleet/client/request-diagnostics"
 import { projectConversation, promotedPendingInputs } from "../services/agent-conversation.ts"
 import { createAgentUsageSelector } from "../services/agent-usage.ts"
 vi.mock("../services/analytics.ts", () => { const trackEvent = vi.fn(); return { trackEvent, captureAnalyticsContext: vi.fn(() => trackEvent) } })
@@ -1078,6 +1084,38 @@ test("a lost submission response preserves its operation ID and clears only the 
   expect(mock.call.mock.calls.filter(([method]) => method === "_deskfleet/input/submit")).toHaveLength(1)
 })
 
+test.each(["reopen", "event", "check", "replay"])("a confirmed submission survives a later lost response (%s)", async path => {
+  const store = useAgentSessionsStore()
+  await store.open("30")
+  const response = deferred<never>()
+  mock.call.mockReturnValueOnce(response.promise)
+  store.drafts["30"] = "First"
+  const submission = store.submit("30", "First", "backlog")
+  await flushPromises()
+  const operation = Object.values(store.operations)[0]!
+  const receipt = { operationId: operation.operationId, commandId: "50", sessionId: "30" }
+  const completed: AgentCommand = { id: receipt.commandId, operationId: receipt.operationId, actor, sessionId: "30",
+    method: operation.method, params: operation.params, isCanonical: true, status: "completed", receivedAt: "now" }
+  const full = { ...receipt, inputId: "40" }
+  if (path === "reopen") {
+    const normal = mock.call.getMockImplementation()!
+    mock.call.mockImplementation((method, params) => method === "_deskfleet/command/get" ? { ...completed, result: full } : normal(method, params))
+    await store.open("30")
+  } else if (path === "event") receive(agentEvent(1, "command", completed))
+  else {
+    if (path === "replay") mock.call.mockResolvedValueOnce(null).mockResolvedValueOnce(full)
+    else mock.call.mockResolvedValueOnce(completed)
+    await store.checkOperation(operation.operationId)
+  }
+  await flushPromises()
+  expect(store.operations).toEqual({})
+  expect(store.drafts["30"]).toBe("")
+  store.drafts["30"] = "Second"
+  response.reject(new Error("Lost response"))
+  await expect(submission).resolves.toEqual(path === "reopen" || path === "replay" ? full : receipt)
+  expect(store.drafts["30"]).toBe("Second")
+})
+
 test("explicit check reuses an unknown operation's exact params instead of allocating another input", async () => {
   const store = useAgentSessionsStore(); await store.open("30")
   mock.call.mockRejectedValueOnce(new Error("Lost response"))
@@ -1470,6 +1508,14 @@ test("catalog activity updates unopened sessions and yields only to newer live s
   } finally { platformClient.agent.history = previous }
 })
 
+for (const { file, steps } of quintTraces<InventoryStep>("client_session_inventory")) {
+  test(`Quint Session inventory ${file}`, () => replayInventory(steps))
+}
+
+for (const { file, steps } of quintTraces<SessionProgressStep>("client_session_progress")) {
+  test(`Quint Session progress ${file}`, () => replaySessionProgress(steps))
+}
+
 test("a Session notification shows central state while a full archive read is still pending", async () => {
   vi.useFakeTimers()
   const { history, control } = platformClient.agent
@@ -1613,6 +1659,28 @@ test.each(["history", "catalog"] as const)("a notification during a failed %s re
   } finally { platformClient.agent.history = previous }
 })
 
+test("a successful hint for another Session cannot consume a failed background refresh", async () => {
+  vi.useFakeTimers()
+  const previous = platformClient.agent.history
+  const { session } = agentSnapshot()
+  const list = vi.fn().mockRejectedValueOnce(new HttpError(503, "HTTP 503"))
+    .mockResolvedValueOnce([{ ...session, id: "31" }])
+    .mockResolvedValue([{ ...session, lastEventSeq: "11" }])
+  platformClient.agent.history = { available: () => true, list, snapshot: async () => agentSnapshot(), events: async () => [] }
+  try {
+    const store = useAgentSessionsStore()
+    store.sessions[session.id] = { ...session, lastEventSeq: "10" }
+    await store.refresh(session.id, { background: true })
+    await store.refresh("31", { background: true })
+    expect(store.sessions["31"]).toBeDefined()
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(store.sessions[session.id]?.lastEventSeq).toBe("11")
+    expect(list).toHaveBeenCalledTimes(3)
+    expect(list).toHaveBeenLastCalledWith({ sessionId: session.id, background: true })
+    expect(store.error).toBeNull()
+  } finally { platformClient.agent.history = previous }
+})
+
 test("a failed refresh waits for another request and clears its error after recovery", async () => {
   const previous = platformClient.agent.history
   const list = vi.fn().mockRejectedValueOnce(new RelayConnectionError("turn_quota_exhausted")).mockResolvedValue([agentSnapshot().session])
@@ -1629,6 +1697,77 @@ test("a failed refresh waits for another request and clears its error after reco
     expect(store.error).toBeNull()
     expect(store.relayDeniedReason).toBeUndefined()
   } finally { platformClient.agent.history = previous }
+})
+
+test("a filtered miss waits briefly for replication without treating silence as a deletion", async () => {
+  vi.useFakeTimers()
+  const previous = platformClient.agent.history
+  const { session } = agentSnapshot()
+  const list = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([session]).mockResolvedValue([])
+  platformClient.agent.history = { available: () => true, list, snapshot: async () => agentSnapshot(), events: async () => [] }
+  try {
+    const store = useAgentSessionsStore()
+    await store.refresh(session.id, { background: true })
+    await vi.advanceTimersByTimeAsync(500)
+    expect(store.sessions[session.id]).toEqual(session)
+    await store.refresh(session.id, { background: true })
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(store.sessions[session.id]).toEqual(session)
+    expect(list).toHaveBeenCalledTimes(6)
+    expect(platformClient.catalog.list).not.toHaveBeenCalled()
+  } finally { platformClient.agent.history = previous }
+})
+
+test("scoped retries back off through a long outage, stop on permanent refusal and end on disposal", async () => {
+  vi.useFakeTimers()
+  const previous = platformClient.agent.history
+  const list = vi.fn().mockRejectedValue(new HttpError(503, "Unavailable"))
+  platformClient.agent.history = { available: () => true, list, snapshot: async () => agentSnapshot(), events: async () => [] }
+  try {
+    const store = useAgentSessionsStore()
+    await store.refresh("30", { background: true })
+    await vi.advanceTimersByTimeAsync(31_500)
+    expect(list).toHaveBeenCalledTimes(7)
+    list.mockRejectedValueOnce(new HttpError(403, "Forbidden"))
+    await vi.advanceTimersByTimeAsync(90_000)
+    expect(list).toHaveBeenCalledTimes(8)
+    expect(store.error).toBe("Forbidden")
+    await store.refresh("31", { background: true })
+    store.$dispose()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(list).toHaveBeenCalledTimes(9)
+  } finally { platformClient.agent.history = previous }
+})
+
+test("a burst of failed hints limits concurrent retries and drains the remaining Sessions", async () => {
+  vi.useFakeTimers()
+  const previous = platformClient.agent.history
+  const { session } = agentSnapshot()
+  const gate = Promise.withResolvers<void>()
+  const ids = Array.from({ length: 9 }, (_, index) => String(30 + index))
+  const retried: string[] = []
+  let unavailable = true
+  platformClient.agent.history = {
+    available: () => true, snapshot: async () => agentSnapshot(), events: async () => [],
+    list: async options => {
+      if (unavailable) throw new HttpError(503, "Unavailable")
+      const id = options?.sessionId ?? "unexpected scope"
+      retried.push(id)
+      await gate.promise
+      return [{ ...session, id }]
+    },
+  }
+  try {
+    const store = useAgentSessionsStore()
+    await Promise.all(ids.map(id => store.refresh(id, { background: true })))
+    unavailable = false
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(retried).toHaveLength(4)
+    gate.resolve()
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(retried).toEqual(ids)
+    expect(Object.keys(store.sessions)).toEqual(ids)
+  } finally { gate.resolve(); platformClient.agent.history = previous }
 })
 
 test("successful history refresh preserves a newer live connection error", async () => {
@@ -2091,6 +2230,33 @@ test("disk history stays visible until the complete authoritative history replac
   expect(mock.call).toHaveBeenCalledWith("_deskfleet/session/history", { sessionId: "30", afterSeq: "0", limit: 1000 })
 })
 
+test("a cached tail hides a gap until the missing notification joins both sides", async () => {
+  const snapshot = agentSnapshot()
+  snapshot.session.lastEventSeq = "3"
+  const subscribed = deferred<typeof snapshot>()
+  const cached = textChunk(3, "before")
+  const missing = agentEvent(4, "input", agentInput({ acceptedSeq: "4" }))
+  const late = textChunk(5, "after")
+  // Older clients could save an event beyond the snapshot and a missing input.
+  const { store } = cachedStore({ read: async () => ({ snapshot, events: [cached, late] }) })
+  mock.call.mockImplementation(async method => method === "_deskfleet/session/subscribe" ? subscribed.promise : {})
+  const opening = store.open("30")
+  try {
+    await flushPromises()
+    const view = store.views["30"]!
+    expect(view.events).toEqual([cached])
+    receive(agentEvent(6, "permission", agentPermission()))
+    expect(view.events).toEqual([cached])
+    receive(late)
+    receive(missing)
+    expect(view.events.map(event => event.seq)).toEqual(["3", "4", "5", "6"])
+    expect(view.historySeq).toBe("0")
+  } finally {
+    subscribed.reject(new Error("offline"))
+    await opening
+  }
+})
+
 test("a disk preview can fill the wait after subscribe without replacing live state or acknowledging it", async () => {
   const disk = deferred<{ snapshot: ReturnType<typeof agentSnapshot>; events: AgentEvent[] }>()
   const page = deferred<AgentEvent[]>()
@@ -2242,6 +2408,89 @@ test("a million-event uninterrupted turn opens from the checkpoint and pages fro
   check()
 })
 
+test.each([3, 4, 5])("a short tail starting at %i restores the reply before its delivery receipt", async first => {
+  accelerated = ranges = true
+  const { snapshot } = pagedSession(1)
+  const input = snapshot.inputs[0]!
+  const events = [
+    agentEvent(1, "input", { ...input, state: "pending" }),
+    agentEvent(2, "input", { ...input, state: "dispatching" }),
+    agentEvent(3, "acp", { sessionId: "provider-session", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "last answer" } } }),
+    agentEvent(4, "input", input),
+    agentEvent(5, "turn", snapshot.turns[0]!),
+  ]
+  snapshot.session.lastEventSeq = "5"
+  mock.call.mockImplementation(async (method, params) => {
+    if (method === "_deskfleet/session/subscribe") return structuredClone(snapshot)
+    if (method !== "_deskfleet/session/history") return {}
+    const end = Number(params.afterSeq) + params.limit
+    return events.slice(params.tail ? end === 5 ? first - 1 : Math.max(0, end - 2) : Number(params.afterSeq), end)
+  })
+  const store = useAgentSessionsStore()
+  await store.open("30")
+  const view = store.views["30"]!
+  expect(view).toMatchObject({ error: null, historySeq: "5", hasLater: false })
+  expect(projectConversation(view.events, snapshot).map(entry => entry.kind)).toEqual(["input", "message", "turn"])
+  receive(agentEvent(6, "session", { ...snapshot.session, lastEventSeq: "6" }))
+  expect(view.events.at(-1)?.seq).toBe("6")
+})
+
+test.each(["available", "empty"])("an empty first tail page falls back to an %s forward page before advancing the cursor", async forward => {
+  accelerated = ranges = true
+  const { snapshot, events, load } = pagedSession(1)
+  const reads: string[] = []
+  mock.call.mockImplementation(async (method, params) => {
+    if (method === "_deskfleet/session/subscribe") return snapshot
+    if (method !== "_deskfleet/session/history") return {}
+    reads.push(`${params.tail ? "tail" : "forward"}:${params.afterSeq}`)
+    return params.tail || forward === "empty" ? [] : load(params.afterSeq, params.limit)
+  })
+  const store = useAgentSessionsStore()
+  await store.open("30")
+  const view = store.views["30"]!
+  if (forward === "empty") {
+    expect(view).toMatchObject({ historySeq: "0", events: [], error: expect.stringContaining("incomplete") })
+  } else {
+    expect(view).toMatchObject({ historySeq: "2", events, error: null })
+  }
+  expect(reads).toEqual(["tail:0", "forward:0"])
+})
+
+test("a running turn opens at the latest output without serially loading all earlier pages", async () => {
+  accelerated = ranges = true
+  const { snapshot } = pagedSession(1)
+  snapshot.session.lastEventSeq = "800"
+  snapshot.turns[0]!.state = "running"
+  snapshot.turns[0]!.endedAt = undefined
+  mock.call.mockImplementation(async method => method === "_deskfleet/session/subscribe" ? snapshot
+    : method === "_deskfleet/session/history" ? [textChunk(800, "latest")] : {})
+  const store = useAgentSessionsStore()
+  await store.open("30")
+  expect(store.views["30"]).toMatchObject({ historyAfter: "799", historySeq: "800", error: null })
+  expect(mock.call.mock.calls.filter(([method]) => method === "_deskfleet/session/history")).toHaveLength(1)
+})
+
+test("a failed earlier read cannot discard a verified reply or prevent retrying its prefix", async () => {
+  accelerated = ranges = true
+  const { snapshot, events } = pagedSession(1)
+  const last = textChunk(2, "response")
+  const terminal = agentEvent(3, "turn", snapshot.turns[0]!)
+  snapshot.session.lastEventSeq = "3"
+  mock.call.mockImplementation(async (method, params) => {
+    if (method === "_deskfleet/session/subscribe") return snapshot
+    if (method !== "_deskfleet/session/history") return {}
+    if (params.limit === 3) return [last, terminal]
+    if (params.tail) throw new Error("Earlier page unavailable")
+    return [events[0]]
+  })
+  const store = useAgentSessionsStore()
+  await store.open("30")
+  const view = store.views["30"]!
+  expect(view).toMatchObject({ error: null, historySeq: "3", hasEarlier: true, events: [last, terminal] })
+  expect(await store.pageHistory("30", "earlier")).toBe(true)
+  expect(view.events).toEqual([events[0], last, terminal])
+})
+
 test("hard byte limits apply inside one turn on open and live append", async () => {
   accelerated = true
   const { snapshot, events } = pagedSession(1)
@@ -2294,6 +2543,260 @@ test("offline restoration requests a bounded suffix and pages a single body by s
     expect(store.views["30"]).toMatchObject({ historyAfter: "999999", historySeq: "1000000" })
     expect(await store.readHistoryPart("30", "1000000", 1)).toBe("next")
     expect(events).toHaveBeenLastCalledWith("30", "999999", 1, false, 1, undefined)
+  } finally { platformClient.agent.history = previous }
+})
+
+test.each([
+  { through: 1, release: false },
+  { through: 2, release: false },
+  { through: 2, release: true },
+])("an in-flight offline page preserves the last hint through $through until release=$release", async ({ through, release }) => {
+  const previous = platformClient.agent.history
+  const snapshot = agentSnapshot()
+  snapshot.session.lastEventSeq = "2"
+  const first = Promise.withResolvers<AgentEvent[]>()
+  const snapshotWithProgress = vi.fn().mockResolvedValueOnce({ snapshot, lastEventSeq: "1" })
+    .mockResolvedValue({ snapshot, lastEventSeq: String(through) })
+  const events = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue([textChunk(2, "second")])
+  platformClient.agent.history = {
+    available: () => false, list: async () => [snapshot.session], snapshot: async () => snapshot, snapshotWithProgress, events,
+  }
+  try {
+    const store = useAgentSessionsStore()
+    const loading = store.open("30")
+    await flushPromises()
+    expect(events).toHaveBeenCalledOnce()
+    const hint = store.refresh("30", { background: true })
+    await flushPromises()
+    const duplicate = store.refresh("30", { background: true })
+    await flushPromises()
+    if (release) store.releaseHistory("30")
+    first.resolve([textChunk(1, "first")])
+    await Promise.all([loading, hint, duplicate])
+    if (release) {
+      expect(snapshotWithProgress).toHaveBeenCalledOnce()
+      expect(events).toHaveBeenCalledOnce()
+      return
+    }
+    const view = store.views["30"]!
+    expect(view).toMatchObject({ historySeq: String(through), snapshotSeq: "2", error: null })
+    expect(view.events.at(-1)?.seq).toBe(String(through))
+    expect(snapshotWithProgress).toHaveBeenCalledTimes(2)
+    expect(events).toHaveBeenCalledTimes(through)
+  } finally { platformClient.agent.history = previous }
+})
+
+test("the active reader can catch up before a trailing scoped refresh completes", async () => {
+  const previous = platformClient.agent.history
+  const snapshot = agentSnapshot()
+  snapshot.session.lastEventSeq = "2"
+  const slow = Promise.withResolvers<typeof snapshot.session[]>()
+  const list = vi.fn().mockResolvedValueOnce([snapshot.session]).mockReturnValueOnce(slow.promise)
+  const snapshotWithProgress = vi.fn().mockResolvedValueOnce({ snapshot, lastEventSeq: "1" })
+    .mockResolvedValue({ snapshot, lastEventSeq: "2" })
+  platformClient.agent.history = {
+    available: () => false, list, snapshot: async () => snapshot, snapshotWithProgress,
+    events: async (_id, after) => [textChunk(Number(after) + 1, "next")],
+  }
+  try {
+    const store = useAgentSessionsStore()
+    await store.open("30")
+    const first = store.refresh("30", { background: true })
+    const next = store.refresh("30", { background: true })
+    await flushPromises()
+    expect(store.views["30"]?.historySeq).toBe("2")
+    store.releaseHistory("30")
+    slow.resolve([snapshot.session])
+    await Promise.all([first, next])
+    expect(snapshotWithProgress).toHaveBeenCalledTimes(2)
+  } finally { slow.resolve([]); platformClient.agent.history = previous }
+})
+
+test.each([350, 1450])("offline history ends at the available event %i and catches up on reconnect", async available => {
+  const previous = platformClient.agent.history
+  const snapshot = agentSnapshot()
+  snapshot.session.lastEventSeq = "1500"
+  let online = false
+  const events = vi.fn(async (_id: string, after: string, limit: number, _preview?: boolean, _part?: number, tail?: boolean) => {
+    const end = Math.min(available, Number(after) + limit)
+    const start = tail ? Math.max(end - 100, Number(after)) : Number(after)
+    return Array.from({ length: Math.max(0, end - start) }, (_, i) => textChunk(start + i + 1, "offline"))
+  })
+  platformClient.agent.history = {
+    available: () => online, list: async () => [], snapshot: async () => snapshot, events,
+    snapshotWithProgress: async () => ({ snapshot, lastEventSeq: String(available) }),
+  }
+  try {
+    const store = useAgentSessionsStore()
+    mock.state("error")
+    await store.open("30")
+    const view = store.views["30"]!
+    expect(view).toMatchObject({ historySeq: String(available), snapshotSeq: "1500", error: null })
+    expect(view.events.at(-1)?.seq).toBe(String(available))
+    expect(await store.pageHistory("30", available === 350 ? "fill" : "earlier")).toBe(true)
+    expect(view.hasLater).toBe(false)
+    expect(view.events[0]?.seq).toBe("1")
+    accelerated = ranges = online = true
+    mock.call.mockImplementation(async (method, params) => {
+      if (method === "_deskfleet/session/subscribe") return structuredClone(snapshot)
+      if (method === "_deskfleet/session/history") return Array.from({ length: params.limit }, (_, n) => textChunk(Number(params.afterSeq) + n + 1, "live"))
+      return {}
+    })
+    await store.open("30")
+    expect(view).toMatchObject({ historySeq: "1500", snapshotSeq: "1500", error: null })
+    expect(view.events.at(-1)?.seq).toBe("1500")
+  } finally { platformClient.agent.history = previous }
+})
+
+interface DependencyStep {
+  op: string
+  first: number
+  draft: string
+  receipt: string
+  event: boolean
+  publications: number
+}
+for (const { file, steps } of quintTraces<DependencyStep>("client_session_dependencies")) test(`Quint Session dependencies ${file}`, async () => {
+  accelerated = ranges = true
+  pagedSession()
+  const save = deferred<void>(), lookup = deferred<AgentCommand>()
+  const writePage = vi.fn(() => save.promise)
+  const { store } = cachedStore({ writePage })
+  mock.state("connected")
+  await store.open("30")
+  store.drafts["30"] = "original"
+  mock.call.mockRejectedValueOnce(new Error("Lost response"))
+  await expect(store.submit("30", "original", "backlog")).rejects.toThrow()
+  const pending = Object.values(store.operations)[0]!
+  const completed: AgentCommand = { id: "50", operationId: pending.operationId, actor, sessionId: "30", method: pending.method,
+    params: pending.params, isCanonical: true, status: "completed", receivedAt: "now" }
+  const peer = mock.call.getMockImplementation()!
+  mock.call.mockImplementation((method, params) => method === "_deskfleet/command/get" ? lookup.promise : peer(method, params))
+  const prepare = vi.fn(async () => {})
+  try {
+    await store.open("30")
+    const view = store.views["30"]!
+    for (const step of steps) {
+      switch (step.op) {
+        case "edit": store.drafts["30"] = "new"; break
+        case "notified": receive(agentEvent(97, "command", completed)); break
+        case "ack": lookup.resolve(completed); break
+        case "timeout": lookup.reject(new Error("Receipt timeout")); break
+        case "wheel": expect(await store.pageHistory("30", "earlier", prepare)).toBe(true); break
+        case "saved": save.resolve(); break
+        case "quota": save.reject(new Error("Quota")); break
+        case "idle": continue
+        default: throw new Error(step.op)
+      }
+      await flushPromises()
+      expect(view.loading || view.syncing || view.error).toBeFalsy()
+      expect(store.drafts["30"]).toBe(step.draft)
+      expect(!!store.operations[pending.operationId]).toBe(!step.event && step.receipt !== "complete")
+      expect(view.events[0]!.seq).toBe(String(step.first))
+      expect(prepare).toHaveBeenCalledTimes(step.publications)
+      expect(writePage).toHaveBeenCalledTimes(step.publications)
+    }
+  } finally { save.resolve(); lookup.reject(new Error("Closed")); await flushPromises() }
+})
+
+for (const { file, steps } of quintTraces<ReaderStep>("client_session_reader")) test(`Quint Session reader ${file}`, async () => {
+  accelerated = true
+  pagedSession(9)
+  const store = useAgentSessionsStore()
+  mock.state("connected")
+  await replayReader(steps, store, mock.call)
+})
+
+for (const { file, steps } of historyTraces()) test(`Quint Session history ${file}`, async () => {
+  const previous = platformClient.agent.history
+  const { snapshot } = pagedSession(1)
+  const first = steps[0]!
+  const end = first.snapshot
+  snapshot.session.lastEventSeq = String(end)
+  const input = snapshot.inputs[0]!
+  input.actualDelivery = "turn_start"
+  const events = [
+    agentEvent(1, "input", { ...input, state: "pending" }),
+    agentEvent(2, "input", { ...input, state: "dispatching" }),
+    ...Array.from({ length: end - 4 }, (_, i) => agentEvent(i + 3, "acp", {
+      sessionId: "provider", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "x".repeat(end === 30 ? 46_000 : 1) } },
+    })),
+    agentEvent(end - 1, "input", input),
+    agentEvent(end, "turn", snapshot.turns[0]!),
+  ]
+  for (const event of events) event.turnId = input.turnId
+  const peer = historyPeer(steps, events, snapshot, receive)
+  accelerated = ranges = true
+  platformClient.agent.history = {
+    available: peer.online, list: async () => [], snapshot: async () => snapshot,
+    snapshotWithProgress: async () => ({ snapshot, lastEventSeq: String(first.available) }),
+    events: async (_id, after, limit, _preview, _part, tail) => peer.read(after, limit, tail),
+  }
+  mock.call.mockImplementation(async (method, params) => {
+    if (method === "_deskfleet/session/subscribe") return structuredClone(snapshot)
+    if (method === "_deskfleet/session/history") return peer.read(params.afterSeq, params.limit, params.tail)
+    return {}
+  })
+  try {
+    const { store } = cachedStore(first.available === 0
+      ? { read: async () => ({ snapshot, events: events.slice(2) }) } : {})
+    if (!peer.online()) mock.state("error")
+    await peer.replay(store)
+  } finally { platformClient.agent.history = previous }
+})
+
+test("a Central snapshot with no events yet preserves the disk preview without acknowledging it", async () => {
+  const previous = platformClient.agent.history
+  const { snapshot, events } = pagedSession(2)
+  const tail = events.slice(2)
+  const fetch = vi.fn(async () => [])
+  platformClient.agent.history = {
+    available: () => false, list: async () => [], snapshot: async () => snapshot, events: fetch,
+    snapshotWithProgress: async () => ({ snapshot, lastEventSeq: "0" }),
+  }
+  try {
+    const { store } = cachedStore({ read: async () => ({ snapshot, events: tail }) })
+    mock.state("error")
+    await store.open("30")
+    const view = store.views["30"]!
+    expect(view.hasEarlier).toBe(true)
+    for (const destination of ["fill", "earlier"] as const) {
+      expect(await store.pageHistory("30", destination)).toBe(false)
+      expect(view.pageError).toBeUndefined()
+    }
+    expect(view).toMatchObject({ events: tail, error: null, historySeq: "0", snapshotSeq: "4" })
+    expect(fetch).not.toHaveBeenCalled()
+  } finally { platformClient.agent.history = previous }
+})
+
+test("a peek and a pending attachment can recover a reply behind a short retained tail", async () => {
+  const previous = platformClient.agent.history
+  const { snapshot } = pagedSession(1)
+  snapshot.session.lastEventSeq = "1500"
+  const attached = deferred<ReturnType<typeof agentSnapshot>>()
+  const input = snapshot.inputs[0]!
+  const events = [
+    agentEvent(1, "input", { ...input, state: "dispatching" }),
+    agentEvent(2, "acp", { sessionId: "provider-session", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "reply" } } }),
+    agentEvent(3, "input", input),
+    agentEvent(4, "turn", snapshot.turns[0]!),
+  ]
+  platformClient.agent.history = {
+    parallel: () => true, available: () => true, list: async () => [], snapshot: async () => snapshot,
+    snapshotWithProgress: async () => ({ snapshot, lastEventSeq: "4" }),
+    events: async (_id, after, limit, preview) => preview && limit === 2 ? [] : events.slice(Number(after), Number(after) + limit).slice(-2),
+  }
+  mock.call.mockImplementation(async method => method === "_deskfleet/session/subscribe" ? attached.promise : null)
+  try {
+    const store = useAgentSessionsStore()
+    expect(await store.readPreview("30")).toMatchObject({ assistantReply: "reply" })
+    expect((await store.readConversationPreview("30"))?.events).toEqual(events)
+    const opening = store.open("30")
+    await flushPromises()
+    expect(store.views["30"]!.events).toEqual(events)
+    expect(store.views["30"]!.historySeq).toBe("0")
+    attached.reject(new Error("offline"))
+    await opening
   } finally { platformClient.agent.history = previous }
 })
 
@@ -2432,6 +2935,113 @@ test("a backlog receipt inside the previous answer is never a restore or search 
   await store.scanHistory("30", events => { batches.push(events[0]!.seq); return true })
   // Turn seven was queued mid-way through turn six.
   expect(batches).toEqual(["1", "15"])
+})
+
+test.each([600, 1800])("reaching the other edge of a %i px page supersedes a slow prepend", async height => {
+  accelerated = true
+  pagedSession()
+  const store = useAgentSessionsStore()
+  await store.open("30")
+  await store.pageHistory("30", { seq: "80" })
+  const view = store.views["30"]!
+  const last = view.events.at(-1)!.seq
+  const root = document.createElement("div")
+  Object.defineProperties(root, { clientHeight: { value: 600 }, scrollHeight: { value: height } })
+  const slow = deferred<void>()
+  const prepare = vi.fn().mockReturnValueOnce(slow.promise)
+  let history!: ReturnType<typeof useConversationHistory>
+  const wrapper = mount(defineComponent({
+    setup() {
+      history = useConversationHistory(() => ({ view, store, prepare }), ref(root), ref(false))
+      return () => null
+    },
+  }))
+  try {
+    const earlier = history.page("earlier")
+    await flushPromises()
+    expect(prepare).toHaveBeenCalledTimes(1)
+    history.edge("later", new WheelEvent("wheel", { deltaY: 120 }))
+    if (height > 600) {
+      expect(prepare).toHaveBeenCalledTimes(1)
+      root.scrollTop = height - 600
+      history.edge("later")
+    }
+    await flushPromises()
+    expect(view.events.some(event => Number(event.seq) === Number(last) + 1)).toBe(true)
+    expect(view.paging).toBe(false)
+    const newer = view.events
+    slow.resolve()
+    expect(await earlier).toBe(false)
+    expect(view.events).toBe(newer)
+    expect(view.pageError).toBeUndefined()
+  } finally { slow.resolve(); wrapper.unmount() }
+})
+
+test.each(["reversal", "resize", "reversal after resize"])("a %s while paging within one row preserves the reader's intent", async change => {
+  accelerated = true
+  pagedSession()
+  const store = useAgentSessionsStore()
+  await store.open("30")
+  const view = store.views["30"]!
+  const original = view.events
+  const root = document.createElement("div")
+  let height = 4000
+  Object.defineProperties(root, { clientHeight: { value: 600 }, scrollHeight: { get: () => height } })
+  let history!: ReturnType<typeof useConversationHistory>
+  const wrapper = mount(defineComponent({
+    setup() {
+      history = useConversationHistory(() => ({
+        view, store, prepare: async () => {
+          if (change !== "reversal") height += 200
+          root.scrollTop = 200
+          history.edge("later")
+          if (change === "reversal after resize") {
+            root.scrollTop = 350
+            history.edge("later")
+          }
+        },
+      }), ref(root), ref(false))
+      return () => null
+    },
+  }))
+  try {
+    store.setHistoryAnchor("30", original[0]!.seq)
+    expect(await history.page("earlier")).toBe(change === "resize")
+    expect(view.paging).toBe(false)
+    expect(root.scrollTop).toBe(change === "reversal after resize" ? 350 : 200)
+    if (change === "resize") expect(view.events[0]!.seq).toBe("79")
+    else expect(view.events).toBe(original)
+    expect(view.pageError).toBeUndefined()
+    expect(view.hasEarlier).toBe(true)
+  } finally { wrapper.unmount() }
+})
+
+test("paging earlier keeps the prepared paged response and the turns below the anchor", async () => {
+  accelerated = ranges = true
+  const { snapshot, events, load } = pagedSession(4)
+  events.length = 0
+  for (const [index, turn] of snapshot.turns.entries()) {
+    const input = snapshot.inputs[index]!
+    const start = events.length + 1
+    input.acceptedSeq = String(start)
+    const answer = textChunk(start + 1, index === 0 ? "x".repeat(100_000) : "latest")
+    events.push(...[agentEvent(start, "input", input), answer, agentEvent(start + 2, "turn", turn)]
+      .map(event => ({ ...event, turnId: turn.id })))
+  }
+  snapshot.session.lastEventSeq = String(events.length)
+  load.mockResolvedValueOnce(events.slice(3))
+  const store = useAgentSessionsStore()
+  await store.open("30")
+  const view = store.views["30"]!
+  expect(view.events).toEqual(events.slice(3))
+  store.setHistoryAnchor("30", "4")
+  let prepared: readonly AgentEvent[] = []
+  expect(await store.pageHistory("30", "earlier", async page => { prepared = page })).toBe(true)
+  expect(prepared[1]?.historyPart?.count).toBeGreaterThan(1)
+  expect(view.events.map(event => event.seq)).toEqual(events.map(event => event.seq))
+  expect(view.events).toEqual(prepared)
+  expect(view.hasEarlier).toBe(false)
+  expect(view.hasLater).toBe(false)
 })
 
 test("paging cannot skip a turn larger than the byte budget in either direction, even in a short Session", async () => {
@@ -2660,6 +3270,21 @@ test("late subscribe and page completions cannot replace a new visit or start a 
   expect(store.views["30"]!.events.at(-1)).toEqual(permission)
 })
 
+test("reopening a retained Session clears the previous reader's page error", async () => {
+  accelerated = true
+  const { load } = pagedSession()
+  const store = useAgentSessionsStore()
+  await store.open("30")
+  const view = store.views["30"]!
+  load.mockRejectedValueOnce(new Error("Page unavailable"))
+  expect(await store.pageHistory("30", "earlier")).toBe(false)
+  expect(view.pageError).toEqual({ message: "Page unavailable", direction: "earlier" })
+  await store.open("31")
+  await store.open("30")
+  expect(store.views["30"]).toBe(view)
+  expect(view.pageError).toBeUndefined()
+})
+
 test("a failed page retains the old reader, and release ignores a late retry", async () => {
   accelerated = true
   const { events, load } = pagedSession()
@@ -2669,7 +3294,7 @@ test("a failed page retains the old reader, and release ignores a late retry", a
   const previous = current.events
   load.mockRejectedValueOnce(new Error("Page unavailable"))
   expect(await store.pageHistory("30", "earlier")).toBe(false)
-  expect(current).toMatchObject({ pageError: "Page unavailable", error: null, historySeq: "96" })
+  expect(current).toMatchObject({ pageError: { message: "Page unavailable", direction: "earlier" }, error: null, historySeq: "96" })
   expect(current.events).toBe(previous)
   const pending = deferred<AgentEvent[]>()
   load.mockReturnValueOnce(pending.promise)
@@ -2680,6 +3305,67 @@ test("a failed page retains the old reader, and release ignores a late retry", a
   expect(await retry).toBe(false)
   expect(current.events).toBe(previous)
   expect(current.paging).toBe(false)
+})
+
+test("a stuck or failed receipt lookup cannot withhold a contiguous history window", async () => {
+  accelerated = ranges = true
+  pagedSession()
+  const store = useAgentSessionsStore()
+  mock.state("connected")
+  await store.open("30")
+  mock.call.mockRejectedValueOnce(new Error("Lost response"))
+  await expect(store.submit("30", "first", "backlog")).rejects.toThrow("Lost response")
+  const normal = mock.call.getMockImplementation()!
+  const pending = deferred<AgentCommand>()
+  mock.call.mockImplementation((method, params) => method === "_deskfleet/command/get" ? pending.promise : normal(method, params))
+  await store.open("30")
+  const view = store.views["30"]!
+  expect(view).toMatchObject({ historySeq: "96", syncing: false, error: null })
+  expect(await store.pageHistory("30", "earlier")).toBe(true)
+  pending.reject(new Error("Receipt timeout"))
+  await flushPromises()
+  expect(view.error).toBeNull()
+  expect(await store.pageHistory("30", "earlier")).toBe(true)
+  expect(Object.values(store.operations)).toHaveLength(1)
+})
+
+test("online paging bypasses a stalled cache and publishes before persistence", async () => {
+  accelerated = true
+  const { reads, events } = pagedSession()
+  const read = deferred<AgentEvent[]>(), write = deferred<void>()
+  const writePage = vi.fn(() => write.promise)
+  const { store } = cachedStore({ readPage: () => read.promise, writePage })
+  mock.state("connected")
+  await store.open("30")
+  const prepare = vi.fn(async () => {})
+  expect(await store.pageHistory("30", "earlier", prepare)).toBe(true)
+  expect(reads).toEqual(["90", "78"])
+  expect(writePage).toHaveBeenCalledOnce()
+  expect(prepare).toHaveBeenCalledOnce()
+  expect(store.views["30"]!.events[0]!.seq).toBe("79")
+  read.resolve(events.slice(78, 90))
+  write.reject(new Error("Quota"))
+  await flushPromises()
+  expect(prepare).toHaveBeenCalledOnce()
+  expect(store.views["30"]!.pageError).toBeUndefined()
+})
+
+test("concurrent deletes share a receipt and retry the same id after a lost response", async () => {
+  const store = useAgentSessionsStore()
+  await store.open("30")
+  const lost = deferred<null>()
+  mock.call.mockReturnValueOnce(lost.promise)
+  const results = Promise.allSettled([store.remove("30"), store.remove("30")])
+  lost.reject(new Error("Lost response"))
+  expect((await results).map(result => result.status)).toEqual(["rejected", "rejected"])
+  const deletes = () => mock.call.mock.calls.filter(([method]) => method === "_deskfleet/session/delete")
+  expect(deletes()).toHaveLength(1)
+  await expect(store.restore("30")).rejects.toThrow("Lost response")
+  expect(mock.call.mock.calls.some(([method]) => method === "_deskfleet/session/restore")).toBe(false)
+  expect(deletes()).toHaveLength(1)
+  await store.remove("30")
+  expect(deletes()).toEqual([deletes()[0], deletes()[0]])
+  expect(store.views["30"]).toBeUndefined()
 })
 
 test("paging and search reuse cached history locally without overwriting the live tail", async () => {
@@ -2790,6 +3476,40 @@ test("only durable contiguous history is persisted, without streaming previews",
   await vi.advanceTimersByTimeAsync(1000)
   expect(store.views["30"]!.events).toHaveLength(1)
   expect(persistence.write).toHaveBeenCalledWith("30", { snapshot: agentSnapshot(), events: [] })
+})
+
+test.each([false, true])("an unresolved live gap never enters the display or cache (detached %s)", async detached => {
+  vi.useFakeTimers()
+  accelerated = ranges = true
+  const { events, load } = pagedSession()
+  const { store, persistence } = cachedStore()
+  await store.open("30")
+  if (detached) await store.pageHistory("30", { seq: "3" })
+  await vi.advanceTimersByTimeAsync(1000)
+  const repair = deferred<AgentEvent[]>()
+  load.mockReturnValueOnce(repair.promise)
+  const missing = textChunk(97, "earlier")
+  const control = agentEvent(98, "permission", agentPermission())
+  receive(control)
+  receivePreview(preview("next", "98", 0, ["preview"]))
+  await vi.advanceTimersByTimeAsync(1000)
+  const saved = () => vi.mocked(persistence.write).mock.lastCall![1].events.map(event => event.seq)
+  const committed = events.slice(90).map(event => event.seq)
+  expect(saved()).toEqual(committed)
+  expect(store.liveEvents("30").map(event => event.seq)).toEqual(committed)
+  if (detached) {
+    // A late notification can close the gap while the read is still in flight.
+    receive(missing)
+    await vi.advanceTimersByTimeAsync(33)
+    const jump = store.pageHistory("30", "latest")
+    await flushPromises()
+    expect(store.views["30"]!.hasLater).toBe(false)
+    expect(await jump).toBe(true)
+  }
+  repair.resolve([missing])
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(saved()).toEqual([...committed, "97", "98"])
+  expect(store.liveEvents("30").at(-1)?.seq).toBe("99")
 })
 
 test("persisted history keeps repaired ordering and uses committed events instead of previews", async () => {

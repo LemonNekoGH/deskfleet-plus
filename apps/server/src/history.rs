@@ -19,16 +19,13 @@ pub async fn sync_heads(
         .publish_session_heads(&m, rows.into_inner())
         .await
         .map_err(auth::machine_auth_error)?;
-    for id in ids {
-        s.notify_team(
-            &m.machine.team_id,
-            ControlMessage::CatalogChanged {
-                team_id: m.machine.team_id.clone(),
-                machine_id: m.machine.machine_id.clone(),
-                session_id: Some(id),
-            },
-        )
-        .await?;
+    if !ids.is_empty() {
+        // All accepted heads share one authenticated registration. Retries
+        // must reissue the hints even if the rows already committed.
+        let users = s.store.team_user_ids(&m.machine.team_id).await?;
+        s.hub
+            .notify_session_heads(&users, &m.machine.team_id, &m.machine.machine_id, ids)
+            .await?;
     }
     Ok(web::Json(json!({})))
 }
@@ -88,10 +85,12 @@ async fn ingest(s: &AppState, m: &MachineAuth, b: HistoryUpload) -> Result<Strin
         },
     )
     .await?;
-    if !notifications.is_empty() && s.push.is_enabled() {
+    if !notifications.is_empty()
+        && let Some(queue) = &s.push_queue
+    {
         let store = s.store.clone();
         let push = s.push.clone();
-        tokio::spawn(async move {
+        queue.submit(async move {
             push.notify_session_events(&store, &team_id, &machine_id, notifications)
                 .await;
         });

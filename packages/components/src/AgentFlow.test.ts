@@ -12,12 +12,14 @@ import { actor, agentElicitation, agentEvent, agentInput, agentPermission, agent
 import { catalogFixture, sessionId as otherSessionId, workspaceId } from "./test/catalog.ts"
 import { fakeCentral, machineFixture } from "./test/central.ts"
 import { accountSessionKey, createAccountSession } from "./composables/useAccountSession.ts"
+import { RUNNING_SEND_BEHAVIOR_STORAGE_KEY } from "./composables/useRunningSendBehavior.ts"
 import { windowHeaderActionsTargetKey } from "./components/chrome/windowHeaderActions.ts"
 import { useAgentSessionsStore } from "./stores/agent-sessions.ts"
 import { useFleetStore } from "./stores/fleet.ts"
 import { useProvidersStore } from "./stores/providers.ts"
 import { deferred } from "./test/desktop-media.ts"
 import SessionView from "./views/SessionView.vue"
+import { useSessionDraft } from "./composables/useSessionDraft.ts"
 import type { ComposerMention } from "./services/composer-mentions.ts"
 import * as messageTransitions from "./services/message-sent-transition.ts"
 import * as springScroll from "./services/spring-scroll.ts"
@@ -77,11 +79,20 @@ beforeEach(async () => {
 })
 afterEach(() => { wrapper?.unmount(); disposePinia(pinia); vi.restoreAllMocks() })
 
-test.each(["idle", "connecting"])("a retained Session in %s state does not invent an error", async state => {
+test("a retained Session shows connecting and offline states on the machine icon without an error box", async () => {
   await wrapper.get("textarea").setValue("Keep this Session available")
   await wrapper.get('[aria-label="Send"]').trigger("click")
   await flushPromises()
-  transport.state(state)
+
+  transport.state("connecting")
+  await flushPromises()
+  expect(wrapper.find("[data-error-notice]").exists()).toBe(false)
+  expect(wrapper.get('[data-composer-machine-status="connecting"] svg').classes()).toContain("animate-spin")
+
+  transport.state("idle")
+  await flushPromises()
+  expect(wrapper.find("[data-error-notice]").exists()).toBe(false)
+  await wrapper.get('button[data-composer-machine-status="error"]').trigger("click")
   await flushPromises()
 
   const notice = wrapper.get("[data-error-notice]")
@@ -89,7 +100,16 @@ test.each(["idle", "connecting"])("a retained Session in %s state does not inven
   expect(notice.text()).not.toContain(i18n.global.t("errors.generic.description"))
   expect(notice.find("details").exists()).toBe(false)
   expect(notice.get("button").text()).toBe(i18n.global.t("agent.reconnect"))
-  expect(notice.get("button").attributes("disabled") !== undefined).toBe(state === "connecting")
+  expect(notice.get("button").attributes("disabled")).toBeUndefined()
+  await notice.get("[data-error-notice-close]").trigger("click")
+  await flushPromises()
+  expect(wrapper.find("[data-error-notice]").exists()).toBe(false)
+
+  useFleetStore(pinia).localDesktopTarget.online = false
+  transport.state("error")
+  await flushPromises()
+  expect(wrapper.find("[data-error-notice]").exists()).toBe(false)
+  expect(wrapper.get('[data-composer-machine-status="offline"] svg').classes()).toContain("text-ui-warning")
 })
 
 test("a resumed page reconnects a failed Session without a manual action", async () => {
@@ -176,12 +196,17 @@ test("Session subscription retries stop after five failures on a connected peer 
 
     await vi.advanceTimersByTimeAsync(90_000)
     expect(subscribe).toHaveBeenCalledTimes(6)
+    expect(wrapper.find("[data-error-notice]").exists()).toBe(false)
+    await wrapper.get('button[data-composer-machine-status="error"]').trigger("click")
+    await flushPromises()
     expect(wrapper.get("[data-error-notice]").text()).toContain("Session subscription failed")
+    expect(wrapper.get<HTMLDetailsElement>("[data-error-notice] details").element.open).toBe(true)
     subscribe.mockResolvedValue(structuredClone(snapshot))
     dispatchAppForeground()
     await flushPromises()
     expect(subscribe).toHaveBeenCalledTimes(7)
     expect(wrapper.find("[data-error-notice]").exists()).toBe(false)
+    expect(wrapper.find('[data-composer-machine-status="connected"]').exists()).toBe(true)
     expect(wrapper.get("textarea").element.disabled).toBe(false)
   } finally { vi.useRealTimers() }
 })
@@ -194,17 +219,26 @@ test("the Session disconnect notice retains guidance and diagnostics for real fa
   transport.state("error")
   agents.error = "Failed to fetch"
   await flushPromises()
+  expect(wrapper.find("[data-error-notice]").exists()).toBe(false)
+  await wrapper.get('button[data-composer-machine-status="error"]').trigger("click")
+  await flushPromises()
   expect(wrapper.get("[data-error-notice]").text()).toContain(i18n.global.t("errors.network.description"))
+  expect(wrapper.get<HTMLDetailsElement>("[data-error-notice] details").element.open).toBe(true)
   expect(wrapper.get("[data-error-notice] pre").text()).toBe("Failed to fetch")
 
   agents.views["30"]!.error = "Could not subscribe to the Session"
   await flushPromises()
   expect(wrapper.get("[data-error-notice]").text()).toContain(i18n.global.t("errors.generic.description"))
+  expect(wrapper.get<HTMLDetailsElement>("[data-error-notice] details").element.open).toBe(true)
   expect(wrapper.get("[data-error-notice] pre").text()).toBe("Could not subscribe to the Session")
 
   agents.views["30"]!.relayDeniedReason = "turn_quota_exhausted"
   await flushPromises()
   expect(wrapper.get("[data-error-notice]").text()).toContain(i18n.global.t("errors.turn_quota_exhausted.description"))
+
+  await wrapper.get("[data-error-notice-close]").trigger("click")
+  await flushPromises()
+  expect(wrapper.find("[data-error-notice]").exists()).toBe(false)
 })
 
 test("Session actions use the right side of the top-left window tab bar", async () => {
@@ -226,6 +260,9 @@ test("a disconnected Session ignores a relay reason without its error", async ()
   await flushPromises()
   transport.state("idle")
   useAgentSessionsStore(pinia).relayDeniedReason = "turn_quota_exhausted"
+  await flushPromises()
+  expect(wrapper.find("[data-error-notice]").exists()).toBe(false)
+  await wrapper.get('button[data-composer-machine-status="error"]').trigger("click")
   await flushPromises()
   const notice = wrapper.get("[data-error-notice]")
   expect(notice.text()).toContain(i18n.global.t("agent.disconnected"))
@@ -383,7 +420,56 @@ test("a pending Session creation completes in its retained store without navigat
   } finally { disposePinia(ownerState) }
 })
 
-function draftWithReferences(): { text: string; mentions: ComposerMention[] } {
+test("a rename receipt does not disable an independent backlog message", async () => {
+  await router.push({ name: "session", params: { sessionId: "30" } })
+  await flushPromises()
+  const store = useAgentSessionsStore(pinia)
+  const lookup = deferred<unknown>()
+  const normal = transport.call.getMockImplementation()!
+  transport.call.mockImplementation(async (method, params) => {
+    if (method === "_deskfleet/session/rename") throw new Error("Lost rename")
+    if (method === "_deskfleet/command/get") return lookup.promise
+    return normal(method, params)
+  })
+  await expect(store.rename("30", "New title")).rejects.toThrow("Lost rename")
+  await flushPromises()
+  const prompt = wrapper.get("[data-composer-input]")
+  await prompt.setValue("Independent message")
+  await button(i18n.global.t("agent.checkResult")).trigger("click")
+  await flushPromises()
+  expect(transport.call).toHaveBeenCalledWith("_deskfleet/command/get", expect.anything())
+  expect(wrapper.get<HTMLButtonElement>(".composer-send").element.disabled).toBe(false)
+  await prompt.trigger("keydown", { key: "Enter" })
+  await flushPromises()
+  expect(transport.call.mock.calls.filter(([method]) => method === "_deskfleet/input/submit")).toHaveLength(1)
+  lookup.resolve({ status: "rejected", error: "Rename rejected" })
+  await flushPromises()
+})
+
+test("first delivery proceeds through a stalled and then rejected transition without a duplicate create", async () => {
+  const store = useAgentSessionsStore(pinia)
+  const draft = useSessionDraft("new", undefined)
+  draft.draft.value = "Original"
+  const route = deferred<void>()
+  const submit = vi.spyOn(store, "submit").mockRejectedValue(new Error("Input rejected"))
+  const create = vi.fn(async () => ({ id: "30", provider: "test", lifecycle: "ready" as const }))
+  const options = { machineId: "10", create, onTransition: () => route.promise }
+  const sending = draft.createAndSubmit(options)
+  await draft.createAndSubmit(options)
+  await flushPromises()
+  expect(create).toHaveBeenCalledOnce()
+  expect(submit).toHaveBeenCalledOnce()
+  expect(store.drafts["30"]).toBe("Original")
+  expect(store.preparingDrafts["30"]).toBeUndefined()
+  expect(store.optimisticInputs["30"]).toBeUndefined()
+  draft.draft.value = "Later"
+  route.reject(new Error("Navigation failed"))
+  await expect(sending).rejects.toThrow("Navigation failed")
+  expect(draft.draft.value).toBe("Later")
+  expect(store.draftErrors["30"]).toBe("Input rejected")
+})
+
+function draftWithReferences(key = `workspace:${workspaceId}`): { text: string; mentions: ComposerMention[] } {
   const text = "Review @README.md using @Earlier design"
   const references: Array<{ token: string; reference: ComposerMention["reference"] }> = [
     { token: "@README.md", reference: { kind: "file", originId: "origin", workspaceId, directoryIndex: 0, sourceDirectory: "/code/web", relativePath: "README.md" } },
@@ -391,10 +477,33 @@ function draftWithReferences(): { text: string; mentions: ComposerMention[] } {
   ]
   const mentions = references.map(({ token, reference }, index) => ({ id: `mention-${index}`, start: text.indexOf(token), end: text.indexOf(token) + token.length, token, reference }))
   const agents = useAgentSessionsStore(pinia)
-  agents.drafts[`workspace:${workspaceId}`] = text
-  agents.draftMentions[`workspace:${workspaceId}`] = mentions
+  agents.drafts[key] = text
+  agents.draftMentions[key] = mentions
   return { text, mentions }
 }
+
+test("returning to a Session during reference resolution cannot submit its draft twice", async () => {
+  const resolution = deferred<ReturnType<typeof agentInput>["content"]>()
+  const normal = transport.call.getMockImplementation()!
+  transport.call.mockImplementation((method, params) => method === "_deskfleet/composer/resolve" ? resolution.promise : normal(method, params))
+  const route = { name: "session", params: { sessionId: "30" } }
+  await router.push(route)
+  draftWithReferences("30")
+  await flushPromises()
+  await wrapper.get(".composer-send").trigger("click")
+  await flushPromises()
+  expect(transport.call).toHaveBeenCalledWith("_deskfleet/composer/resolve", expect.objectContaining({ sessionId: "30" }))
+  await router.push({ name: "new-session" })
+  await flushPromises()
+  await router.push(route)
+  await flushPromises()
+  await wrapper.get("[data-composer-input]").trigger("keydown", { key: "Enter" })
+  await flushPromises()
+  resolution.resolve([{ type: "text", text: "Resolved" }])
+  await flushPromises()
+  expect(transport.call.mock.calls.filter(([method]) => method === "_deskfleet/input/submit")).toHaveLength(1)
+  expect(useAgentSessionsStore(pinia).preparingDrafts["30"]).toBeUndefined()
+})
 
 test("new Session references resolve against the created Session before its first prompt is submitted", async () => {
   const { text, mentions } = draftWithReferences()
@@ -497,6 +606,61 @@ test.each(["archiving", "archived"] as const)("questions remain visible but cann
   expect(wrapper.get('[data-testid="elicitation-submit"]').attributes("disabled")).toBeDefined()
   await wrapper.get('[data-testid="elicitation-decline"]').trigger("click")
   expect(transport.call.mock.calls.some(([method]) => method === "_deskfleet/elicitation/respond")).toBe(false)
+})
+
+test.each(["subscribe", "history", "reconnect"])("an existing Session queues one prompt while %s is pending", async phase => {
+  const input = agentInput({ id: "39", state: "delivered", turnId: "70" })
+  const turn = { id: "70", sessionId: "30", initialInputId: input.id, dispatchCommandId: "50", runGeneration: 1, state: "running" as const, startedAt: "now" }
+  snapshot.inputs = [input]
+  snapshot.turns = [turn]
+  snapshot.session.lastEventSeq = "2"
+  events = [agentEvent(1, "input", input), agentEvent(2, "turn", turn)]
+  const pending = deferred<void>()
+  const normal = transport.call.getMockImplementation()!
+  let failFirst = phase === "reconnect"
+  transport.call.mockImplementation(async (method, params) => {
+    if (failFirst && method === "_deskfleet/session/subscribe") {
+      failFirst = false
+      throw new Error("Interrupted")
+    }
+    const result = await normal(method, params)
+    if (method === (phase === "history" ? "_deskfleet/session/history" : "_deskfleet/session/subscribe")) await pending.promise
+    return result
+  })
+  const submissions = () => transport.call.mock.calls.filter(([method]) => method === "_deskfleet/input/submit").map(([, params]) => params)
+  localStorage.setItem(RUNNING_SEND_BEHAVIOR_STORAGE_KEY, "steer")
+  window.dispatchEvent(new StorageEvent("storage", { key: RUNNING_SEND_BEHAVIOR_STORAGE_KEY, newValue: "steer", storageArea: localStorage }))
+  try {
+    await router.push({ name: "session", params: { sessionId: "30" } })
+    await flushPromises()
+    if (phase === "reconnect") {
+      await wrapper.get('button[data-composer-machine-status="error"]').trigger("click")
+      await wrapper.get("[data-error-notice] button").trigger("click")
+      await flushPromises()
+    }
+    const view = useAgentSessionsStore(pinia).views["30"]!
+    expect(view.syncing).toBe(true)
+    expect(view.snapshot?.turns[0]?.id).toBe(phase === "history" ? "70" : undefined)
+    expect(wrapper.get<HTMLButtonElement>("[data-composer-yolo]").element.disabled).toBe(true)
+    expect(wrapper.getComponent({ name: "AgentConfigurationSelector" }).props("disabled")).toBe(true)
+    const prompt = wrapper.get<HTMLTextAreaElement>("[data-composer-input]")
+    await prompt.setValue("Queue this")
+    if (phase === "subscribe") await prompt.trigger("keydown", { key: "Enter" })
+    else await wrapper.get(".composer-send").trigger("click")
+    await flushPromises()
+    expect(submissions()).toEqual([{ sessionId: "30", operationId: expect.any(String), delivery: "backlog", content: [{ type: "text", text: "Queue this" }] }])
+    await prompt.setValue("Next draft")
+    pending.resolve()
+    await flushPromises()
+    expect(view.syncing).toBe(false)
+    expect(submissions()).toHaveLength(1)
+    expect(prompt.element.value).toBe("Next draft")
+    expect(wrapper.get<HTMLButtonElement>("[data-composer-yolo]").element.disabled).toBe(false)
+    expect(wrapper.get(".composer-send").attributes("aria-label")).toBe("Steer now")
+  } finally {
+    pending.resolve()
+    localStorage.removeItem(RUNNING_SEND_BEHAVIOR_STORAGE_KEY)
+  }
 })
 
 test("returning to cached conversation history stays visible while syncing, while live updates respect manual scrolling", async () => {
@@ -746,6 +910,23 @@ test("an empty provider list links to Agents settings and prevents session creat
   expect(transport.call.mock.calls.some(([method]) => method === "_deskfleet/session/create")).toBe(false)
 })
 
+test.each([true, false])("an inventory refresh cannot override the subscribed resume capability (%s)", async resume => {
+  snapshot.session.providerSessionId = "saved"
+  snapshot.session.capabilities = { steering: true, resume }
+  await router.push({ name: "session", params: { sessionId: "30" } })
+  await flushPromises()
+  const agents = useAgentSessionsStore(pinia)
+  const listed = structuredClone(snapshot.session)
+  delete listed.capabilities
+  if (!resume) delete listed.providerSessionId
+  const normal = transport.call.getMockImplementation()!
+  transport.call.mockImplementation((method, params) => method === "_deskfleet/session/list" ? [listed] : normal(method, params))
+  await agents.refresh("30")
+  expect(agents.sessions["30"]!.capabilities).toBeUndefined()
+  await wrapper.get("textarea").setValue("Next step")
+  expect(wrapper.get<HTMLButtonElement>(".composer-send").element.disabled).toBe(!resume)
+})
+
 test("a stopped agent asks for nothing and the next message is simply sent", async () => {
   await wrapper.get("textarea").setValue("Implement the feature")
   await wrapper.get('[aria-label="Send"]').trigger("click")
@@ -819,6 +1000,29 @@ test("the Session shortcut opens a new shell in a window below Chat", async () =
   await vi.waitFor(() => expect(wrapper.find('[aria-label="Shell 1"][role="tab"]').exists()).toBe(false))
 })
 
+
+test("discovery cannot block a new Session or replace its saved choices at send time", async () => {
+  const saved = { provider: "codex", model: "orbit", reasoningEffort: "high", mode: "agent" }
+  useAgentSessionsStore(pinia).draftConfiguration = { ...saved }
+  const read = deferred<void>()
+  const original = transport.call.getMockImplementation()!
+  transport.call.mockImplementation(async (method, params) => {
+    if (method === "_deskfleet/agent/configuration" && params.preview) await read.promise
+    return original(method, params)
+  })
+  await wrapper.get("textarea").setValue("Use my saved model")
+  await wrapper.get("[data-agent-configuration-trigger]").trigger("click")
+  await flushPromises()
+  try {
+    expect(transport.call).toHaveBeenCalledWith("_deskfleet/agent/configuration", expect.objectContaining({ ...saved, preview: true }))
+    const send = wrapper.get<HTMLButtonElement>('[aria-label="Send"]')
+    expect(send.element.disabled).toBe(false)
+    await send.trigger("click")
+    await flushPromises()
+    expect(transport.call).toHaveBeenCalledWith("_deskfleet/session/create", expect.objectContaining(saved))
+  } finally { read.resolve(); await flushPromises() }
+  expect(transport.call.mock.calls.filter(([method]) => method === "_deskfleet/input/submit")).toHaveLength(1)
+})
 
 test("the selected model, effort and native mode reach a newly created Session through the agent channel", async () => {
   const original = transport.call.getMockImplementation()!

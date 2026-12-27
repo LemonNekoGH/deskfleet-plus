@@ -27,6 +27,22 @@ export function useSessionDraft(key: MaybeRefOrGetter<string>, resourceTarget: M
   const draft = computed({ get: () => agents.drafts[toValue(key)] ?? "", set: value => { agents.drafts[toValue(key)] = value } })
   const attachments = computed({ get: () => agents.draftAttachments[toValue(key)] ?? [], set: value => { agents.draftAttachments[toValue(key)] = value } })
   const mentions = computed({ get: () => agents.draftMentions[toValue(key)] ?? [], set: value => { agents.draftMentions[toValue(key)] = value } })
+  const pendingSubmission = computed(() => Object.values(agents.operations).find(operation =>
+    operation.sessionId === toValue(key) && operation.method === "_deskfleet/input/submit" && operation.text === draft.value))
+
+  // A backlog command only needs a Session ID. The daemon validates the
+  // current lifecycle and execution context before accepting it.
+  function canSubmitToSession(id: string, { allowProvisioning = false } = {}): boolean {
+    const view = agents.views[id]
+    if (agents.state !== "connected" || !view || view.error || pendingSubmission.value) return false
+    const listed = agents.sessions[id]
+    // A list refresh can omit provider session details. Once subscribed,
+    // use the snapshot for resume capability, even while history catches up.
+    const session = view.snapshot?.session ?? listed
+    if (session?.id !== id || session.archiveState !== "active" || (listed && listed.archiveState !== "active")) return false
+    if (session.lifecycle !== "ready") return allowProvisioning && session.lifecycle === "provisioning"
+    return !session.providerSessionId || !!session.capabilities?.resume || view.snapshot?.runs.at(-1)?.state === "running"
+  }
 
   const canSubmitDraft = () => (
     hasSubmittableText(draft.value, attachments.value)
@@ -39,18 +55,27 @@ export function useSessionDraft(key: MaybeRefOrGetter<string>, resourceTarget: M
 
   async function submitToSession(sessionId: string, delivery: "backlog" | "steer", turnId?: string, providerId?: string): Promise<boolean> {
     const fileTarget = toValue(resourceTarget)
-    if (agents.preparingDrafts[sessionId] || hasIncompleteAttachmentUploads(attachments.value, fileTarget)) return false
+    if (agents.preparingDrafts[sessionId] || pendingSubmission.value || hasIncompleteAttachmentUploads(attachments.value, fileTarget)) return false
     delete agents.draftErrors[sessionId]
     const currentDraft = draft.value, currentAttachments = attachments.value, currentMentions = mentions.value
     const pendingComments = inlineComments ? inlineComments.pendingThreads(sessionId) : []
     const provider = providerId ?? agents.views[sessionId]?.snapshot?.session.provider ?? agents.sessions[sessionId]?.provider ?? ""
-    const resolved = await resolvePrompt(sessionId, provider, currentDraft, currentAttachments, currentMentions, fileTarget)
-    const commentBlocks = commentThreadsToBlocks(pendingComments)
-    const content: string | AgentInput["content"] = commentBlocks.length
-      ? [...commentBlocks, ...(typeof resolved === "string" ? (resolved.trim() ? [{ type: "text" as const, text: resolved }] : []) : resolved)]
-      : resolved
-    const intent = commandDraft(typeof content === "string" ? content : content.find(block => block.type === "text")?.text ?? "") ? "backlog" : delivery
-    await agents.submit(sessionId, content, intent, intent === "steer" ? turnId : undefined, currentDraft, { mentions: currentMentions, attachmentIds: currentAttachments.map(item => item.id) })
+    // The view can remount while references resolve. Hold the Session until
+    // submit synchronously registers its operation, then let that receipt guard retries.
+    agents.preparingDrafts[sessionId] = true
+    let submission: ReturnType<typeof agents.submit>
+    try {
+      const resolved = await resolvePrompt(sessionId, provider, currentDraft, currentAttachments, currentMentions, fileTarget)
+      const commentBlocks = commentThreadsToBlocks(pendingComments)
+      const content: string | AgentInput["content"] = commentBlocks.length
+        ? [...commentBlocks, ...(typeof resolved === "string" ? (resolved.trim() ? [{ type: "text" as const, text: resolved }] : []) : resolved)]
+        : resolved
+      const intent = commandDraft(typeof content === "string" ? content : content.find(block => block.type === "text")?.text ?? "") ? "backlog" : delivery
+      submission = agents.submit(sessionId, content, intent, intent === "steer" ? turnId : undefined, currentDraft, { mentions: currentMentions, attachmentIds: currentAttachments.map(item => item.id) })
+    } finally {
+      delete agents.preparingDrafts[sessionId]
+    }
+    await submission
     if (pendingComments.length) inlineComments?.markSubmitted(sessionId, pendingComments.map(item => item.id))
     return true
   }
@@ -60,7 +85,15 @@ export function useSessionDraft(key: MaybeRefOrGetter<string>, resourceTarget: M
     if (!hasSubmittableText(text, currentAttachments) || hasIncompleteAttachmentUploads(currentAttachments, fileTarget)) return
     const submittedDraft = { mentions: currentMentions, attachmentIds: currentAttachments.map(item => item.id) }
     const title = sessionTitleFromDraft(text, currentAttachments)
+    // A new-session surface can remount while creation or route resolution
+    // is still in flight. Only the original owner can dispatch this draft.
+    if (agents.preparingDrafts[sourceKey]) return
+    agents.preparingDrafts[sourceKey] = true
     let preparingSessionId: string | undefined
+    function releasePreparation() {
+      if (preparingSessionId) delete agents.preparingDrafts[preparingSessionId]
+      preparingSessionId = undefined
+    }
     try {
       const created = await options.create(title)
       const id = created.id
@@ -78,23 +111,33 @@ export function useSessionDraft(key: MaybeRefOrGetter<string>, resourceTarget: M
       if (agents.drafts[sourceKey] === text && JSON.stringify(agents.draftMentions[sourceKey] ?? []) === JSON.stringify(currentMentions)) agents.drafts[sourceKey] = ""
       if (agents.draftAttachments[sourceKey] === currentAttachments) agents.draftAttachments[sourceKey] = []
       if (agents.draftMentions[sourceKey] === currentMentions) agents.draftMentions[sourceKey] = []
-      await options.onTransition?.(id)
+      // The daemon already assigned this Session. A slow or rejected route
+      // must neither strand the optimistic input nor cause a second create.
+      const transition = Promise.resolve().then(() => options.onTransition?.(id))
       // A rejected or disconnected submission remains in the Session draft for reconciliation.
-      if (canStartPrompt) {
-        await resolvePrompt(id, created.provider, text, currentAttachments, currentMentions, fileTarget)
-          .then(content => agents.submit(id, content, "backlog", undefined, text, submittedDraft))
-          .catch(reason => {
-            delete agents.optimisticInputs[id]
-            if (!agents.drafts[id]) agents.drafts[id] = text
-            if (!agents.draftAttachments[id]?.length && currentAttachments.length) agents.draftAttachments[id] = currentAttachments
-            if (!agents.draftMentions[id]?.length && currentMentions.length) agents.draftMentions[id] = currentMentions
-            agents.draftErrors[id] = reason instanceof Error ? reason.message : String(reason)
-          })
+      const deliver = async () => {
+        try {
+          if (!canStartPrompt) return
+          const content = await resolvePrompt(id, created.provider, text, currentAttachments, currentMentions, fileTarget)
+          const submission = agents.submit(id, content, "backlog", undefined, text, submittedDraft)
+          releasePreparation()
+          await submission
+        } catch (reason) {
+          delete agents.optimisticInputs[id]
+          if (!agents.drafts[id]) agents.drafts[id] = text
+          if (!agents.draftAttachments[id]?.length && currentAttachments.length) agents.draftAttachments[id] = currentAttachments
+          if (!agents.draftMentions[id]?.length && currentMentions.length) agents.draftMentions[id] = currentMentions
+          agents.draftErrors[id] = reason instanceof Error ? reason.message : String(reason)
+        } finally { releasePreparation() }
       }
+      const [route, sent] = await Promise.allSettled([transition, deliver()])
+      if (sent.status === "rejected") throw sent.reason
+      if (route.status === "rejected") throw route.reason
     } finally {
-      if (preparingSessionId) delete agents.preparingDrafts[preparingSessionId]
+      delete agents.preparingDrafts[sourceKey]
+      releasePreparation()
     }
   }
 
-  return { draft, attachments, mentions, canSubmitDraft, submitToSession, createAndSubmit }
+  return { draft, attachments, mentions, canSubmitDraft, pendingSubmission, canSubmitToSession, submitToSession, createAndSubmit }
 }

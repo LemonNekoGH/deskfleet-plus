@@ -7,6 +7,7 @@ import { accountSessionKey } from "../../composables/useAccountSession.ts"
 import { HIDDEN_WORKSPACES_STORAGE_KEY, useHiddenWorkspaces } from "../../composables/useHiddenWorkspaces.ts"
 import { i18n } from "../../i18n/index.ts"
 import { useFleetStore } from "../../stores/fleet.ts"
+import { useCatalogEditsStore } from "../../stores/catalog-edits.ts"
 import WorkspaceContextMenu from "./WorkspaceContextMenu.vue"
 
 const cleanup: (() => void)[] = []
@@ -50,7 +51,7 @@ test("right-click prevents the native menu and opens workspace management at the
   wrapper.get("button").element.dispatchEvent(event)
   await flushPromises()
   expect(event.defaultPrevented).toBe(true)
-  expect(page().findAll('[role="menuitem"]').map(item => item.text())).toEqual(["Edit workspace", "Hide workspace", "Delete workspace"])
+  expect(page().findAll('[role="menuitem"]').map(item => item.text())).toEqual(["Open in new window", "Edit workspace", "Hide workspace", "Delete workspace"])
   // Sync open skips Reka's handleOpen; Content must receive a virtual anchor at the click.
   const exposed = wrapper.vm as unknown as { cursor?: { x: number; y: number }; pointerReference?: { getBoundingClientRect(): DOMRect } }
   expect(exposed.cursor).toEqual({ x: 144, y: 96 })
@@ -76,7 +77,7 @@ test("keyboard workspace management edits the clicked workspace and restores row
   const row = wrapper.get("button")
   row.element.focus()
   await row.trigger("keydown", { key: "F10", shiftKey: true }); await flushPromises()
-  expect(page().findAll('[role="menuitem"]').map(item => item.text())).toEqual(["Edit workspace", "Hide workspace", "Delete workspace"])
+  expect(page().findAll('[role="menuitem"]').map(item => item.text())).toEqual(["Open in new window", "Edit workspace", "Hide workspace", "Delete workspace"])
   await menuItem("Edit workspace").trigger("click"); await flushPromises()
   const dialog = page().get('[role="dialog"]')
   await dialog.get('input[name="workspace-name"]').setValue("Renamed")
@@ -84,6 +85,31 @@ test("keyboard workspace management edits the clicked workspace and restores row
   expect(update).toHaveBeenCalledExactlyOnceWith("workspace", "Renamed", [{ path: "/code/project" }])
   expect(page().find('[role="dialog"]').exists()).toBe(false)
   await vi.waitFor(() => expect(document.activeElement).toBe(row.element))
+})
+
+test("a pending edit projects only the name and a rejected edit cannot overwrite a newer draft or trust", async () => {
+  const { wrapper, update } = await setup()
+  const edits = useCatalogEditsStore()
+  const slow = Promise.withResolvers<void>()
+  update.mockReturnValueOnce(slow.promise)
+  await openMenu(wrapper)
+  await menuItem("Edit workspace").trigger("click"); await flushPromises()
+  await page().get('input[name="workspace-name"]').setValue("First")
+  await page().get('form').trigger("submit"); await flushPromises()
+  expect(page().find('[role="dialog"]').exists()).toBe(false)
+  expect(edits.pendingWorkspaceName("workspace")).toBe("First")
+  await openMenu(wrapper)
+  expect(menuItem("Delete workspace").attributes("data-disabled")).toBeDefined()
+  await menuItem("Edit workspace").trigger("click"); await flushPromises()
+  await page().get('input[name="workspace-name"]').setValue("Second")
+  await page().get('form').trigger("submit")
+  expect(update).toHaveBeenCalledOnce()
+  await wrapper.setProps({ trusted: true })
+  slow.reject(new Error("Write failed")); await flushPromises()
+  expect(edits.pendingWorkspaceName("workspace")).toBeUndefined()
+  expect(page().get('[role="alert"]').text()).toBe("Write failed")
+  await page().get('form').trigger("submit"); await flushPromises()
+  expect(update).toHaveBeenLastCalledWith("workspace", "Second", [{ path: "/code/project" }])
 })
 
 test("a workspace with sessions asks to delete those sessions too", async () => {
@@ -145,7 +171,7 @@ test("hiding and unhiding toggle local sidebar visibility without mutating catal
   const { wrapper, update, remove, router } = await setup()
   await router.push({ name: "session", params: { sessionId: "session" } })
   await openMenu(wrapper)
-  expect(page().findAll('[role="menuitem"]').map(item => item.text())).toEqual(["编辑工作区", "隐藏工作区", "删除工作区"])
+  expect(page().findAll('[role="menuitem"]').map(item => item.text())).toEqual(["在新窗口中打开", "编辑工作区", "隐藏工作区", "删除工作区"])
   await menuItem("隐藏工作区").trigger("click"); await flushPromises()
   expect(useHiddenWorkspaces().isHidden("local-daemon", "workspace")).toBe(true)
   expect(update).not.toHaveBeenCalled()
@@ -154,7 +180,7 @@ test("hiding and unhiding toggle local sidebar visibility without mutating catal
   expect(router.currentRoute.value.fullPath).toBe("/sessions/session")
 
   await openMenu(wrapper)
-  expect(page().findAll('[role="menuitem"]').map(item => item.text())).toEqual(["编辑工作区", "取消隐藏", "删除工作区"])
+  expect(page().findAll('[role="menuitem"]').map(item => item.text())).toEqual(["在新窗口中打开", "编辑工作区", "取消隐藏", "删除工作区"])
   await menuItem("取消隐藏").trigger("click"); await flushPromises()
   expect(useHiddenWorkspaces().isHidden("local-daemon", "workspace")).toBe(false)
   expect(update).not.toHaveBeenCalled()
@@ -173,4 +199,17 @@ test.each(["local-daemon", "other-machine"])("deletion redirects only for the se
   await menuItem("Delete workspace").trigger("click"); await flushPromises()
   await page().get('[role="dialog"] .ui-button-danger').trigger("click"); await flushPromises()
   expect(router.currentRoute.value.name).toBe(selectedMachine === "local-daemon" ? "new-session" : "session")
+})
+
+test("open in new window launches a workspace-scoped window", async () => {
+  const openSpy = vi.spyOn(window, "open").mockReturnValue(null)
+  cleanup.push(() => openSpy.mockRestore())
+  const { wrapper } = await setup()
+  await openMenu(wrapper)
+  await menuItem("Open in new window").trigger("click"); await flushPromises()
+  expect(openSpy).toHaveBeenCalledExactlyOnceWith(
+    `${window.location.origin}${window.location.pathname}#/?window=workspace&machine=local-daemon&workspaceId=workspace`,
+    "_blank",
+    "popup,width=1280,height=820",
+  )
 })

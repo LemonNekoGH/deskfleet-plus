@@ -20,8 +20,9 @@ admission, credential close and its cleanup, local claims, offer revocation,
 setup error preservation, routing, and Mux stream lifetime. The prose documents
 remain the decisions. A model is updated in the same change as the decision it
 can violate. A refactor that preserves those
-decisions leaves the model alone. Codecs, byte budgets, file layout, and
-catalog or history behavior are outside that rule.
+decisions leaves the model alone. The Session history reader also models
+which events a client can acknowledge and display. Codecs, exact byte
+budgets, file layout and catalog synchronization remain outside that model.
 
 The edit loop is the Quint simulator. Symbolic checking is a separate local
 task, run when a module's actions change, and it stays off `check`,
@@ -29,8 +30,9 @@ task, run when a module's actions change, and it stays off `check`,
 satisfies its invariants. The TypeScript and Rust tests remain the evidence
 for the implementation. A counterexample becomes a named `run` in the model.
 It becomes an implementation test only when that trace can occur in the
-running code. The repository does not generate TypeScript or Rust from Quint,
-and CI does not diff implementation traces against the model.
+running code. The repository does not generate TypeScript or Rust from Quint.
+The [sync replay](#sync-replay) also checks nine models against the renderer
+and daemon. Other models rely on independent implementation tests.
 
 ## Toolchain
 
@@ -86,6 +88,27 @@ identical.
 | `specs/recovery_admission.qnt` | 1 client, 1 Team/Machine, 2 recovery generations | 10 steps |
 | `specs/peer_creation_failure.qnt` | 1 grant, 1 primary failure, independent revoke/notice failures | 4 steps |
 | `specs/client_message_channel.qnt` | 1 client channel, 2 successive attempts with distinct grant IDs | 8 steps |
+| `specs/client_session_history.qnt` | 1 Session, 1 reader, up to 30 events, a partial replica, two live gaps and a disk preview | 7 steps |
+| `specs/client_session_reader.qnt` | 2 Sessions, 1 outstanding receipt, 1 subscription and 1 delayed lookup | 6 steps |
+| `specs/client_session_submission.qnt` | 2 Sessions with independently editable drafts, 1 pending input per Session | 6 steps |
+| `specs/client_session_creation.qnt` | 1 draft, 1 creation, independent navigation and first delivery | 6 steps |
+| `specs/client_session_dependencies.qnt` | 1 contiguous reader, a lost command response, an older page and a pending save | 6 steps |
+| `specs/ui_session_intent.qnt` | 2 routes, a quota decision, confirmation, configuration and last-active writes | 6 steps |
+| `specs/ui_git.qnt` | 2 repositories, a checkout, commit, push, status and diff | 6 steps |
+| `specs/ui_transfer.qnt` | 2 directories and 2 independent transfers | 6 steps |
+| `specs/ui_catalog.qnt` | Inventory and summary reads, a draft and independent archive rows | 6 steps |
+| `specs/ui_batch.qnt` | Provider refresh and bounded import or close jobs | 6 steps |
+| `specs/ui_renderer.qnt` | A query, delayed page and replaceable virtual row | 6 steps |
+| `specs/ui_renderer_bytes.qnt` | Bounded response and attachment conversion | 6 steps |
+| `specs/ui_renderer_persistence.qnt` | Competing unread marker updates and teardown | 6 steps |
+| `specs/client_session_inventory.qnt` | 2 Sessions, a full read and a filtered read, 3 versions of one row | 6 steps |
+| `specs/client_session_progress.qnt` | A final hint during a checkpoint or page, a failed scoped read and an unrelated successful one | 6 steps |
+| `specs/client_workspace_catalog.qnt` | 2 Workspaces, 1 pending creation and 1 pending read | 6 steps |
+| `specs/client_remote_pin.qnt` | 1 saved pin, 1 outstanding read and a Machine leaving and rejoining | 6 steps |
+| `specs/daemon_central_sync.qnt` | 1 catalog, 1 admitted Session, 1 new Session, a pending metadata POST and a stalled history POST | 6 steps |
+| `specs/daemon_sync_epochs.qnt` | A held catalog POST, a new Session, replacement deadline, reconnect and stale response | 6 steps |
+| `specs/daemon_history_round.qnt` | 2 unfinished cursors, a third pending upload, deletion and recapture | 6 steps |
+| `specs/server_inbox_progress.qnt` | A blocked control delivery, a disconnect barrier and three Sessions sharing a two-slot hint budget | 6 steps |
 
 Deadlines are actions (`reservation_due`, `authorization_due`, `setup_due`,
 `link_dead`), not counters. Changing a duration in the prose leaves the model
@@ -150,6 +173,103 @@ a successful enrollment; it finishes in seconds. `offer_revocation` uses 9
 steps, the length of an early notice repeated after the answer and applied by
 the daemon; it takes under a minute. Record such a bound with the trace that
 sets it.
+
+## Sync replay
+
+Run `mise run spec:replay` when changing any transition below. Change the
+model and its replay together. The [runner](../../scripts/replay-specs.ts)
+exports each named run and 200 samples of up to 20 steps per model with seed 1 in
+Informal Trace Format. The [loader](../../scripts/quint-traces.ts) reads
+the state record after each operation. The adapters supply synthetic I/O
+and compare visible results with that record before advancing. Missing
+traces, unknown actions and any difference between the exported cases
+and passing test names fail preflight.
+
+| Model and implementation test | Observations |
+| --- | --- |
+| [Workspace catalog](../../packages/components/src/stores/fleet.test.ts) | Directory paths, names, selection and write availability after overlapping reads, writes and a peer rename. |
+| [Session inventory](../../packages/components/src/test/session-inventory-replay.ts) | Membership, title, event sequence, activity and archive state when filtered and full lists arrive in either order. |
+| [Remote pin](../../packages/components/src/stores/pinned-sessions.test.ts) | Saved title, visible item and read count across removal, re-registration, archive and further hints. |
+| [Central sync](../../apps/daemon/src/central/sync.quint.test.ts) | Catalog acknowledgement before a new Session head, published versions, outstanding sends and history attempts under a simulated clock. The [scheduler tests](../../apps/daemon/src/central/sync.test.ts) also check repeated failures. |
+| [Sync epochs and history rounds](../../apps/daemon/src/central/live-sync.test.ts) | Sends before a held response settles, cancellation, admitted IDs, event cursors, retries and journal list reads. |
+| [Session progress](../../packages/components/src/test/session-progress-replay.ts) | Ordered visible events, read count and scope-specific recovery after an overlapping hint or failure. |
+| [Session history](../../packages/components/src/test/session-history-replay.ts) | Outstanding read, snapshot and history cursors, attachment, errors, event continuity and projected reply order. |
+| [Session reader](../../packages/components/src/test/session-reader-replay.ts) | Subscription counts, reader ownership, draft settlement, errors and visible sequences across route changes, lookup, jump and wheel input. |
+| [Session submission](../../packages/components/src/test/session-submission.quint.test.ts) | Reference reads, pending drafts, operation IDs, retry parameters and cleared text across remounts and response loss. |
+| [Session creation](../../packages/components/src/test/session-submission.quint.test.ts) | Count creations and first deliveries while navigation and submission complete or fail in either order. |
+| [Session dependencies](../../packages/components/src/stores/agent-sessions.test.ts) | Open a readable tail with an outstanding lookup. Compare the draft, operation, displayed sequence and page preparation count before and after an event, lookup failure or cache write. |
+
+### Sync progress checks
+
+The daemon clock advances while the old transport is still blocked. A reconnect
+must start sending an admitted head within two 40 ms scheduling windows when
+the new requests complete immediately. A newer catalog can overtake a stalled
+one on the same connection. With 2,000 indexed Sessions, one active journal
+must catch up and accept another event without a registration-wide list read
+after bootstrap. These are dispatch and work bounds under synthetic I/O.
+
+The inbox model uses a reduced pending hint limit. Its implementation checks
+are [socket queue tests](../../apps/server/src/hub/outbox_tests.rs) and
+[PostgreSQL delivery tests](../../apps/server/src/hub/cluster_tests.rs).
+They exercise the actual eight-ID limit, a blocked client, control ordering,
+the disconnect barrier and the batch audience. The Rust tests run separately
+from ITF replay.
+
+For a cross-machine latency investigation, correlate the originating commit
+with catalog admission, head commit, hint delivery, the viewer's summary
+response and the first rendered update. Track the contiguous history cursor
+separately. Compare quiet traffic, concurrent history catch-up and reconnects
+at the same network latency. Record p50, p95, p99, missed final updates and
+list rows read. A simulated dispatch deadline cannot measure network latency,
+database wait, an entirely lost notification or renderer paint time.
+
+### Session history replay
+
+A snapshot can announce five events while Central has only
+three. The reader can acknowledge three, page back to the input, and follow
+the daemon through event five after reconnecting. An empty first suffix
+leaves the cursor unchanged until a forward read supplies the missing events.
+
+Replay checks both ends of the displayed window separately from the live
+journal cursor. The long-turn fixture crosses between events 14 and 15 in
+both directions. The two-turn fixture anchors the second input at event 4.
+The first answer has a paged body, but all six events fit together. Paging
+back must publish both turns and keep the reader attached.
+
+The live gap fixture delivers events 8 and 9 before 7. Inspect the attached
+window immediately, before an upward page can mask a discontinuity. The
+seven-step witness opens the tail, receives the gap, pages up, jumps to
+latest, fails the repair, reconnects and pages down. A repair must leave
+the old window readable until the live suffix is contiguous. Test both
+the jump button and scrolling, including a reversal during the repair.
+If live event 7 arrives first, hold the original reply. Deliver event 11
+before 10 and fail that repair. The delayed first reply must leave the
+second error visible and the cursor at 9, without starting another read.
+
+The reader starts with a lost submit response in A. Resolving that check
+after opening B must settle A's draft without another subscription to A
+or cancellation of B. Pause page preparation in B and compare displayed
+event IDs after a newer jump, a late success or failure and a wheel input.
+The submission model starts earlier, before the first operation ID exists.
+It compares the number of reference reads and distinct submit IDs after
+each action. Replay blocked gestures too, so a missing guard is observable.
+
+When adding an asynchronous path, split request and completion into separate
+actions. Include a competing user action and a late error between them.
+First replay against the broken implementation and record what diverged.
+Check both the immediate state and the next successful interaction. A stale
+page that never publishes can still block the next gesture.
+
+The replays cover finite traces with synthetic I/O. The submission model
+uses distinct draft texts and one unresolved operation per Session. SQL row
+sizing, real network timing, DOM layout, concurrent distinct submissions
+and arbitrary page cuts still need integration tests.
+
+To check that an invariant can catch a regression, temporarily restore the
+old transition in a scratch copy. For example, let a lookup publish after a
+jump. `inv_latest_wins` must fail on the late success or error. Replay the
+corresponding named scenario against the implementation before and after the
+fix. Keep the corrected transition and regression run in the repository.
 
 ## Shared fault model
 
@@ -700,7 +820,8 @@ The following stay in the implementation and its existing tests:
 - SCTP, congestion control, Mux credit, and fair scheduling.
 - Admission counts, rate limits, and byte caps, except where `route_fence.qnt` checks that overflow fails one peer and preserves the route.
 - Media codecs, capture, and desktop input.
-- Catalog synchronization, ACP, Git, and session history.
+- ACP internals, external Git processes and remote filesystem behavior. The
+  [client models](client-state-machines.md#independent-ui-work) cover the ordering of UI operations.
 
 Rate-limit policy and storage implementation remain in server tests. A storage
 failure is an abstract transition where its ordering affects cleanup or the
@@ -716,7 +837,7 @@ that, reduce samples or split a module before moving the task off preflight.
 A pull request or `main` push is `specs_only` when every changed path is
 either `specs/*.qnt` or already classified as documentation outside `docs/`.
 Website edits retain their static build and deployment. That class runs
-preflight, including `spec:test`, and skips static checks, the platform and
+preflight, including `spec:test` and `spec:replay`, and skips static checks, the platform and
 Android and iOS test jobs, backend integration, Build, the Nix server image,
 and Linux packages. Website deployment also skips the class because it produces
 no website artifact. `Gate` treats those skips like a documentation-only
