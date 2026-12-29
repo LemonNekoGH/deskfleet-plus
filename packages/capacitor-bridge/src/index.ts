@@ -1,5 +1,5 @@
 import { registerPlugin, type PluginListenerHandle } from "@capacitor/core"
-import type { ApplicationCaptureRect } from "@deskfleet/client/application"
+import type { ApplicationCaptureRect, ApplicationShareFileRequest } from "@deskfleet/client/application"
 import type { CentralApi } from "@deskfleet/client/central"
 import type { NativeTelemetrySink } from "@deskfleet/client/google-tag"
 import type { HttpCentralClient } from "@deskfleet/client/http-central"
@@ -46,6 +46,10 @@ import {
   createCapacitorIosScreenShareApi as iosScreenShareApi,
   type IosScreenShareBridgePlugin,
 } from "./ios-screen-share.ts"
+import {
+  createCapacitorTerminalKeyboardApi as terminalKeyboardApi,
+  type TerminalKeyboardBridgePlugin,
+} from "./terminal-keyboard.ts"
 import {
   createCapacitorWirelessAdbApi as wirelessAdbApi,
   type WirelessAdbBridgePlugin,
@@ -98,6 +102,7 @@ export interface DeskFleetBridgeCapacitorPlugin
     TelemetryBridgePlugin,
     SelectionMenuBridgePlugin,
     AppIconBridgePlugin,
+    TerminalKeyboardBridgePlugin,
     LocalDaemonBridgePlugin,
     LocalDaemonLifecycleBridgePlugin,
     LocalDaemonSettingsBridgePlugin,
@@ -120,6 +125,7 @@ export interface DeskFleetBridgeCapacitorPlugin
   outlineAudioStatus(): Promise<OutlineAudioStatus>
   haptic(options: { kind: "activate" | "tick" }): Promise<void>
   capturePage(options?: ApplicationCaptureRect): Promise<{ pngBase64: string | null }>
+  shareFile(options: { name: string; mimeType?: string; dataBase64: string }): Promise<void>
   addListener(
     eventName: "speechEvent",
     listenerFunc: Parameters<SpeechBridgePlugin["addListener"]>[1],
@@ -161,6 +167,10 @@ export interface DeskFleetBridgeCapacitorPlugin
     listenerFunc: Parameters<SelectionMenuBridgePlugin["addListener"]>[1],
   ): Promise<PluginListenerHandle>
   addListener(
+    eventName: "terminalKeyboardEvent",
+    listenerFunc: Parameters<TerminalKeyboardBridgePlugin["addListener"]>[1],
+  ): Promise<PluginListenerHandle>
+  addListener(
     eventName: "shareReceived",
     listenerFunc: Parameters<ShareTargetPlugin["addListener"]>[1],
   ): Promise<PluginListenerHandle>
@@ -181,6 +191,7 @@ export type OutlineAudioBridgePlugin = Pick<
 export const DeskFleetBridge = registerPlugin<DeskFleetBridgeCapacitorPlugin>("DeskFleetBridge")
 
 export type CapturePageBridgePlugin = Pick<DeskFleetBridgeCapacitorPlugin, "capturePage">
+export type ShareFileBridgePlugin = Pick<DeskFleetBridgeCapacitorPlugin, "shareFile">
 
 export function createCapacitorCapturePageApi(
   plugin: CapturePageBridgePlugin = DeskFleetBridge,
@@ -189,6 +200,27 @@ export function createCapacitorCapturePageApi(
     const { pngBase64 } = await plugin.capturePage(rect)
     if (!pngBase64) return null
     return Uint8Array.from(atob(pngBase64), ch => ch.charCodeAt(0))
+  }
+}
+
+function encodeBytesBase64(data: Uint8Array): string {
+  // Avoid spreading large buffers past the JS engine's argument limit.
+  const chunks: string[] = []
+  for (let offset = 0; offset < data.length; offset += 8192) {
+    chunks.push(String.fromCharCode(...data.subarray(offset, offset + 8192)))
+  }
+  return btoa(chunks.join(""))
+}
+
+export function createCapacitorShareFileApi(
+  plugin: ShareFileBridgePlugin = DeskFleetBridge,
+): (file: ApplicationShareFileRequest) => Promise<void> {
+  return async file => {
+    await plugin.shareFile({
+      name: file.name,
+      ...(file.mimeType ? { mimeType: file.mimeType } : {}),
+      dataBase64: encodeBytesBase64(file.data),
+    })
   }
 }
 
@@ -243,7 +275,15 @@ export function createCapacitorSelectionMenuApi(plugin: SelectionMenuBridgePlugi
   return selectionMenuApi(plugin)
 }
 
+export function createCapacitorTerminalKeyboardApi(
+  options: { ownsFocus: boolean },
+  plugin: TerminalKeyboardBridgePlugin = DeskFleetBridge,
+) {
+  return terminalKeyboardApi(plugin, options)
+}
+
 export type { SelectionMenuBridgePayload, SelectionMenuBridgePlugin } from "./selection-menu.ts"
+export type { TerminalKeyboardBridgePayload, TerminalKeyboardBridgePlugin } from "./terminal-keyboard.ts"
 
 export function createCapacitorTelemetrySink(
   plugin: TelemetryBridgePlugin = DeskFleetBridge,

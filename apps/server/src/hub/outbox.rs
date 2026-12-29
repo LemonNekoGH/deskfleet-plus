@@ -270,6 +270,7 @@ fn is_hint(message: &ControlMessage) -> bool {
     matches!(
         message,
         ControlMessage::CatalogChanged { .. }
+            | ControlMessage::TerminalsChanged { .. }
             | ControlMessage::MachinesChanged { .. }
             | ControlMessage::Presence { .. }
             | ControlMessage::GithubPullRequestChanged { .. }
@@ -278,6 +279,11 @@ fn is_hint(message: &ControlMessage) -> bool {
 
 fn is_candidate(message: &ControlMessage) -> bool {
     matches!(message, ControlMessage::PeerEvent { event, .. } if event["kind"] == "iceCandidate")
+}
+
+/// Critical commands may wait for socket capacity; hints and ICE candidates do not.
+pub(crate) fn waits_for_capacity(message: &ControlMessage) -> bool {
+    !is_hint(message) && !is_candidate(message)
 }
 
 fn same_hint(previous: &ControlMessage, incoming: &ControlMessage) -> bool {
@@ -292,6 +298,16 @@ fn same_hint(previous: &ControlMessage, incoming: &ControlMessage) -> bool {
                 team_id: c,
                 machine_id: d,
                 ..
+            },
+        )
+        | (
+            ControlMessage::TerminalsChanged {
+                team_id: a,
+                machine_id: b,
+            },
+            ControlMessage::TerminalsChanged {
+                team_id: c,
+                machine_id: d,
             },
         )
         | (

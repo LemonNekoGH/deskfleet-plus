@@ -1,10 +1,15 @@
 import { config, mount } from "@vue/test-utils"
+import type { TerminalKeyboardApi, TerminalKeyboardInputEvent } from "@deskfleet/client/terminal-keyboard"
 import { resolveTerminalTheme } from "@deskfleet/client/terminal-theme"
+import { createContainer, provide, start } from "injeca"
 import { createPinia, disposePinia, setActivePinia } from "pinia"
 import { defineComponent, nextTick, ref } from "vue"
 import { afterEach, beforeEach, expect, test, vi } from "vitest"
 import { i18n } from "../../i18n/index.ts"
+import { pluginContainerInjectionKey, terminalKeyboardApiKey } from "../../sdk/index.ts"
 import { APPEARANCE_STORAGE_KEY, useAppearanceStore } from "../../stores/appearance.ts"
+import { deferred } from "../../test/desktop-media.ts"
+import * as scheduling from "../../services/yield-to-main.ts"
 
 let pinia: ReturnType<typeof createPinia>
 const savedPlugins = [...config.global.plugins]
@@ -73,6 +78,7 @@ class FakeTerminal {
   })
   refresh = vi.fn()
   write = vi.fn()
+  paste = vi.fn((text: string) => { this.input(text) })
   focus = vi.fn(() => { this.textarea?.focus() })
   reset = vi.fn()
   dispose = vi.fn()
@@ -145,6 +151,31 @@ test("opens a read-only xterm.js terminal that fits its container", () => {
   expect(webgl!.loseContext).toHaveBeenCalledOnce()
   expect(webgl!._renderer._gl.getExtension).toHaveBeenCalledWith("WEBGL_lose_context")
   expect(terminal!.dispose).toHaveBeenCalledOnce()
+})
+
+test.each(["layout", "renderer", "ready"])("deferred opening can stop at %s without creating late attachments", async phase => {
+  const layout = deferred<void>(), renderer = deferred<void>()
+  const schedule = vi.spyOn(scheduling, "yieldToMain").mockReturnValueOnce(layout.promise).mockReturnValueOnce(renderer.promise)
+  const before = webglAddons.length
+  const wrapper = mount(TerminalSurface, { props: { deferOpen: true } })
+  const terminal = terminals.at(-1)!
+  try {
+    expect(terminal.open).not.toHaveBeenCalled()
+    if (phase === "layout") wrapper.unmount()
+    layout.resolve()
+    await nextTick()
+    expect(terminal.open).toHaveBeenCalledTimes(phase === "layout" ? 0 : 1)
+    expect(webglAddons).toHaveLength(before)
+    expect(wrapper.emitted("ready")).toBeUndefined()
+    if (phase === "renderer") wrapper.unmount()
+    renderer.resolve()
+    await nextTick()
+    expect(webglAddons).toHaveLength(phase === "ready" ? before + 1 : before)
+    expect(wrapper.emitted("ready")?.length ?? 0).toBe(phase === "ready" ? 1 : 0)
+  } finally {
+    if (wrapper.exists()) wrapper.unmount()
+    schedule.mockRestore()
+  }
 })
 
 test("keeps the default renderer when WebGL fails to attach", () => {
@@ -667,4 +698,143 @@ test("lets native paste handle Ctrl+V on Windows and Ctrl+Shift+V on Windows/Lin
     touchPointsSpy.mockRestore()
     modifierStateSpy.mockRestore()
   }
+})
+
+test("toggles Android WebView ASCII keyboard state as the terminal textarea gains and loses focus", async () => {
+  const setActive = vi.fn<TerminalKeyboardApi["setActive"]>(async () => {})
+  const container = createContainer()
+  provide(container, terminalKeyboardApiKey, () => ({ ownsFocus: false, setActive }))
+  await start(container)
+
+  const wrapper = mount(TerminalSurface, {
+    props: { interactive: true, writable: true },
+    global: { provide: { [pluginContainerInjectionKey as symbol]: container } },
+    attachTo: document.body,
+  })
+  const terminal = terminals.at(-1)!
+  expect(terminal.textarea?.lang).toBe("en")
+  expect(terminal.textarea?.readOnly).toBe(false)
+
+  terminal.textarea!.focus()
+  expect(setActive).toHaveBeenLastCalledWith(true)
+
+  terminal.textarea!.blur()
+  expect(setActive).toHaveBeenLastCalledWith(false)
+
+  terminal.textarea!.focus()
+  expect(setActive).toHaveBeenCalledTimes(3)
+  await wrapper.setProps({ writable: false })
+  expect(setActive).toHaveBeenLastCalledWith(false)
+
+  wrapper.unmount()
+})
+
+test("delegates focus and routes native text, paste, shortcuts, and keypad modifiers on iOS", async () => {
+  const setActive = vi.fn<TerminalKeyboardApi["setActive"]>(async () => {})
+  let emitNative: ((event: TerminalKeyboardInputEvent) => void) | undefined
+  const unsubscribe = vi.fn()
+  const container = createContainer()
+  provide(container, terminalKeyboardApiKey, () => ({
+    ownsFocus: true,
+    setActive,
+    onInput: listener => {
+      emitNative = listener
+      return unsubscribe
+    },
+  }))
+  await start(container)
+
+  const searchOpen = ref(false)
+  const openSearch = vi.fn(() => { searchOpen.value = true })
+  let ctrlArmed = false
+  const wrapper = mount(TerminalSurface, {
+    props: { interactive: true, writable: true, tools: true },
+    global: {
+      provide: { [pluginContainerInjectionKey as symbol]: container },
+      stubs: {
+        TerminalToolbar: defineComponent({
+          props: { textSelectOpen: Boolean, writable: Boolean, interactive: Boolean },
+          emits: ["toggleTextSelect"],
+          setup(_props, { expose }) {
+            expose({
+              openSearch,
+              reset: vi.fn(),
+              searchOpen,
+              transformInput: (data: string) => {
+                if (ctrlArmed && data === "d") {
+                  ctrlArmed = false
+                  return "\x04"
+                }
+                return data
+              },
+            })
+            return () => null
+          },
+        }),
+      },
+    },
+    attachTo: document.body,
+  })
+  const terminal = terminals.at(-1)!
+  const textarea = terminal.textarea!
+  expect(textarea.lang).toBe("en")
+  expect(textarea.readOnly).toBe(true)
+  expect(textarea.inputMode).toBe("none")
+
+  const focusEvents: string[] = []
+  textarea.addEventListener("focus", () => focusEvents.push("focus"))
+  textarea.addEventListener("blur", () => focusEvents.push("blur"))
+
+  const host = wrapper.get("[data-terminal-container]").element.parentElement as HTMLElement
+  host.dispatchEvent(new PointerEvent("pointerdown", { pointerType: "touch", pointerId: 1, clientX: 16, clientY: 16 }))
+  host.dispatchEvent(new PointerEvent("pointerup", { pointerType: "touch", pointerId: 1, clientX: 16, clientY: 16 }))
+  await host.dispatchEvent(new MouseEvent("click", { bubbles: true }))
+  expect(setActive).toHaveBeenLastCalledWith(true)
+  expect(focusEvents).toEqual(["focus"])
+  expect(document.activeElement).not.toBe(textarea)
+
+  // Native text, Enter, Backspace, Ctrl+C, Alt+ArrowLeft, and paste route into terminal input.
+  emitNative?.({ kind: "text", text: "ls" })
+  emitNative?.({ kind: "key", key: "Enter" })
+  emitNative?.({ kind: "key", key: "Backspace" })
+  emitNative?.({ kind: "key", key: "c", ctrl: true })
+  emitNative?.({ kind: "key", key: "ArrowLeft", alt: true })
+  emitNative?.({ kind: "paste", text: "pasted" })
+  expect(terminal.paste).toHaveBeenCalledWith("pasted")
+  expect(wrapper.emitted("input")?.map(args => args[0])).toEqual(["ls", "\r", "\x7f", "\x03", "\x1bb", "pasted"])
+
+  // Armed toolbar modifiers transform incoming native ASCII characters.
+  ctrlArmed = true
+  emitNative?.({ kind: "text", text: "d" })
+  expect(wrapper.emitted("input")?.at(-1)).toEqual(["\x04"])
+
+  // Native blur updates synthetic focus state without echoing setActive(false) back to native.
+  const callsBeforeBlur = setActive.mock.calls.length
+  emitNative?.({ kind: "blur" })
+  expect(focusEvents).toEqual(["focus", "blur"])
+  expect(setActive).toHaveBeenCalledTimes(callsBeforeBlur)
+
+  // Re-focusing via terminal.focus() (as child toolbar/keypad controls do) activates the native keyboard,
+  // and focusing another DOM input (such as keypad paste fallback or search) deactivates it.
+  terminal.focus()
+  expect(setActive).toHaveBeenLastCalledWith(true)
+  const fallbackInput = document.createElement("input")
+  document.body.appendChild(fallbackInput)
+  try {
+    fallbackInput.focus()
+    expect(setActive).toHaveBeenLastCalledWith(false)
+  } finally {
+    fallbackInput.remove()
+  }
+
+  // Re-focusing and opening search deactivates the native keyboard.
+  wrapper.vm.focus()
+  expect(setActive).toHaveBeenLastCalledWith(true)
+  emitNative?.({ kind: "key", key: "f", meta: true })
+  await nextTick()
+  expect(openSearch).toHaveBeenCalledOnce()
+  expect(setActive).toHaveBeenLastCalledWith(false)
+
+  wrapper.unmount()
+  expect(unsubscribe).toHaveBeenCalledOnce()
 })

@@ -2,10 +2,12 @@ import { useMachineClient } from "../composables/usePlatformClient.ts"
 import { isPrivateAgentWorkspace, useWorkspaceAgentMode } from "../services/workspace-agent-navigation.ts"
 import { defineStore } from "pinia"
 import { useTimeoutFn } from "@vueuse/core"
-import { computed, hasInjectionContext, onScopeDispose, ref, watch } from "vue"
+import { computed, hasInjectionContext, onScopeDispose, ref, shallowRef, watch } from "vue"
 import type { CatalogDirectory, CatalogSnapshot, CatalogWorktree, CatalogWorkspace } from "@deskfleet/client/catalog"
 import type { LocalDesktopTarget } from "@deskfleet/client/desktop-media"
-import type { AgentSessionRecord } from "@deskfleet/protocol/agent"
+import { applySessionChanges, type SyncBatch } from "@deskfleet/client/registration-sync"
+import { useMachinePreview, type SidebarSession } from "../services/machine-preview.ts"
+import type { TerminalSummary } from "@deskfleet/protocol/terminal"
 import type { AgentSessionSummary, MachineSummary, TerminalSessionSummary, WorkspaceSummary, WorktreeSummary } from "./fleet-types.ts"
 import { useAccountSession } from "../composables/useAccountSession.ts"
 import { captureAnalyticsContext } from "../services/analytics.ts"
@@ -42,43 +44,6 @@ export interface TerminalLocation {
   terminal: TerminalSessionSummary
 }
 
-function* worktreeLocations(machines: MachineSummary[]): Generator<WorktreeLocation> {
-  for (const machine of machines) {
-    for (const session of machine.sessions) if (session.worktree) yield { machine, session, worktree: session.worktree }
-    for (const workspace of machine.workspaces) {
-      for (const session of workspace.sessions) if (session.worktree) yield { machine, workspace, session, worktree: session.worktree }
-    }
-  }
-}
-function* terminalLocations(machines: MachineSummary[]): Generator<TerminalLocation> {
-  for (const machine of machines) {
-    for (const terminal of machine.terminals) yield { machine, terminal }
-    for (const session of machine.sessions) {
-      for (const terminal of session.worktree?.terminals ?? []) yield { machine, session, worktree: session.worktree, terminal }
-    }
-    for (const workspace of machine.workspaces) {
-      for (const terminal of workspace.terminals) yield { machine, workspace, terminal }
-      for (const session of workspace.sessions) {
-        for (const terminal of session.worktree?.terminals ?? []) yield { machine, workspace, session, worktree: session.worktree, terminal }
-      }
-    }
-  }
-}
-function worktreeSummary(value: CatalogWorktree): WorktreeSummary {
-  return { id: value.id, directories: value.directories.map(directory => ({ ...directory, git: undefined })), terminals: [] }
-}
-function workspaceSummary(value: CatalogWorkspace): WorkspaceSummary {
-  const main = value.worktrees.find(worktree => worktree.sessionId === undefined)
-  return {
-    id: value.id,
-    name: value.name,
-    trusted: Boolean(value.trusted),
-    directories: main?.directories.map(directory => ({ ...directory, git: undefined })) ?? [],
-    sessions: value.worktrees.flatMap(worktree => worktree.sessionId === undefined ? [] : [{ id: worktree.sessionId, worktree: worktreeSummary(worktree) }]),
-    terminals: [],
-  }
-}
-
 /** Selected machine resources; database IDs and connection targets have separate identities. */
 export const useFleetStore = defineStore("fleet", () => {
   const platformClient = useMachineClient()
@@ -106,6 +71,13 @@ export const useFleetStore = defineStore("fleet", () => {
   const targetId = target?.id ?? "local-daemon"
   const localDesktopTarget = ref<LocalDesktopTarget>({ id: targetId, name: "localhost", online: false, desktop: false })
   const catalog = ref<CatalogSnapshot | null>(null)
+  const preview = useMachinePreview()
+  const workspacePreview = shallowRef<CatalogWorkspace[]>([])
+  let replicaGeneration = 0
+  let awaitingBaseline = !!account?.sync && !!preview
+  void preview?.read().then(row => {
+    if (!disposed && !catalog.value && !replicaGeneration && row?.workspaces) workspacePreview.value = row.workspaces
+  })
   const catalogIdentity = computed(() => catalog.value && { teamId: catalog.value.teamId, machineId: catalog.value.machineId })
   const catalogError = ref<string | null>(null)
   const catalogLoading = ref(false)
@@ -122,17 +94,38 @@ export const useFleetStore = defineStore("fleet", () => {
   watch(() => catalog.value?.sessionArchiveStates, states => {
     if (states) agents.reconcileArchiveStates(states)
   }, { immediate: true })
-  // Ownership changes rebuild these indexes; streaming metadata does not rescan terminals.
-  const terminalsByWorktree = computed(() => {
-    const groups = new Map<string | undefined, TerminalSessionSummary[]>()
+  // Only consumers reading terminals should depend on this index. A shell
+  // opening or closing must not invalidate every Session and workspace.
+  const terminalIndex = computed(() => {
+    const byId = new Map<string, TerminalSummary>()
+    const byWorktree = new Map<string | undefined, TerminalSessionSummary[]>()
     for (const terminal of terminals.sessions) {
+      byId.set(terminal.id, terminal)
       const id = terminal.worktreeId
-      const group = groups.get(id)
+      const group = byWorktree.get(id)
       if (group) group.push(terminal)
-      else groups.set(id, [terminal])
+      else byWorktree.set(id, [terminal])
     }
-    return groups
+    return { byId, byWorktree }
   })
+  function worktreeSummary({ id, directories }: CatalogWorktree): WorktreeSummary {
+    return {
+      id,
+      directories: directories.map(directory => ({ ...directory, git: undefined })),
+      get terminals() { return terminalIndex.value.byWorktree.get(id) ?? [] },
+    }
+  }
+  function workspaceSummary(value: CatalogWorkspace): WorkspaceSummary {
+    const main = value.worktrees.find(worktree => worktree.sessionId === undefined)
+    return {
+      id: value.id,
+      name: value.name,
+      trusted: Boolean(value.trusted),
+      directories: main?.directories.map(directory => ({ ...directory, git: undefined })) ?? [],
+      sessions: value.worktrees.flatMap(worktree => worktree.sessionId === undefined ? [] : [{ id: worktree.sessionId, worktree: worktreeSummary(worktree) }]),
+      terminals: [],
+    }
+  }
   const importedWorktrees = computed(() => {
     const trees = new Map<string, CatalogWorktree>()
     if (!workspaceMode.value) return trees
@@ -143,19 +136,21 @@ export const useFleetStore = defineStore("fleet", () => {
     return trees
   })
   const sessionsByWorkspace = computed(() => {
-    const groups = new Map<string | undefined, AgentSessionRecord[]>()
-    for (const session of Object.values(agents.sessions)) {
+    const groups = new Map<string | undefined, SidebarSession[]>()
+    function add(session: SidebarSession) {
       const id = session.workspaceId || (importedWorktrees.value.has(session.id) ? historyLinks.value[session.id] : undefined)
       const group = groups.get(id)
       if (group) group.push(session)
       else groups.set(id, [session])
     }
+    for (const session of Object.values(agents.sessions)) add(session)
+    for (const session of agents.sidebarPreview) if (!agents.sessions[session.id]) add(session)
     return groups
   })
   const providersById = computed(() => new Map(providers.providers.map(provider => [provider.id, provider])))
   const githubRepositories = computed(() => new Map(catalog.value?.workspaceGithubRepositories?.map(entry => [entry.workspaceId, entry.repositories])))
   // Build the resource tree from its owning stores instead of synchronizing copies.
-  const workspaces = computed(() => (catalog.value?.workspaces ?? []).map(value => {
+  const workspaces = computed(() => (catalog.value?.workspaces ?? workspacePreview.value).map(value => {
     const workspace = workspaceSummary(value)
     workspace.githubRepositories = githubRepositories.value.get(value.id)
     const summaries = new Map(workspace.sessions.filter(session => {
@@ -175,9 +170,6 @@ export const useFleetStore = defineStore("fleet", () => {
       })
     }
     workspace.sessions = [...summaries.values()]
-    for (const session of workspace.sessions) {
-      if (session.worktree) session.worktree.terminals = terminalsByWorktree.value.get(session.worktree.id) ?? []
-    }
     return workspace
   }))
   const machineSessions = computed(() => {
@@ -197,11 +189,7 @@ export const useFleetStore = defineStore("fleet", () => {
         lastCompletedSeq: metadata.lastCompletedSeq, lastReadSeq: metadata.lastReadSeq, markedUnreadSeq: metadata.markedUnreadSeq,
       })
     }
-    const values = [...summaries.values()]
-    for (const session of values) {
-      if (session.worktree) session.worktree.terminals = terminalsByWorktree.value.get(session.worktree.id) ?? []
-    }
-    return values
+    return [...summaries.values()]
   })
   const machines = computed<MachineSummary[]>(() => [{
     id: targetId, name: localDesktopTarget.value.name, online: localDesktopTarget.value.online,
@@ -209,7 +197,7 @@ export const useFleetStore = defineStore("fleet", () => {
     // The server transport also connects this client's own daemon.
     local: account ? account.localMachineId.value === targetId : target?.local ?? true,
     lastSeen: target?.lastSeen,
-    terminals: terminalsByWorktree.value.get(undefined) ?? [],
+    get terminals() { return terminalIndex.value.byWorktree.get(undefined) ?? [] },
     sessions: machineSessions.value,
     workspaces: workspaces.value,
   }])
@@ -228,8 +216,14 @@ export const useFleetStore = defineStore("fleet", () => {
     else void refreshLocalCatalog({ background: true })
   }, () => 500 * 2 ** (retries - 1), { immediate: false })
   function retryCatalog() {
-    if (disposed || retries >= 4 || retry.isPending.value) return
-    retries++
+    if (disposed || retry.isPending.value) return
+    // Cap the delay at four steps, but keep recovering while the machine still
+    // looks online. Giving up after ~7.5s permanently locks an online catalog.
+    if (retries >= 4) {
+      if (!localDesktopTarget.value.online) return
+    } else {
+      retries++
+    }
     retry.start()
   }
   onScopeDispose(() => { disposed = true; retry.stop() })
@@ -238,12 +232,6 @@ export const useFleetStore = defineStore("fleet", () => {
     for (const machine of machines.value) {
       const workspace = machine.workspaces.find(({ id }) => id === workspaceId)
       if (workspace) return { machine, workspace }
-    }
-    return null
-  }
-  function findWorktree(worktreeId: string | null): WorktreeLocation | null {
-    for (const location of worktreeLocations(machines.value)) {
-      if (location.worktree.id === worktreeId) return location
     }
     return null
   }
@@ -293,6 +281,8 @@ export const useFleetStore = defineStore("fleet", () => {
       snapshot = { ...snapshot, workspaces: [...workspaces.values()] }
     }
     catalog.value = snapshot
+    if (workspacePreview.value.length) workspacePreview.value = []
+    void preview?.catalog(snapshot)
     localDesktopTarget.value = { ...localDesktopTarget.value, name: snapshot.machineName, online: target ? localDesktopTarget.value.online : true, error: target ? localDesktopTarget.value.error : undefined }
     catalogReady.value = true
     catalogError.value = null
@@ -306,7 +296,16 @@ export const useFleetStore = defineStore("fleet", () => {
       ...localDesktopTarget.value, error: error instanceof Error ? error.message : String(error),
     })).then(target => {
       localDesktopTarget.value = target
-      if (!target.online) catalogReady.value = false
+      if (!target.online) {
+        catalogReady.value = false
+      } else if (target.error) {
+        // Catalog may already have applied and reset retries before this
+        // presence failure landed. Schedule recovery while still online.
+        retryCatalog()
+      } else if (catalogReady.value && !pendingWrites.size) {
+        retries = 0
+        retry.stop()
+      }
       return target
     }).finally(() => { refreshingTarget = null })
     return refreshingTarget
@@ -322,11 +321,12 @@ export const useFleetStore = defineStore("fleet", () => {
         do {
           const background = refreshBackground
           const generation = writeGeneration
+          const replica = replicaGeneration
           refreshRequested = false
           refreshBackground = true
           try {
             const snapshot = await platformClient.catalog.list(background ? { background: true } : undefined)
-            if (!disposed) applySnapshot(snapshot, generation)
+            if (!disposed && replica === replicaGeneration) applySnapshot(snapshot, generation)
           } catch (error) {
             // A failure has no revision. Recheck a read overtaken by a
             // confirmed write before marking the entire catalog read-only.
@@ -358,6 +358,7 @@ export const useFleetStore = defineStore("fleet", () => {
     queueMicrotask(() => { starting = false })
     const options = { background: true }
     const presence = refreshLocalDesktop(options)
+    if (awaitingBaseline) return
     const history = platformClient.agent.history
     const display = platformClient.providers.display
     const inventory = history || display ? refreshLocalCatalog(options) : undefined
@@ -380,6 +381,47 @@ export const useFleetStore = defineStore("fleet", () => {
     // A roster refresh starts its inventory read only after resolving the target.
     if (refreshingTarget) await refreshingTarget
     if (refreshingCatalog) await refreshingCatalog
+  }
+  async function syncRegistration(batch: SyncBatch): Promise<void> {
+    const valid = () => !disposed && batch.valid()
+    if (!valid()) return
+    void preview?.begin(batch.epoch)
+    if (batch.epochChanged) {
+      replicaGeneration++
+      catalog.value = null
+      catalogReady.value = false
+      workspacePreview.value = []
+      pendingWrites.clear()
+      agents.resetReplica()
+    }
+    const readInventory = async () => {
+      const generation = writeGeneration
+      const snapshot = await platformClient.catalog.list({ background: true })
+      if (!valid()) return null
+      applySnapshot(snapshot, generation)
+      return catalog.value
+    }
+    if (batch.baseline || batch.inventoryChanged) {
+      const inventory = readInventory()
+      // The provider projection shares the catalog request. A peer RPC or
+      // terminal failure must not hold the Central metadata cursor.
+      void providers.refresh({ background: true })
+      void terminals.refresh()
+      const results = await Promise.allSettled([inventory, agents.syncMetadata(undefined, valid, inventory)])
+      if (!valid()) return
+      for (const result of results) if (result.status === "rejected") throw result.reason
+      awaitingBaseline = false
+      return
+    }
+    const missing = new Map<string, string | undefined>()
+    await applySessionChanges(batch.sessionIds, async id => {
+      if (!valid()) return
+      const before = agents.sessions[id]?.lastEventSeq
+      if (!await agents.syncMetadata(id, valid)) missing.set(id, before)
+    })
+    if (!missing.size || !valid()) return
+    const inventory = await readInventory()
+    if (valid() && inventory) agents.confirmAbsences(missing, inventory)
   }
   const unsubscribe = platformClient.catalog.onChanged((sessionId, source) => {
     if (sessionId) {
@@ -509,26 +551,35 @@ export const useFleetStore = defineStore("fleet", () => {
     catalog.value!.workspaces = catalog.value!.workspaces.filter(workspace => workspace.id !== id)
     reconcileTarget()
   }
-  const sessionLocations = computed(() => {
-    const locations = new Map<string, SessionLocation>()
+  const locationIndex = computed(() => {
+    const bySession = new Map<string, SessionLocation>()
+    const byWorktree = new Map<string, WorktreeLocation>()
+    function add(machine: MachineSummary, session: AgentSessionSummary, workspace?: WorkspaceSummary) {
+      const { worktree } = session
+      const location = worktree ? { machine, workspace, session, worktree } : { machine, workspace, session }
+      if (!bySession.has(session.id)) bySession.set(session.id, location)
+      if (location.worktree && !byWorktree.has(location.worktree.id)) byWorktree.set(location.worktree.id, location)
+    }
     for (const machine of machines.value) {
-      for (const session of machine.sessions) locations.set(session.id, { machine, session, worktree: session.worktree })
+      for (const session of machine.sessions) add(machine, session)
       for (const workspace of machine.workspaces) {
-        for (const session of workspace.sessions) {
-          if (!locations.has(session.id)) locations.set(session.id, { machine, workspace, session, worktree: session.worktree })
-        }
+        for (const session of workspace.sessions) add(machine, session, workspace)
       }
     }
-    return locations
+    return { bySession, byWorktree }
   })
   function findSession(sessionId: string): SessionLocation | null {
-    return sessionLocations.value.get(sessionId) ?? null
+    return locationIndex.value.bySession.get(sessionId) ?? null
+  }
+  function findWorktree(worktreeId: string | null): WorktreeLocation | null {
+    return worktreeId === null ? null : locationIndex.value.byWorktree.get(worktreeId) ?? null
   }
   function findTerminal(id: string): TerminalLocation | null {
-    for (const location of terminalLocations(machines.value)) {
-      if (location.terminal.id === id) return location
-    }
-    return null
+    const terminal = terminalIndex.value.byId.get(id)
+    if (!terminal) return null
+    if (terminal.worktreeId === undefined) return { machine: machines.value[0]!, terminal }
+    const owner = findWorktree(terminal.worktreeId)
+    return owner ? { ...owner, terminal } : null
   }
   function findMachine(id: string): MachineSummary | null { return machines.value.find(machine => machine.id === id) ?? null }
   function isCollapsed(id: string): boolean { return collapsedMachineIds.value.has(id) }
@@ -546,7 +597,7 @@ export const useFleetStore = defineStore("fleet", () => {
 
   return {
     targetId, machines, catalog, catalogIdentity, catalogError, catalogLoading, catalogReady, canManageCatalog,
-    localDesktopTarget, refreshLocalDesktop, refreshLocalCatalog, refreshLocal, refreshViews, waitForCatalogRefresh,
+    localDesktopTarget, refreshLocalDesktop, refreshLocalCatalog, refreshLocal, refreshViews, waitForCatalogRefresh, syncRegistration,
     createWorkspace, dismissWorkspaceCreation, updateWorkspace, deleteWorkspace, setHistoryLinks,
     newSessionTarget, findMachine, findWorkspace, findWorktree, findSession, findTerminal,
     collapsedMachineIds, expandedHiddenFolders, expandedGroups,

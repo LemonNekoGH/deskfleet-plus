@@ -1511,7 +1511,8 @@
     "accessibilityRequesting": "Requesting Accessibility access for mouse and keyboard control…",
     "accessibilityDenied": "Allow mouse and keyboard control in macOS System Settings → Privacy & Security → Accessibility, then fully quit and reopen DeskFleet.",
     "accessibilityError": "Could not request Accessibility access for mouse and keyboard control. Fully quit and reopen DeskFleet to retry.",
-    "agents": "Agents"
+    "agents": "Agents",
+    "sessionDefaults": "New session defaults"
   },
   "notification": {
     "taskCompleted": "Task completed",
@@ -3262,8 +3263,6 @@
       "desktop": "Desktop"
     },
     "resizeViewport": "Resize viewport. Use arrow keys to adjust.",
-    "openDevTools": "Open DevTools",
-    "closeDevTools": "Close DevTools",
     "invalidAddress": "Enter a loopback port or HTTP URL (localhost, 127.0.0.1, or [::1]).",
     "emptyTitle": "Preview a local web server",
     "emptyDescription": "Connect to a development server running on this Session’s machine by port or loopback URL.",
@@ -3483,7 +3482,9 @@
     "sendingTo": "Sending to {machine}",
     "sent": "Files sent to the destination folder.",
     "backgroundHint": "You can close this dialog; transfers continue in the background.",
-    "unavailable": "File sharing is unavailable on this device."
+    "unavailable": "File sharing is unavailable on this device.",
+    "retryAttach": "Retry",
+    "discardAttach": "Discard shared files"
   },
   "inlineComments": {
     "sectionTitle": "Inline comments",

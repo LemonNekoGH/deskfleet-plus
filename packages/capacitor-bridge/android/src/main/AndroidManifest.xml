@@ -43,5 +43,9 @@
         <receiver
             android:name=".WirelessAdbPairingReceiver"
             android:exported="false" />
+
+        <receiver
+            android:name=".SaveSharedImageReceiver"
+            android:exported="false" />
     </application>
 </manifest>

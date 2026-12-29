@@ -21,6 +21,7 @@ pub mod request_id;
 mod search;
 mod site;
 mod site_usage;
+mod sync_changes;
 mod turn_settings;
 mod turn_usage;
 mod web_assets;
@@ -60,7 +61,7 @@ pub struct AppState {
     pub push: push::PushService,
     push_queue: Option<push::Queue>,
     hub: hub::Hub,
-    _routing: hub::Router,
+    routing: hub::Router,
     _maintenance: maintenance::Maintenance,
     _turn_usage: Option<turn_usage::Collector>,
     cloudflare_turn: cloudflare_turn::Service,
@@ -111,7 +112,7 @@ impl AppState {
             push,
             push_queue,
             hub,
-            _routing: routing,
+            routing,
             _maintenance: maintenance,
             _turn_usage: turn_usage,
             cloudflare_turn,
@@ -124,6 +125,13 @@ impl AppState {
     async fn notify_team(&self, team: &str, message: ControlMessage) -> Result<()> {
         let users = self.store.team_user_ids(team).await?;
         self.hub.notify_users(&users, message).await
+    }
+
+    /// Stop realtime routing, close local control sockets, and release this
+    /// process's PostgreSQL node lease so surviving instances stop routing to it.
+    pub async fn shutdown(&self) {
+        self.routing.stop().await;
+        self.hub.shutdown().await;
     }
 }
 pub fn configure(config: &mut ServiceConfig) {
@@ -207,6 +215,14 @@ pub fn configure(config: &mut ServiceConfig) {
             .route("/teams/{teamId}/machines", web::get().to(api::machines))
             .route("/teams/{teamId}/machines", web::post().to(api::enroll))
             .route(
+                "/teams/{teamId}/sync/watermarks",
+                web::get().to(sync_changes::watermarks),
+            )
+            .route(
+                "/teams/{teamId}/machines/{machineId}/sync/changes",
+                web::get().to(sync_changes::changes),
+            )
+            .route(
                 "/teams/{teamId}/machines/{machineId}",
                 web::patch().to(api::rename_machine),
             )
@@ -253,6 +269,10 @@ pub fn configure(config: &mut ServiceConfig) {
                 web::post().to(api::authorize_delegation),
             )
             .route("/daemon/catalog", web::post().to(api::sync_catalog))
+            .route(
+                "/daemon/terminals-changed",
+                web::post().to(api::terminals_changed),
+            )
             .route("/daemon/session-heads", web::post().to(history::sync_heads))
             .route(
                 "/daemon/history/batch",

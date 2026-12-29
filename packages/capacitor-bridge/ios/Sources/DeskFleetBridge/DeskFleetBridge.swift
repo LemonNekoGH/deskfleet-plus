@@ -117,7 +117,9 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
         CAPPluginMethod(name: "iosScreenShareStartBroadcast", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "iosScreenShareStopBroadcast", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "iosScreenShareOpenLocalDevVpn", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "shareFile", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setSelectionMenu", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setTerminalKeyboard", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "windowBootstrap", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "openSessionWindow", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getAppIcon", returnType: CAPPluginReturnPromise),
@@ -142,6 +144,7 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
     private let localFiles = LocalFilesBridge()
     private let shareInbox = ShareInboxBridge()
     private let secondaryClickBridge = WebViewSecondaryClickBridge()
+    private var terminalKeyboard: TerminalKeyboard?
     private var pendingScreenShareCall: CAPPluginCall?
     private var screenSharePickerView: RPSystemBroadcastPickerView?
     private var screenShareLifecycleObservers: [NSObjectProtocol] = []
@@ -580,6 +583,34 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
         }
     }
 
+    @objc func setTerminalKeyboard(_ call: CAPPluginCall) {
+        let active = call.getBool("active") ?? false
+        DispatchQueue.main.async { [weak self] in
+            guard let self else {
+                call.resolve()
+                return
+            }
+            if active {
+                guard let hostView = self.bridge?.viewController?.view ?? self.bridge?.webView else {
+                    call.resolve()
+                    return
+                }
+                let keyboard = self.terminalKeyboard ?? {
+                    let created = TerminalKeyboard()
+                    created.onEvent = { [weak self] payload in
+                        self?.notifyListeners("terminalKeyboardEvent", data: payload)
+                    }
+                    self.terminalKeyboard = created
+                    return created
+                }()
+                keyboard.activate(in: hostView)
+            } else {
+                self.terminalKeyboard?.deactivate()
+            }
+            call.resolve()
+        }
+    }
+
     @objc func filesOpen(_ call: CAPPluginCall) { localFiles.open(call) }
     @objc func filesCall(_ call: CAPPluginCall) { localFiles.perform(call) }
     @objc func filesChooseDirectory(_ call: CAPPluginCall) {
@@ -589,6 +620,49 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
 
     @objc func shareImport(_ call: CAPPluginCall) { shareInbox.importFiles(call) }
     @objc func shareDiscard(_ call: CAPPluginCall) { shareInbox.discard(call) }
+
+    @objc func shareFile(_ call: CAPPluginCall) {
+        let name = ShareInboxStore.sanitizeFileName(call.getString("name") ?? "File")
+        guard let encoded = call.getString("dataBase64"),
+              let data = Data(base64Encoded: encoded, options: [.ignoreUnknownCharacters]) else {
+            return call.reject("Missing or invalid file data")
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let fm = FileManager.default
+            let exportDir: URL
+            let fileURL: URL
+            do {
+                let cacheDir = try fm.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+                let root = cacheDir.appendingPathComponent("DeskFleetShareExport", isDirectory: true)
+                ShareInboxStore.sweepStaleDirectories(in: root, maxAge: 3600, fileManager: fm)
+                exportDir = root.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+                try fm.createDirectory(at: exportDir, withIntermediateDirectories: true)
+                fileURL = exportDir.appendingPathComponent(name)
+                try data.write(to: fileURL, options: [.atomic])
+            } catch {
+                return call.reject(error.localizedDescription)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard var presenter = self?.bridge?.viewController else {
+                    try? fm.removeItem(at: exportDir)
+                    return call.reject("Share sheet is unavailable")
+                }
+                while let next = presenter.presentedViewController, !next.isBeingDismissed { presenter = next }
+                let sheet = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+                if let popover = sheet.popoverPresentationController {
+                    popover.sourceView = presenter.view
+                    popover.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 1, height: 1)
+                    popover.permittedArrowDirections = []
+                }
+                var settled = false
+                sheet.completionWithItemsHandler = { _, _, _, _ in
+                    try? fm.removeItem(at: exportDir)
+                    if !settled { settled = true; call.resolve() }
+                }
+                presenter.present(sheet, animated: true)
+            }
+        }
+    }
 
     @objc func setTelemetryConsent(_ call: CAPPluginCall) {
         let enabled = call.getBool("enabled") ?? false

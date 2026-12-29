@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process"
 import { appendFileSync, readFileSync } from "node:fs"
+import { rustReplayModels } from "./spec-bindings.ts"
 
 interface ChangeEvent {
   before?: string
@@ -147,18 +148,19 @@ export function isPlatformPath(path: string): boolean {
       /^apps\/web\/android\/app\/src\/[^/]+\/(?:(?:java|kotlin)\/.+\.(?:kt|java)|res\/.+\.(?:xml|png|webp))$/u.test(path) ||
       /^apps\/web\/ohos\/(?:entry\/src|AppScope\/resources)\/.+\.(?:ets|json|json5|png|webp|svg)$/u.test(path)) return false
   return path.endsWith(".rs") ||
-    /^(?:crates|apps\/desktop|apps\/desktop-service|apps\/maintenance-service|apps\/daemon|apps\/web\/(?:android|ios|ohos)|packages\/agents|packages\/capacitor-bridge|packages\/client|packages\/mcp|packages\/dsh-runtime|vendor)\//u.test(path) ||
+    /^(?:crates|apps\/desktop|apps\/desktop-service|apps\/maintenance-service|apps\/daemon|apps\/web\/(?:android|ios|ohos)|packages\/agents|packages\/capacitor-bridge|packages\/client|packages\/mcp|packages\/protocol|packages\/dsh-runtime|proto|vendor)\//u.test(path) ||
     path === "apps/web/capacitor.config.ts" ||
-    /^(?:Cargo\.toml|Cargo\.lock|mise\.toml|mise\.ci\.toml|mise\.lock|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml)$/u.test(path) ||
+    /^(?:Cargo\.toml|Cargo\.lock|buf\.yaml|buf\.gen\.yaml|mise\.toml|mise\.ci\.toml|mise\.lock|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig\.json)$/u.test(path) ||
     /^(?:\.github\/(?:workflows|actions)|scripts)\//u.test(path) ||
     path.startsWith(".config/build-env/") ||
     path.startsWith("patches/")
 }
 
 export function isBackendPath(path: string): boolean {
-  return path.endsWith(".rs") ||
-    /^(?:apps\/server|apps\/daemon|apps\/desktop|crates|packages\/agents|packages\/mcp|packages\/client|packages\/dsh-runtime|vendor)\//u.test(path) ||
-    /^(?:Cargo\.toml|Cargo\.lock|compose\.yaml|mise\.toml|mise\.ci\.toml|mise\.lock|package\.json|pnpm-lock\.yaml)$/u.test(path) ||
+  return path.endsWith(".rs") || rustReplayModels.some(model => path === `specs/${model}.qnt`) ||
+    /^(?:apps\/server|apps\/daemon|apps\/desktop|crates|packages\/agents|packages\/capacitor-bridge\/src|packages\/client|packages\/components|packages\/mcp|packages\/protocol|packages\/dsh-runtime|proto|vendor)\//u.test(path) ||
+    /^apps\/web\/(?!(?:android|ios|ohos)\/|capacitor\.config\.ts$)/u.test(path) ||
+    /^(?:Cargo\.toml|Cargo\.lock|buf\.yaml|buf\.gen\.yaml|compose\.yaml|mise\.toml|mise\.ci\.toml|mise\.lock|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig\.json)$/u.test(path) ||
     /^(?:\.github\/(?:workflows|actions)|scripts)\//u.test(path) ||
     path.startsWith(".config/build-env/") ||
     path.startsWith("patches/")
@@ -318,9 +320,9 @@ export function classifyChanges(
     if (docsOnly) {
       return { docsOnly: true, specsOnly: false, ...skipAllSuites }
     }
-    // Model edits skip the product suites. Packaging stays off because mise files are not spec paths.
+    // Rust replay needs the backend job even for a model-only change.
     if (isSpecsOnlyDiff(raw)) {
-      return { docsOnly: false, specsOnly: true, ...skipAllSuites }
+      return { docsOnly: false, specsOnly: true, ...skipAllSuites, runBackend: !isDraft && hasBackendChanges(raw) }
     }
     if (isPr && isDraft) {
       return { docsOnly: false, specsOnly: false, ...skipAllSuites }
@@ -371,7 +373,7 @@ if (import.meta.main) {
     res.docsOnly
       ? "Documentation change: static checks remain required."
       : res.specsOnly
-        ? "Spec change: preflight runs spec:test and spec:replay and skips static checks, runtime suites, and packaging."
+        ? `Spec change runs spec:test and spec:replay in preflight. Backend replay ${res.runBackend ? "enabled" : "skipped"}.`
         : [
             `Running CI:`,
             `platforms=${res.allPlatforms ? "all (Linux, Windows, macOS)" : "Linux only"}`,

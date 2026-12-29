@@ -283,10 +283,7 @@ watch(draftScope, () => {
 }, { flush: "sync" })
 const preparingAttachments = computed(() => !!readingFiles.value || !!fileReadError.value || (!props.hosted && hasIncompleteAttachmentUploads(attachments.value, fileTarget.value)))
 const initialPickerPath = computed(() => props.location?.worktree?.directories[0]?.path ?? props.location?.workspace?.directories[0]?.path)
-const empty = computed(() => !hasSubmittableText(draft.value, attachments.value) &&
-  !pendingCommentThreads.value.length &&
-  !(props.hosted && attachments.value.some(item => item.kind === "image" || item.kind === "local_file")) &&
-  !(props.workspaceAgent && attachments.value.length))
+const empty = computed(() => !hasSubmittableText(draft.value, attachments.value) && !pendingCommentThreads.value.length)
 const commandInput = computed(() => commandDraft(draft.value) || mentions.value.some(mention => mention.reference.kind === "skill" && mention.reference.invocation.startsWith("/")))
 const runningSendBehavior = useRunningSendBehavior()
 const steerOnSend = computed(() => !!(!props.hosted && !props.backlogOnly && props.activeTurn && props.canSteer && !commandInput.value && runningSendBehavior.value === "steer"))
@@ -383,11 +380,12 @@ function itemPreview(item: ComposerAttachment): PreviewDescriptor | undefined {
   if (item.kind === "pasted_text" || item.kind === "github") return undefined
   if (item.kind === "stored_workspace") {
     if (!item.previewDataUrl) return undefined
+    const dataMime = item.previewDataUrl.match(/^data:([^;,]+)[;,]/iu)?.[1]
     return {
       kind: "image",
       content: item.previewDataUrl,
       title: item.name,
-      mimeType: item.name,
+      ...(dataMime ? { mimeType: dataMime } : item.attachmentType === "image" ? { mimeType: item.name } : {}),
       source: { sessionId: props.location?.session?.id, itemId: item.id },
     }
   }

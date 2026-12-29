@@ -247,7 +247,7 @@ local sockets as authority. Closing signaling for recovery does not revoke an
 already authorized WebRTC connection or stop the daemon's execution.
 
 Control-plane congestion is scoped to its work, not interpreted as Machine
-offline. Each socket coalesces catalog, roster, and presence invalidations
+offline. Each socket coalesces catalog, terminal list, roster, and presence invalidations
 separately from its bounded command queue. Up to eight pending Session IDs per
 `(Team, Machine)` keep their individual hints. The ninth or an inventory
 change replaces them with one whole-Machine refresh at the first affected
@@ -297,7 +297,7 @@ registration gate; an expired request is retired without enqueueing it later.
 A batch of Session heads uses one Team membership read and one PostgreSQL
 fan-out statement. Each Session retains its own notification. The API node
 polls the inbox alongside an ordered worker with 32 waiting control slots.
-Only catalog and machine-list invalidations may pass a slow control delivery.
+Only catalog, terminal list and machine list invalidations may pass a slow control delivery.
 A disconnect is a barrier for all later notifications. A full worker queue
 applies backpressure. Lease loss cancels both futures. Inbox consumption
 remains at most once, so a heartbeat alone cannot establish that a viewer
@@ -307,7 +307,8 @@ An established control socket is not recovered by its close handshake alone: a
 dead peer never answers it and the WebSocket implementation has no closing
 deadline. The daemon and the client signaling socket therefore declare a link
 dead after 60 seconds without traffic. The daemon abandons an unfinished close
-after five seconds and starts retrying at two seconds; the client uses a
+after five seconds and starts retrying at 500 ms to replace a lost route
+within one second on a healthy replica. The client uses a
 two-second close grace and one-second initial retry. Both bound their backoff.
 The daemon reports `connected` false as soon as the link is declared dead, so a
 lost link cannot leave a machine offline until its process restarts.
@@ -327,15 +328,49 @@ machine is offline; unchanged online machines still refresh after reconciliation
 Roster reads started before a signaling connection change are discarded. This
 reconciliation preserves already authorized peers and their live streams.
 
-Catalog hints coalesce by Team, Machine and optional Session. Views using
-the same adapter share matching in-flight reads. A scoped hint updates the
-Session summary. An unscoped hint also reconciles the catalog and terminal
-list. Healthy streams stay attached, while a journal gap triggers catch-up.
-Sidebar mutations update the record and pending actions without creating a
-transcript reader. Unopened Machines refresh their Session inventories on
-invalidation, resume and signaling recovery. Hidden views suspend background
-reads. The visible Workspace Agent view retains a periodic lightweight summary
-check. A failing Machine retries independently of other registrations.
+Terminal changes use a separate, coalesced `terminalsChanged` hint keyed by
+Team and Machine. Clients refresh the daemon's terminal list without rebuilding
+Workspace and Session indexes. These ephemeral lists are outside the durable
+registration log and are reconciled again after signaling recovery.
+
+The daemon owns its registration's SQLite data. Central publishes the
+committed catalog, provider, schedule, Session and command changes in a
+PostgreSQL log for that registration. Deferred triggers advance a locked
+watermark in the writing transaction. Concurrent writers serialize on that
+row and a rollback leaves no gap. Each entry contains a sequence and an
+optional Session ID. A Machine-wide entry also covers removals. Event bodies
+stay in the journal. Trimming every 128 positions keeps 4,096 to 4,223
+entries after warmup. Revocation and membership checks apply to the log and
+the corresponding projections.
+
+Each signed-in foreground client owns one reader per subscribed Team and
+Machine, independently of which conversation is visible. Socket hints wake
+the reader. Every three seconds a Team watermarks request compares the
+accessible roster, presence, registration epochs, roster versions and log
+positions. It uses the roster, lease and watermark tables even if every
+push was dropped. Visibility and connectivity recovery request an immediate
+comparison. Only a changed roster needs a new Machine list. The foreground
+timer pauses in the background.
+
+The reader samples a cut before loading authoritative metadata, then reads
+changes after the cut. It checks contiguous decimal positions and applies
+up to 128 changes per page, acknowledging only the last fully applied
+position. Up to four registrations can progress concurrently and each
+page yields to other queued readers. Duplicate IDs in a page share a
+metadata refresh. Failed pages back off independently. Repeated application
+failures, an expired cursor, a gap or a changed epoch force a fresh baseline.
+Account and registration ownership fence late completions. Switching from
+an unopened Machine to its Fleet store establishes a new baseline.
+
+The sidebar can hydrate a partial IndexedDB preview while authoritative
+reads run. Its key includes server, user, Team and public Machine ID.
+Previews expire after 24 hours and cover up to 32 registrations with at
+most 128 Session summaries and 64 Workspaces each. They have no write
+authority or durable applied cursor. The conversation cache uses separate
+storage and reads history on demand. Secondary views such as pins and
+schedules consume invalidations without holding up the primary reader.
+An active transcript independently retries a missing suffix even after
+metadata has caught up. Sidebar updates never require opening a transcript.
 
 A known signaling recovery immediately fences new machine work, including while
 a resume ping is pending. It does not report the signaling link as down: consumers
@@ -353,21 +388,28 @@ the read.
 
 Browser and installed-PWA pages suspend timers while hidden, so heartbeat ticks
 alone cannot time out a stale socket. Heartbeat traffic is skipped while the
-page is hidden. Returning to a visible page, restoring a page from the
-back/forward cache, receiving an `online` event, or a native app returning to
-the foreground probes a recently active socket with an immediate ping and
-replaces it only when the 10-second round trip misses. The native foreground
-event covers a process switch that leaves the WebView visible and emits neither
-`visibilitychange` nor `pageshow`. A socket idle beyond the 60-second deadline
-is replaced immediately, and a pending retry is executed without waiting for
-its backoff. Only a persisted `pageshow` (back/forward-cache restore) enters
-recovery; the initial page load must not invalidate startup admission or roster
-reads. Electron's main-process client takes the same recovery path on
-power resume and a window focus following blur; it does not depend on renderer
-DOM events. Initial focus and repeated focus without an intervening blur leave
-admission unchanged. A blur/focus transition between app windows fences new work
-and probes the live socket without an outage notice; the notice appears only
-when the socket closes or the probe misses.
+page is hidden or a native WebView is backgrounded, even if the document stays
+visible. Unfocused desktop windows and tray-only hosts keep probing: their main
+process can still answer. OS sleep is separate from focus; a suspended host
+skips heartbeats and discards in-flight probe deadlines until resume. While
+active, each 20-second heartbeat reuses the same 10-second ping probe as resume:
+an unanswered ping replaces the socket without waiting for another 60 seconds of
+silence. Returning to a visible page,
+restoring a page from the back/forward cache, receiving an `online` event, or a
+native app returning to the foreground always starts a fresh 10-second
+probe—even when a heartbeat probe was already in flight—and replaces the socket
+only when that round trip misses. The native foreground event covers a process
+switch that leaves the WebView visible and emits neither `visibilitychange` nor
+`pageshow`. A socket idle beyond the 60-second deadline is replaced immediately,
+and a pending retry is executed without waiting for its backoff. Only a
+persisted `pageshow` (back/forward-cache restore) enters recovery; the initial
+page load must not invalidate startup admission or roster reads. Electron's
+main-process client takes the same recovery path on power resume and a window
+focus following blur; it does not depend on renderer DOM events. Initial focus
+and repeated focus without an intervening blur leave admission unchanged. A
+blur/focus transition between app windows fences new work and probes the live
+socket without an outage notice; the notice appears only when the socket closes
+or the probe misses.
 
 Each daemon signaling socket also reconciles its peer grants from PostgreSQL at
 its 20-second heartbeat. If a revocation commits but its broadcast is lost, the
@@ -1785,6 +1827,14 @@ implicit global ignore file also require reopening. Notifications require
 `git:read` and are not Agent journal events. File status and diff results remain
 transient; Session provisioning still owns creation and deletion of managed
 worktrees.
+
+The Changes panel waits until its tab is visible before starting a new Session's
+review. Large reviews render a window of cards and tree rows, keeping the active
+inline comment mounted. Automatic expansion opens one visible file at a time
+and rechecks visibility after layout. Large patches and files with extensive
+context require explicit expansion. Each review starts a Web Worker on demand
+to prepare diff rows and syntax highlighting, and terminates it on disposal.
+After an invalidation, identical diff responses keep their rendered cards.
 
 The daemon separately projects active Sessions' GitHub repository and branch
 identities into its synchronized catalog for sidebar PR indicators. This compact

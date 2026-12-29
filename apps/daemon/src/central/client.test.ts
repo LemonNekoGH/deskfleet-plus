@@ -164,7 +164,7 @@ test("read and signaling RPCs do not republish catalogs; resource events still s
       journal: {
         id: journalIds(),
         identity: { originId: "origin", machineId: "local" },
-        native: { agentSyncIndex: async () => "[]" },
+        native: { agentSyncIndex: async () => "[]", agentSyncOutbox: async () => "[]" },
         list: async () => hasSession ? [snapshot().session] : [], read: async () => snapshot(),
         historyCaptures: async () => [{ snapshot: snapshot(), commands: [], revision: "-1", events: [{ sessionId: "session", seq: "1" }] }],
         history: async () => [{ sessionId: "session", seq: "1" }],
@@ -199,7 +199,11 @@ test("read and signaling RPCs do not republish catalogs; resource events still s
   await flush()
   assert.deepEqual(new Map(replies.map(({ id, error }) => [id, error])), new Map([["terminalList", undefined], ["systemStatus", undefined], ["peer.close", undefined]]))
   assert.equal(catalogs(), 1, "Reading terminal lists and system status must not start a catalogChanged feedback loop")
-  for (const changed of [catalogChanged, providersChanged, terminalsChanged]) {
+  terminalsChanged(); terminalsChanged(); terminalsChanged()
+  await flush("/api/daemon/terminals-changed")
+  assert.equal(posts.filter(url => url.endsWith("/terminals-changed")).length, 1)
+  assert.equal(catalogs(), 1, "Terminal changes must not republish the machine inventory")
+  for (const changed of [catalogChanged, providersChanged]) {
     const before = catalogs()
     changed(); await flush("/api/daemon/catalog")
     assert.equal(catalogs(), before + 1)
@@ -207,11 +211,11 @@ test("read and signaling RPCs do not republish catalogs; resource events still s
   hasSession = true
   agentChanged({ sessionId: "session" }); await flush("/api/daemon/history")
   assert.equal(posts.filter(url => url.endsWith("/history")).length, 1)
-  assert.equal(catalogs(), 4)
+  assert.equal(catalogs(), 3)
   assert.equal(posts.filter(url => url.endsWith("/schedules")).length, 1, "Chat history does not republish schedules")
   schedulesChanged(); await flush("/api/daemon/schedules")
   assert.equal(posts.filter(url => url.endsWith("/schedules")).length, 2)
-  assert.equal(catalogs(), 4)
+  assert.equal(catalogs(), 3)
 })
 
 
@@ -594,18 +598,18 @@ test("control link retries back off while reconnects fail and reset after ready"
   context.after(() => rm(directory, { recursive: true, force: true }))
   const { sockets } = await linkClient(context, directory)
   sockets[0]!.drop()
-  context.mock.timers.tick(1_999)
+  context.mock.timers.tick(499)
   assert.equal(sockets.length, 1)
   context.mock.timers.tick(1)
   assert.equal(sockets.length, 2, "a dropped link retries after the minimum delay")
   sockets[1]!.drop()
-  context.mock.timers.tick(3_999)
+  context.mock.timers.tick(999)
   assert.equal(sockets.length, 2, "the second failure waits longer than the first")
   context.mock.timers.tick(1)
   assert.equal(sockets.length, 3)
   sockets[2]!.receive({ type: "ready", serverId: "server", machineId: "machine", teamId: "team" })
   sockets[2]!.drop()
-  context.mock.timers.tick(1_999)
+  context.mock.timers.tick(499)
   assert.equal(sockets.length, 3)
   context.mock.timers.tick(1)
   assert.equal(sockets.length, 4, "a ready link resets the retry delay")
@@ -627,8 +631,8 @@ test("control close diagnostics bound reconnect storms and omit remote reason te
   context.mock.timers.tick(46_000)
   sockets[3]!.drop(1006)
   assert.deepEqual(logs, [
-    ["Central control link closed", { teamId: "team", machineId: "machine", closeCode: 1008, reconnectDelayMs: 2_000, suppressedSinceLastReport: 0 }],
-    ["Central control link closed", { teamId: "team", machineId: "machine", closeCode: 1006, reconnectDelayMs: 16_000, suppressedSinceLastReport: 2 }],
+    ["Central control link closed", { teamId: "team", machineId: "machine", closeCode: 1008, reconnectDelayMs: 500, suppressedSinceLastReport: 0 }],
+    ["Central control link closed", { teamId: "team", machineId: "machine", closeCode: 1006, reconnectDelayMs: 4_000, suppressedSinceLastReport: 2 }],
   ])
   context.mock.timers.tick(16_000)
   await central.stop()

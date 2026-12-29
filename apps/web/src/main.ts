@@ -17,8 +17,10 @@ import {
   createCapacitorPortsApi,
   createCapacitorPushNotifications,
   createCapacitorSelectionMenuApi,
+  createCapacitorShareFileApi,
   createCapacitorSpeechApi,
   createCapacitorTelemetrySink,
+  createCapacitorTerminalKeyboardApi,
   createCapacitorWirelessAdbApi,
   createLocalDaemonHostSettings,
   type WindowBootstrapResult,
@@ -30,7 +32,7 @@ import { browserClient } from "@deskfleet/client/browser"
 import { createClientContainer } from "@deskfleet/client/core/container"
 import { configureClient } from "@deskfleet/client/platform"
 import { createStaticIncomingShareClientPlugin, createStaticPortsClientPlugin } from "@deskfleet/client/plugins/index"
-import { appIconApiKey, provideClientStaticApi, type PluginDefinition } from "@deskfleet/client/sdk/index"
+import { appIconApiKey, provideClientStaticApi, terminalKeyboardApiKey, type PluginDefinition } from "@deskfleet/client/sdk/index"
 import { buildRendererWindowHash } from "@deskfleet/client/session-window"
 import { useFeatureGate } from "@deskfleet/components/services/analytics.ts"
 import { captureCentralRequestError, initializeErrorReporting } from "@deskfleet/components/services/error-reporting.ts"
@@ -70,6 +72,7 @@ if (Capacitor.isNativePlatform()) {
   adapter.application = {
     restart: async () => { location.reload() },
     capturePage: createCapacitorCapturePageApi(),
+    shareFile: createCapacitorShareFileApi(),
   }
   const windowBootstrap = await DeskFleetBridge.windowBootstrap().catch(
     (): WindowBootstrapResult => ({ supportsMultipleWindows: false }),
@@ -98,6 +101,13 @@ if (Capacitor.getPlatform() === "ios") {
 const clientPlugins: PluginDefinition[] = []
 if (nativePlatform === "ios" || nativePlatform === "android") {
   clientPlugins.push(provideClientStaticApi("app-icon", appIconApiKey, createCapacitorAppIconApi()))
+  clientPlugins.push(
+    provideClientStaticApi(
+      "terminal-keyboard",
+      terminalKeyboardApiKey,
+      createCapacitorTerminalKeyboardApi({ ownsFocus: nativePlatform === "ios" }),
+    ),
+  )
 }
 if (nativePlatform === "ios" || nativePlatform === "android" || nativePlatform === "ohos") {
   clientPlugins.push(

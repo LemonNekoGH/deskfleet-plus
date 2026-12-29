@@ -1511,7 +1511,8 @@
     "accessibilityRequesting": "マウスとキーボードを操作するためのアクセシビリティ権限を要求中…",
     "accessibilityDenied": "macOS の「システム設定」→「プライバシーとセキュリティ」→「アクセシビリティ」でマウスとキーボードの操作を許可してから、DeskFleet を完全に終了して再起動してください。",
     "accessibilityError": "マウスとキーボードを操作するためのアクセシビリティ権限を要求できませんでした。DeskFleet を完全に終了して再起動し、もう一度お試しください。",
-    "agents": "エージェント"
+    "agents": "エージェント",
+    "sessionDefaults": "新規セッションの既定値"
   },
   "notification": {
     "taskCompleted": "タスクが完了しました",
@@ -3262,8 +3263,6 @@
       "desktop": "デスクトップ"
     },
     "resizeViewport": "ビューポートサイズを調整します。矢印キーでも調整できます。",
-    "openDevTools": "DevTools を開く",
-    "closeDevTools": "DevTools を閉じる",
     "invalidAddress": "ループバックポートまたは HTTP URL（localhost、127.0.0.1、[::1]）を入力してください。",
     "emptyTitle": "ローカル Web サーバーをプレビュー",
     "emptyDescription": "このセッションのマシンの開発サーバーにポートまたはループバック URL で接続します。",
@@ -3483,7 +3482,9 @@
     "sendingTo": "{machine} に送信中",
     "sent": "ファイルを送信先フォルダーに送りました。",
     "backgroundHint": "このダイアログを閉じても、転送はバックグラウンドで続行されます。",
-    "unavailable": "このデバイスではファイル共有を利用できません。"
+    "unavailable": "このデバイスではファイル共有を利用できません。",
+    "retryAttach": "再試行",
+    "discardAttach": "共有ファイルを破棄"
   },
   "inlineComments": {
     "sectionTitle": "インラインコメント",

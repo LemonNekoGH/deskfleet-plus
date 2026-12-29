@@ -396,7 +396,7 @@ test.each(["escape", "session change"])("YOLO confirmation is cancelled by %s", 
   }
 })
 
-test("composer folds long pasted text into an attachment chip, enforces text requirement for image-only drafts, and attaches machine files", async () => {
+test("composer folds long pasted text into an attachment chip, allows attachment-only drafts, and attaches machine files", async () => {
   vi.spyOn(platformClient.files!, "list").mockResolvedValue({
     path: "/repo",
     parentPath: "/",
@@ -452,9 +452,9 @@ test("composer folds long pasted text into an attachment chip, enforces text req
 
   expect(attachments.value).toHaveLength(1)
   expect(attachments.value[0]?.kind).toBe("machine_file")
-  expect(wrapper.get('[aria-label="Send"]').attributes("disabled")).toBeDefined()
+  expect(wrapper.get('[aria-label="Send"]').attributes("disabled")).toBeUndefined()
 
-  // Paste 30 lines of text -> folds into a pasted_text attachment chip and enables Send
+  // Paste 30 lines of text -> folds into a pasted_text attachment chip
   const longText = Array.from({ length: 30 }, (_, index) => `line ${index + 1}: diagnostic output`).join("\n")
   const textarea = wrapper.get("textarea")
   const pasteEvent = new Event("paste", { bubbles: true, cancelable: true })
@@ -752,6 +752,71 @@ test("renders machine connection states on the bottom context bar and toggles er
 
     await wrapper.setProps({ connectionErrorOpen: true })
     expect(wrapper.get('button[data-composer-machine-status="error"]').attributes("aria-expanded")).toBe("true")
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+test("pasting an image uploads it as a session attachment resource_link with thumbnail preview instead of inline base64", async () => {
+  const uploadAttachment = vi.spyOn(platformClient.files!, "uploadAttachment").mockImplementation(async request => ({
+    path: `/tmp/.drafts/${request.draftId}/${request.name}`,
+    uri: `file:///tmp/.drafts/${request.draftId}/${request.name}`,
+    name: request.name,
+    size: request.data?.byteLength ?? 0,
+  }))
+
+  pinia = createPinia()
+  const location: WorkspaceLocation = {
+    machine: { id: "local-daemon", name: "Host", local: true, online: true, desktop: true, workspaces: [], sessions: [], terminals: [] },
+    workspace: { id: workspaceId, name: "DeskFleet", directories: [{ path: "/repo", git: undefined }], sessions: [], terminals: [] },
+  }
+  const attachments = ref<ComposerAttachment[]>([])
+  const wrapper = mount(SessionComposer, {
+    props: {
+      location,
+      modelValue: "Check this screenshot",
+      attachments: attachments.value,
+      "onUpdate:attachments": (value: ComposerAttachment[]) => {
+        attachments.value = value
+        void wrapper.setProps({ attachments: value })
+      },
+    },
+    global: { plugins: [pinia, router, i18n], stubs: { AgentConfigurationSelector: true } },
+  })
+
+  try {
+    await flushPromises()
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])
+    const pasteEvent = new Event("paste", { bubbles: true, cancelable: true })
+    Object.defineProperty(pasteEvent, "clipboardData", {
+      value: { files: [new File([pngBytes], "screenshot.png", { type: "image/png" })], getData: () => "" },
+    })
+    wrapper.get("textarea").element.dispatchEvent(pasteEvent)
+    await flushPromises()
+    await vi.waitFor(() => expect(uploadAttachment).toHaveBeenCalledOnce())
+    await flushPromises()
+
+    expect(attachments.value).toHaveLength(1)
+    expect(attachments.value[0]?.kind).toBe("local_file")
+    expect(wrapper.get("[data-attachment-kind=local_file] img").attributes("src")).toMatch(/^blob:/u)
+
+    const blocks = await buildPromptContent({
+      draft: "Check this screenshot",
+      attachments: attachments.value,
+      sessionId: "30",
+      target: { kind: "local" },
+      filesApi: platformClient.files,
+    })
+    expect(blocks).toEqual([
+      {
+        type: "resource_link",
+        uri: `file:///tmp/.drafts/${attachments.value[0]!.id}/screenshot.png`,
+        name: "screenshot.png",
+        mimeType: "image/png",
+        size: pngBytes.byteLength,
+      },
+      { type: "text", text: "Check this screenshot" },
+    ])
   } finally {
     wrapper.unmount()
   }
