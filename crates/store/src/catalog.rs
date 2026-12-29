@@ -27,6 +27,14 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    /// Install a connection-local observer for bound statements and timings.
+    pub(crate) fn set_query_metrics(
+        &mut self,
+        observe: impl Fn(&sea_orm::metric::Info<'_>) + Send + Sync + 'static,
+    ) {
+        self.database.set_metric_callback(observe);
+    }
+
     pub fn new(database: DatabaseConnection) -> Self {
         Self { database }
     }
@@ -81,6 +89,7 @@ impl Catalog {
         .insert(&transaction)
         .await?;
         let main = insert_worktree(&transaction, Some(row.id.into()), None, directories).await?;
+        crate::outbox::catalog(&transaction, machine_id).await?;
         transaction.commit().await?;
         Ok(CatalogWorkspace {
             workspace: workspace_model(row),
@@ -143,6 +152,7 @@ impl Catalog {
             worktree::Entity::find().filter(worktree::Column::WorkspaceId.eq(id.as_i64())),
         )
         .await?;
+        crate::outbox::catalog(&transaction, machine_id).await?;
         transaction.commit().await?;
         Ok(CatalogWorkspace {
             workspace: workspace_model(row),
@@ -171,6 +181,7 @@ impl Catalog {
         workspace::Entity::delete_by_id(id.as_i64())
             .exec(&transaction)
             .await?;
+        crate::outbox::catalog(&transaction, machine_id).await?;
         transaction.commit().await?;
         Ok(())
     }
@@ -235,6 +246,7 @@ impl Catalog {
             directories,
         )
         .await?;
+        crate::outbox::catalog(&transaction, machine_id).await?;
         transaction.commit().await?;
         Ok(worktree)
     }
@@ -261,6 +273,7 @@ impl Catalog {
         workspace_session::Entity::delete_by_id(session_id.as_i64())
             .exec(&transaction)
             .await?;
+        crate::outbox::remove(&transaction, machine_id, session_id.as_i64()).await?;
         transaction.commit().await?;
         Ok(())
     }

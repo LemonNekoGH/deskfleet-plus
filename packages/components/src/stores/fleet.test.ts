@@ -4,9 +4,10 @@ import type { LocalEnrollment } from "@deskfleet/client/central"
 import { remoteMachineClient } from "@deskfleet/client/remote"
 import { createPinia, getActivePinia, setActivePinia } from "pinia"
 import { flushPromises } from "@vue/test-utils"
-import { createApp } from "vue"
+import { computed, createApp } from "vue"
 import { afterEach, beforeEach, expect, test, vi } from "vitest"
 import { catalogFixture, sessionId, sessionWorktreeId, mainWorktreeId, workspaceId } from "../test/catalog.ts"
+import { createMachinePreview, machinePreviewKey } from "../services/machine-preview.ts"
 import { useWorkspaceAgentMode } from "../services/workspace-agent-navigation.ts"
 import { useFleetStore } from "./fleet.ts"
 import { useAgentSessionsStore } from "./agent-sessions.ts"
@@ -40,6 +41,37 @@ afterEach(() => {
   vi.useRealTimers()
 })
 function setup() { const store = useFleetStore(); stores.push(store); return store }
+
+test.each(["cache", "network"])("bounded sidebar preview cannot grant writes or repopulate an empty baseline when %s wins", async first => {
+  const cached = { workspaces: [{ id: workspaceId, name: "Preview", worktrees: [] }],
+    sessions: [{ ...agentSnapshot().session, workspaceId, title: "From disk" }] }
+  const gate = Promise.withResolvers<typeof cached>()
+  const projection = createMachinePreview("account", "team", "machine")
+  projection.read = () => gate.promise
+  const app = createApp({}).provide(machinePreviewKey, projection).use(getActivePinia()!)
+  const fleet = app.runWithContext(setup)
+  const agents = useAgentSessionsStore()
+  if (first === "cache") {
+    gate.resolve(cached)
+    await flushPromises()
+    expect(fleet.findWorkspace(workspaceId)?.workspace.name).toBe("Preview")
+    expect(fleet.findSession("30")?.session.title).toBe("From disk")
+    expect(fleet.catalog).toBeNull()
+    expect(fleet.canManageCatalog).toBe(false)
+    expect(agents.sessions["30"]).toBeUndefined()
+    expect(agents.views).toEqual({})
+  }
+  vi.mocked(platformClient.catalog.list).mockResolvedValue({ ...catalogFixture(), workspaces: [], sessionIds: [] })
+  const previous = platformClient.agent.history
+  platformClient.agent.history = { available: () => false, list: async () => [], events: async () => [], snapshot: async () => agentSnapshot() }
+  try {
+    await Promise.all([fleet.refreshLocalCatalog(), agents.refresh()])
+    gate.resolve(cached)
+    await flushPromises()
+    expect(fleet.findWorkspace(workspaceId)).toBeNull()
+    expect(fleet.findSession("30")).toBeNull()
+  } finally { platformClient.agent.history = previous }
+})
 
 const localEnrollment = (): LocalEnrollment => ({
   configured: true, connected: true, revoked: false,
@@ -170,6 +202,47 @@ test("terminal ownership follows live changes and survives catalog refreshes", a
   expect(store.findTerminal("machine-terminal")).toBeNull()
   expect(store.findTerminal("session-terminal")).toBeNull()
   expect(store.findWorktree(sessionWorktreeId)?.worktree.terminals).toEqual([])
+})
+
+test("terminal updates reach their owners without rebuilding the Session tree", async () => {
+  const store = setup()
+  const snapshot = catalogFixture()
+  snapshot.sessions = [{ id: "41", sessionId: "40", directories: [{ path: "/home/demo" }] }]
+  vi.mocked(platformClient.catalog.list).mockResolvedValue(snapshot)
+  await store.refreshLocalCatalog()
+  const terminals = useTerminalsStore()
+  const machines = store.machines
+  const workspaceSession = store.findSession(sessionId)!
+  const machineSession = store.findSession("40")!
+  const ids = computed(() => [
+    machines[0]!.terminals.map(shell => shell.id),
+    workspaceSession.worktree!.terminals.map(shell => shell.id),
+    machineSession.worktree!.terminals.map(shell => shell.id),
+  ])
+  const owner = computed(() => store.findTerminal("shell")?.session)
+  expect(ids.value).toEqual([[], [], []])
+  expect(owner.value).toBeUndefined()
+
+  const shell = { id: "shell", title: "shell", cwd: "/home/demo", cols: 80, rows: 24, status: "running" as const }
+  terminals.sessions.push(shell)
+  expect(store.machines).toBe(machines)
+  expect(ids.value).toEqual([["shell"], [], []])
+  expect(store.findTerminal(shell.id)?.machine).toBe(machines[0])
+  terminals.sessions[0] = { ...shell, worktreeId: sessionWorktreeId }
+  expect(owner.value).toBe(workspaceSession.session)
+  expect(ids.value).toEqual([[], ["shell"], []])
+  terminals.sessions[0] = { ...shell, worktreeId: sessionWorktreeId, cols: 100 }
+  expect(store.findSession(sessionId)).toBe(workspaceSession)
+  expect(store.findWorktree(sessionWorktreeId)?.worktree).toBe(workspaceSession.worktree)
+  terminals.sessions[0]!.worktreeId = "41"
+  expect(owner.value).toBe(machineSession.session)
+  expect(ids.value).toEqual([[], [], ["shell"]])
+  terminals.sessions[0]!.worktreeId = "missing"
+  expect(store.findTerminal(shell.id)).toBeNull()
+  expect(ids.value).toEqual([[], [], []])
+  terminals.sessions = []
+  expect(store.machines).toBe(machines)
+  expect(store.findSession("40")).toBe(machineSession)
 })
 
 test("machine and workspace session summaries follow shared completion and read markers", async () => {
@@ -810,6 +883,58 @@ test("catalog retries are bounded and stop on disposal", async () => {
   store.$dispose()
   await vi.advanceTimersByTimeAsync(30_000)
   expect(list).toHaveBeenCalledTimes(7)
+})
+
+test("a transient desktop target failure after catalog apply recovers without locking writes", async ({ onTestFinished }) => {
+  vi.useFakeTimers()
+  const { store, remote, read, machine } = remoteFleet()
+  onTestFinished(remote.dispose)
+  await store.refreshLocal()
+  expect(store.canManageCatalog).toBe(true)
+
+  // Reproduce refreshViews ordering: catalog applies first and resets retries,
+  // then the concurrent presence read fails without a follow-up notification.
+  const hold = pendingCatalog()
+  read.mockReturnValueOnce(hold.promise)
+  const pendingTarget = Promise.withResolvers<never>()
+  const desktop = vi.spyOn(getClient().desktop, "target").mockReturnValueOnce(pendingTarget.promise)
+  const presence = store.refreshLocalDesktop({ background: true })
+  const inventory = store.refreshLocalCatalog({ background: true })
+  hold.resolve({ ...catalogFixture(), inventoryRevision: "11", machineName: "Remote" })
+  await inventory
+  expect(store.catalogReady).toBe(true)
+  expect(store.localDesktopTarget.error).toBeUndefined()
+  expect(store.canManageCatalog).toBe(true)
+  pendingTarget.reject(new Error("Roster temporarily unavailable"))
+  await presence
+  expect(store.localDesktopTarget.online).toBe(true)
+  expect(store.localDesktopTarget.error).toMatch(/Roster temporarily unavailable/u)
+  expect(store.canManageCatalog).toBe(false)
+
+  desktop.mockResolvedValue({ id: machine.id, name: "Remote", online: true, desktop: false })
+  await vi.advanceTimersByTimeAsync(500)
+  await flushPromises()
+  expect(store.localDesktopTarget.error).toBeUndefined()
+  expect(store.canManageCatalog).toBe(true)
+})
+
+test("desktop target failures keep capped retries while the machine stays online", async ({ onTestFinished }) => {
+  vi.useFakeTimers()
+  const { store, remote, machine } = remoteFleet()
+  onTestFinished(remote.dispose)
+  await store.refreshLocal()
+  const desktop = vi.spyOn(getClient().desktop, "target").mockRejectedValue(new Error("Presence admission aborted"))
+  await store.refreshLocalDesktop({ background: true })
+  expect(store.localDesktopTarget.online).toBe(true)
+  expect(store.canManageCatalog).toBe(false)
+  await vi.advanceTimersByTimeAsync(30_000)
+  // One initial attempt plus more than the previous hard stop of four retries.
+  expect(desktop.mock.calls.length).toBeGreaterThan(5)
+  desktop.mockResolvedValue({ id: machine.id, name: "Remote", online: true, desktop: false })
+  await vi.advanceTimersByTimeAsync(4_000)
+  await flushPromises()
+  expect(store.localDesktopTarget.error).toBeUndefined()
+  expect(store.canManageCatalog).toBe(true)
 })
 
 test("a recovered pending refresh keeps a remote machine online", async () => {

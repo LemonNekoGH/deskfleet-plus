@@ -1,5 +1,56 @@
 use super::*;
 
+/// Match the viewer WebSocket outbox command budget so a healthy socket can
+/// accept a revoke burst without being closed, while a stalled socket cannot
+/// retain an unbounded backlog behind `CRITICAL_SEND_TIMEOUT`.
+const CLIENT_DELIVERY_QUEUE: usize = 128;
+const CRITICAL_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
+pub(super) struct ClientDelivery {
+    queue: tokio::sync::mpsc::Sender<ControlMessage>,
+}
+
+/// Drain critical viewer messages on a dedicated task so a full outbound socket
+/// can wait up to [`CRITICAL_SEND_TIMEOUT`] without head-of-line blocking other
+/// clients or daemon `Request`/`Response` envelopes on this API node.
+pub(super) fn spawn_client_delivery(
+    sender: Sender,
+    shutdown: watch::Sender<Option<u16>>,
+) -> ClientDelivery {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(CLIENT_DELIVERY_QUEUE);
+    tokio::spawn(async move {
+        while let Some(message) = rx.recv().await {
+            deliver_client(sender.clone(), shutdown.clone(), message).await;
+        }
+    });
+    ClientDelivery { queue: tx }
+}
+
+fn enqueue_client(
+    sender: &Sender,
+    deliveries: &ClientDelivery,
+    shutdown: &watch::Sender<Option<u16>>,
+    message: ControlMessage,
+) {
+    // Hints and ICE candidates never wait on CRITICAL_SEND_TIMEOUT. Keep them
+    // on the outbox's coalescing/drop paths so negotiation and refresh traffic
+    // are not delayed behind a blocked critical send for this socket.
+    if !outbox::waits_for_capacity(&message) {
+        let _ = sender.try_send(message);
+        return;
+    }
+    // Serialize only capacity-waiting commands per socket. Overflow means this
+    // viewer is already deeper than its outbound command budget.
+    if deliveries.queue.try_send(message).is_err() {
+        tracing::warn!("client control delivery queue saturated");
+        let _ = shutdown.send(Some(1012));
+    }
+}
+
+/// Bound shutdown and renew safety-net database work below lease/heartbeat budgets.
+const DATABASE_TIMEOUT: Duration = Duration::from_secs(5);
+
 impl Hub {
     pub(super) async fn send_request(
         &self,
@@ -154,18 +205,22 @@ impl Hub {
                             clients
                                 .values()
                                 .filter(|client| audience.matches(login, &client.user_id))
-                                .map(|client| (client.sender.clone(), client.shutdown.clone()))
+                                .map(|client| {
+                                    (
+                                        client.sender.clone(),
+                                        client.deliveries.clone(),
+                                        client.shutdown.clone(),
+                                    )
+                                })
                         })
                         .collect::<Vec<_>>()
                 };
-                // Hints coalesce immediately. A critical event may wait for its
-                // own socket, without holding routes or stalling other viewers.
-                futures_util::future::join_all(
-                    deliveries.into_iter().map(|(sender, shutdown)| {
-                        deliver_client(sender, shutdown, message.clone())
-                    }),
-                )
-                .await;
+                // Hand off critical waits to each viewer's serial delivery task.
+                // A stalled socket waits up to CRITICAL_SEND_TIMEOUT there without
+                // blocking other clients or daemon envelopes on this node.
+                for (sender, deliveries, shutdown) in deliveries {
+                    enqueue_client(&sender, &deliveries, &shutdown, message.clone());
+                }
             }
             Envelope::Revoke { peers, reason } => {
                 let deliveries = {
@@ -198,6 +253,7 @@ impl Hub {
                                 if client.user_id == peer.actor.user_id {
                                     deliveries.push((
                                         client.sender.clone(),
+                                        client.deliveries.clone(),
                                         client.shutdown.clone(),
                                         message.clone(),
                                     ));
@@ -207,12 +263,9 @@ impl Hub {
                     }
                     deliveries
                 };
-                futures_util::future::join_all(
-                    deliveries.into_iter().map(|(sender, shutdown, message)| {
-                        deliver_client(sender, shutdown, message)
-                    }),
-                )
-                .await;
+                for (sender, deliveries, shutdown, message) in deliveries {
+                    enqueue_client(&sender, &deliveries, &shutdown, message);
+                }
             }
             Envelope::Disconnect { audience } => {
                 let routes = self.inner.lock().await;
@@ -234,8 +287,25 @@ impl Hub {
                 registration_id,
                 connection_id,
             } => {
-                self.remove_local_daemon(&registration_id, &connection_id)
-                    .await;
+                // Retire waiters even when this process never owned the socket:
+                // a sibling may have forwarded the RPC to a now-replaced route.
+                let forwarded = {
+                    let mut routes = self.inner.lock().await;
+                    let forwarded = routes.retire_connection(&registration_id, &connection_id);
+                    if routes
+                        .daemons
+                        .get(&registration_id)
+                        .is_some_and(|daemon| daemon.connection_id == connection_id)
+                    {
+                        let daemon = routes
+                            .daemons
+                            .remove(&registration_id)
+                            .expect("current daemon was checked under the routes lock");
+                        let _ = daemon.shutdown.send(Some(1012));
+                    }
+                    forwarded
+                };
+                self.fail_forwarded_requests(forwarded).await;
             }
         }
         Ok(())
@@ -287,33 +357,166 @@ impl Hub {
         }
         routes.forwarded.clear();
     }
+
+    /// Close local control sockets, drop this process's PostgreSQL node lease,
+    /// then best-effort notify siblings about replaced daemon routes.
+    pub(crate) async fn shutdown(&self) {
+        // Refuse new registrations immediately while Actix may still accept sockets.
+        if let Some(cluster) = &self.cluster {
+            cluster.mark_stopped();
+        }
+        let replacements = {
+            let _registration = self.registration.lock().await;
+            let mut routes = self.inner.lock().await;
+            let replacements = routes
+                .daemons
+                .iter()
+                .map(|(registration_id, daemon)| {
+                    (registration_id.clone(), daemon.connection_id.clone())
+                })
+                .collect::<Vec<_>>();
+            for (_, daemon) in routes.daemons.drain() {
+                let _ = daemon.shutdown.send(Some(1012));
+            }
+            for (_, clients) in routes.clients.drain() {
+                for client in clients.into_values() {
+                    let _ = client.shutdown.send(Some(1012));
+                }
+            }
+            for (_, pending) in routes.pending.drain() {
+                let _ = pending.response.send(Err(ApiError::unavailable()));
+            }
+            routes.forwarded.clear();
+            replacements
+        };
+        let Some(cluster) = &self.cluster else {
+            return;
+        };
+        // Release the lease before optional sibling notify so a slow broadcast
+        // cannot consume the container stop grace window.
+        match tokio::time::timeout(DATABASE_TIMEOUT, cluster.store.release_node(&cluster.id)).await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(
+                error = %error,
+                "failed to release realtime node during shutdown"
+            ),
+            Err(_) => tracing::warn!("timed out releasing realtime node during shutdown"),
+        }
+        if replacements.is_empty() {
+            return;
+        }
+        let payloads = replacements
+            .into_iter()
+            .filter_map(|(registration_id, connection_id)| {
+                serde_json::to_value(Envelope::Replace {
+                    registration_id,
+                    connection_id,
+                })
+                .ok()
+            })
+            .collect::<Vec<_>>();
+        // Bypass broadcast_batch: cluster is already stopped, so ensure_ready fails.
+        match tokio::time::timeout(
+            DATABASE_TIMEOUT,
+            cluster.store.broadcast_nodes(&cluster.id, payloads),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(
+                error = %error,
+                "failed to broadcast daemon route retirement during shutdown"
+            ),
+            Err(_) => {
+                tracing::warn!("timed out broadcasting daemon route retirement during shutdown")
+            }
+        }
+    }
+
     pub(super) async fn sweep(&self) {
         let now = deskfleet_control_store::now_ms();
+        let targets = {
+            let mut routes = self.inner.lock().await;
+            routes
+                .pending
+                .retain(|_, pending| !pending.response.is_closed());
+            routes
+                .forwarded
+                .retain(|_, pending| pending.expires_at > now);
+            routes
+                .pending
+                .iter()
+                .map(|(id, pending)| {
+                    (
+                        id.clone(),
+                        pending.registration_id.clone(),
+                        pending.node_id.clone(),
+                        pending.connection_id.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        if targets.is_empty() || self.cluster.is_none() {
+            return;
+        }
+        let machines = targets
+            .iter()
+            .map(|(_, registration_id, _, _)| registration_id.clone())
+            .collect::<Vec<_>>();
+        // Bound the safety-net query so a slow pool cannot delay lease renewal.
+        let Ok(Ok(current)) =
+            tokio::time::timeout(DATABASE_TIMEOUT, self.machine_routes(&machines)).await
+        else {
+            return;
+        };
         let mut routes = self.inner.lock().await;
-        routes.pending.retain(|_, p| !p.response.is_closed());
-        routes.forwarded.retain(|_, p| p.expires_at > now);
+        for (id, registration_id, node_id, connection_id) in targets {
+            let still_current = current.get(&registration_id).is_some_and(|route| {
+                route.node_id == node_id && route.connection_id == connection_id
+            });
+            if still_current {
+                continue;
+            }
+            if let Some(pending) = routes.pending.remove(&id) {
+                if pending.registration_id == registration_id
+                    && pending.node_id == node_id
+                    && pending.connection_id == connection_id
+                {
+                    let _ = pending.response.send(Err(ApiError::unavailable()));
+                } else {
+                    routes.pending.insert(id, pending);
+                }
+            }
+        }
     }
 }
 
 impl Routes {
+    pub(super) fn retire_connection(
+        &mut self,
+        registration_id: &str,
+        connection_id: &str,
+    ) -> Vec<(String, Forwarded)> {
+        for (_, pending) in self.pending.extract_if(|_, request| {
+            request.registration_id == registration_id && request.connection_id == connection_id
+        }) {
+            let _ = pending.response.send(Err(ApiError::unavailable()));
+        }
+        self.forwarded
+            .extract_if(|_, request| {
+                request.registration_id == registration_id && request.connection_id == connection_id
+            })
+            .collect()
+    }
+
     pub(super) fn retire_daemon(
         &mut self,
         registration_id: &str,
         daemon: Daemon,
     ) -> Vec<(String, Forwarded)> {
         let _ = daemon.shutdown.send(Some(1012));
-        for (_, pending) in self.pending.extract_if(|_, request| {
-            request.registration_id == registration_id
-                && request.connection_id == daemon.connection_id
-        }) {
-            let _ = pending.response.send(Err(ApiError::unavailable()));
-        }
-        self.forwarded
-            .extract_if(|_, request| {
-                request.registration_id == registration_id
-                    && request.connection_id == daemon.connection_id
-            })
-            .collect()
+        self.retire_connection(registration_id, &daemon.connection_id)
     }
 }
 
@@ -322,7 +525,7 @@ async fn deliver_client(
     shutdown: watch::Sender<Option<u16>>,
     message: ControlMessage,
 ) {
-    if tokio::time::timeout(Duration::from_secs(30), sender.send(message))
+    if tokio::time::timeout(CRITICAL_SEND_TIMEOUT, sender.send(message))
         .await
         .is_err()
     {

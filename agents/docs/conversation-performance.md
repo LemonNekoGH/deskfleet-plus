@@ -7,6 +7,97 @@ real `AgentConversation` and `AgentOutline`, including their event projections,
 Markdown parser, syntax highlighter, math renderer, Mermaid renderer, and
 disclosures.
 
+## CI performance gate
+
+Run `mise exec -- node scripts/benchmark-conversation.ts --gate` after installing
+the pinned dependencies. On headless Linux, prefix the command with
+`xvfb-run -a`. The fixed run uses the production Vapor compiler, the intentional
+VDOM recycling boundary and a fresh Electron window. It writes raw measurements
+and build provenance to `result/conversation/working-tree/` by default.
+
+1. The renderer opens the tail of a 200-turn conversation. Each turn includes
+   a chunked thought and a 128-line code diff. Every tenth input includes a
+   PNG attachment and every twentieth answer includes code, math and Mermaid.
+   The gate checks image decoding, final answer and SVG readiness, and opens
+   the final diff to verify both the disclosure and its content.
+2. The production Session journal ingests 240 text chunks and a tool call at
+   16 ms intervals. Chromium dispatches 24 alternating clicks on the real
+   Dockview chat and terminal tabs. Each switch must finish during streaming
+   with the destination tab active and its content laid out. The xterm surface
+   has 1,000 lines of fixture output.
+3. Native wheel events traverse all 402 rows in both directions. The production
+   range reader, projector, virtualizer and Session pane handle paging and
+   trimming. The harness checks trusted gesture delivery, visible row overlap,
+   retained row positions across page joins and reattachment to the live end.
+4. The Electron runner requests garbage collection before streaming and again
+   after the return trip with the application still mounted.
+
+| Measurement | Required result |
+| --- | --- |
+| Longest Chromium task from stream start through paging and diff expansion | < 250 ms |
+| Event receive through journal batching, Vue flush and next frame, p95 | < 200 ms |
+| Tab click dispatch through visible panel and next frame, p95 | < 150 ms |
+| Maximum anchor displacement during any page join, including asynchronous previews and the live journal | ≤ 2 px |
+| Difference between expected and measured row movement after each wheel gesture | ≤ 2 px |
+| Post-GC V8 heap used and growth over initial sample | < 160 MiB and < 64 MiB |
+
+`eventToFrameMs` starts when the gate delivers each ACP event into the
+production journal, not at the ideal 16 ms schedule slot. The producer still
+fires on an absolute schedule so a slow renderer cannot thin the offered load.
+Timer delay from overlapping tab switches therefore shows up as delivery
+lateness and long tasks, not as inflated per-event catch-up debt in the p95.
+The 200 ms budget leaves headroom for shared GitHub Linux runners while still
+failing multi-frame render regressions; the 250 ms long-task limit remains the
+starvation ceiling.
+
+The reader can prefetch a page one viewport before an edge and defer its
+publication. The gate counts published pages by the event sequences at
+either end of the displayed range. It requires movement in both directions
+and exactly one measured return to the live journal.
+
+Immediately before Vue renders a new range, the gate selects the last
+visible row that was also visible before the gesture. It holds that key
+and its offset within the viewport for twelve frames after publication.
+Losing the row fails the run. `maxAnchorDriftPx` includes every sampled
+frame, even if a later frame restores the offset. `maxLiveJoinDriftPx`
+reports the live join separately under the same limit.
+
+For each wheel gesture, the gate clamps the requested movement to the
+scroll range measured before the gesture. It compares this distance with
+the displacement of every row visible both before and after the gesture.
+`maxWheelDriftPx` includes late reflows between page reads.
+
+The fixture supplies historical ranges and incoming ACP events in memory.
+The separate `desktop:smoke-agent` and `desktop:smoke-terminal` jobs exercise
+the built application and the native PTY transport. Frame measurements here
+describe renderer scheduling, without measuring display presentation.
+
+## Check scrolling across page boundaries
+
+Run `mise exec -- node scripts/benchmark-conversation.ts --scroll wheel --rounds 1`
+to send native wheel input through the Session pane in Electron. The three
+cases use the real history window with a local journal and range reader.
+The `turns` field counts turns outside the initial window.
+
+1. With all 20 turns resident, 500 px wheel events traverse a 700-paragraph
+   reply. Every paragraph must enter the visible portion of the pane in
+   each direction. Growing and shrinking the status area by 92 px while
+   detached must keep the visible row within two pixels of its position.
+2. One short last turn gains six earlier turns. The adjoining reply has
+   200 Markdown paragraphs so its height can change after the first
+   measurement. The test watches the original input for ten frames after
+   each wheel event. Its displacement during the prepend (`joinDrift`)
+   must stay within two pixels and the pane must stay detached.
+3. With six initial turns and 36 historical turns, a 140 px wheel event
+   follows every two sampled frames. Each range read takes five frames.
+   The reader must cross the 24-turn window limit in both directions
+   without stalling at an intermediate edge.
+
+All cases require overlapping visible rows between frames, cap displacement
+at the wheel distance with a two-pixel rounding tolerance, and require every
+row to appear in each direction. The return trip must reattach to the live
+end without a button click.
+
 ## Run a comparison
 
 Run from the repository root in a login shell, using PowerShell 7 on Windows:
@@ -89,7 +180,7 @@ the workload repeatable without opening an interactive window. The measured
 animation-frame intervals are **offscreen renderer scheduling measurements**;
 they are not the visible application's FPS or a compositor presentation trace.
 
-The benchmark starts at the component `events`/`snapshot` boundary. It excludes
+The comparison modes start at the component `events`/`snapshot` boundary. They exclude
 provider generation, daemon journaling, WebRTC, session-store ingestion, and
 network delivery. An improvement here does not establish that those upstream
 queues are keeping up.
@@ -128,9 +219,8 @@ text for three frames. A plain code fallback does not satisfy the highlighted
 sentinel check. The wait fails after 15 seconds. It does not wait for unrelated
 historical diagrams opened during streaming.
 
-Initial settling fails after 30 seconds. Each renderer round has a 180-second
-outer timeout. These are failure bounds, not performance targets. The runner
-does not assert timing thresholds across different hardware.
+In comparison mode initial settling fails after 30 seconds and the renderer
+round has a 180-second timeout. Only `--gate` enforces performance budgets.
 
 ## Evidence and baseline selection
 
@@ -496,8 +586,8 @@ ancestors. It checks visible text and hit testing, scroll alignment, retained DO
 and disclosure state. `scrollbackValidation` reports readiness for these actions
 separately from streaming. Add `--capture` to save the four corresponding
 screenshots; captures also occur outside the measured window.
-The harness retains native scroll anchoring, matching `SessionView`; disabling
-it causes rows to drift as newly visible content replaces intrinsic size estimates.
+That earlier harness used native scroll anchoring to handle changes to intrinsic
+size estimates. The virtualized transcript described below now owns its anchor.
 
 ### Before/after verification
 
@@ -546,9 +636,13 @@ records the baseline's benchmark-only changes. The parser/component tests pass
 
 The [Session reader](agent-sessions.md#replay-recovery-and-ui) requests history
 in both directions. TanStack Virtual measures variable-height rows against the
-existing pane viewport. Stable row IDs and end anchoring preserve a reader's
-position across prepends and trimming. Only nearby rows, the last row, focus and
-navigation targets need DOM elements. Large outlines use a separate fixed-height
+existing pane viewport. The virtual list opts out of browser anchoring so
+only the virtualizer compensates for changes above the reader. Its leading
+padding tracks the space above the transcript. The list subtracts that space
+from its own height because the status area already occupies it. Stable row
+IDs and end anchoring preserve the position across prepends and trimming.
+Only nearby rows, the last row, focus and navigation targets need DOM
+elements. Large outlines use a separate fixed-height
 virtualizer. The reading store remembers up to 512 measured heights per Session,
 the visible row and its offset, and disclosure choices. A jump into a remote
 page first loads the corresponding turn, then waits for the virtualizer to

@@ -33,9 +33,14 @@ struct Client {
     user_id: String,
     sender: Sender,
     shutdown: watch::Sender<Option<u16>>,
+    /// Serializes critical client deliveries for this socket without blocking the
+    /// node-wide cross-instance control consumer on per-socket backpressure.
+    deliveries: delivery::ClientDelivery,
 }
 struct Pending {
     registration_id: String,
+    /// Target API node that owned the daemon route when the RPC was sent.
+    node_id: String,
     connection_id: String,
     response: oneshot::Sender<Result<Value>>,
 }
@@ -155,10 +160,9 @@ impl Hub {
         if let Some(cluster) = &self.cluster {
             cluster.ensure_ready()?;
         }
-        let forwarded = {
-            let mut routes = self.inner.lock().await;
-            let previous = routes.daemons.insert(
-                registration_id.into(),
+        let forwarded = self
+            .install_daemon(
+                registration_id,
                 Daemon {
                     team_id: team_id.into(),
                     public_machine_id: public_machine_id.into(),
@@ -166,24 +170,57 @@ impl Hub {
                     sender,
                     shutdown,
                 },
-            );
-            // Replacing the local entry fences the old socket immediately.
-            // Retire its requests here, before its later cleanup sees the replacement.
-            previous.map_or_else(Vec::new, |daemon| {
-                routes.retire_daemon(registration_id, daemon)
-            })
-        };
-        let result = self
+            )
+            .await;
+        let (claimed, replaced) = self
             .claim_daemon_route(registration_id, connection_id)
             .await;
         drop(registration);
         self.fail_forwarded_requests(forwarded).await;
-        result
+        // Always notify about a displaced connection — even when this claim later
+        // loses is_current — because SQL already replaced that previous route.
+        // Broadcast after releasing the registration gate: broadcast_batch may
+        // take that same non-reentrant lock when PostgreSQL publish fails.
+        if let Some(previous_connection) = replaced {
+            let notified = self
+                .broadcast_replace(registration_id, previous_connection)
+                .await;
+            if claimed.is_ok() {
+                notified?;
+            } else if let Err(error) = notified {
+                tracing::warn!(
+                    code = %error.code,
+                    "failed to broadcast replaced daemon route after lost claim"
+                );
+            }
+        }
+        claimed
     }
 
-    async fn claim_daemon_route(&self, registration_id: &str, connection_id: &str) -> Result<()> {
+    /// Caller holds the registration gate through SQL publication.
+    async fn install_daemon(
+        &self,
+        registration_id: &str,
+        daemon: Daemon,
+    ) -> Vec<(String, Forwarded)> {
+        let mut routes = self.inner.lock().await;
+        let previous = routes.daemons.insert(registration_id.into(), daemon);
+        // Replacing the local entry fences the old socket immediately.
+        // Retire its requests here, before its later cleanup sees the replacement.
+        previous.map_or_else(Vec::new, |daemon| {
+            routes.retire_daemon(registration_id, daemon)
+        })
+    }
+
+    /// Claims the route under the caller's registration lock. Returns the claim
+    /// result and any previous connection id that siblings must retire.
+    async fn claim_daemon_route(
+        &self,
+        registration_id: &str,
+        connection_id: &str,
+    ) -> (Result<()>, Option<String>) {
         let Some(cluster) = &self.cluster else {
-            return Ok(());
+            return (Ok(()), None);
         };
         let claimed = cluster
             .store
@@ -194,30 +231,57 @@ impl Hub {
             Err(error) => {
                 self.remove_local_daemon(registration_id, connection_id)
                     .await;
-                return Err(error.into());
+                return (Err(error.into()), None);
             }
         };
-        if let Some(previous) = previous.filter(|r| r.node_id != cluster.id) {
-            self.publish(
-                &previous.node_id,
-                &Envelope::Replace {
-                    registration_id: registration_id.into(),
-                    connection_id: previous.connection_id,
-                },
-            )
-            .await?;
-        }
+        let replaced = previous
+            .filter(|route| route.connection_id != connection_id)
+            .map(|route| route.connection_id);
         // A concurrent reconnect may have won while this registration awaited SQL.
         if !self.is_current(registration_id, connection_id).await {
             self.remove_local_daemon(registration_id, connection_id)
                 .await;
-            cluster
+            if let Err(error) = cluster
                 .store
                 .release_machine_route(registration_id, &cluster.id, connection_id)
-                .await?;
-            return Err(ApiError::unavailable());
+                .await
+            {
+                return (Err(error.into()), replaced);
+            }
+            return (Err(ApiError::unavailable()), replaced);
         }
-        Ok(())
+        (Ok(()), replaced)
+    }
+
+    /// Fan out route replacement without holding the registration gate.
+    async fn broadcast_replace(&self, registration_id: &str, connection_id: String) -> Result<()> {
+        let envelope = Envelope::Replace {
+            registration_id: registration_id.into(),
+            connection_id,
+        };
+        if let Some(cluster) = &self.cluster {
+            let payload = serde_json::to_value(&envelope).map_err(|_| ApiError::internal())?;
+            match cluster
+                .store
+                .broadcast_nodes(&cluster.id, vec![payload])
+                .await
+            {
+                Ok(()) => {}
+                Err(error) if cluster.stopped() => {
+                    tracing::warn!(
+                        error = %error,
+                        "replace broadcast skipped while realtime routing is stopped"
+                    );
+                }
+                Err(error) => {
+                    cluster.mark_unhealthy();
+                    let _registration = self.registration.lock().await;
+                    self.fail_local().await;
+                    return Err(error.into());
+                }
+            }
+        }
+        self.dispatch(envelope).await
     }
     pub(crate) async fn remove_daemon(&self, registration_id: &str, connection_id: &str) -> bool {
         let removed = self
@@ -259,6 +323,7 @@ impl Hub {
         if let Some(cluster) = &self.cluster {
             cluster.ensure_ready()?;
         }
+        let deliveries = delivery::spawn_client_delivery(sender.clone(), shutdown.clone());
         self.inner
             .lock()
             .await
@@ -271,6 +336,7 @@ impl Hub {
                     user_id: user_id.into(),
                     sender,
                     shutdown,
+                    deliveries,
                 },
             );
         Ok(())
@@ -329,6 +395,7 @@ impl Hub {
                 id.clone(),
                 Pending {
                     registration_id: registration_id.into(),
+                    node_id: route.node_id.clone(),
                     connection_id: route.connection_id.clone(),
                     response: send,
                 },
@@ -443,16 +510,16 @@ impl Hub {
         users: &[String],
         team_id: &str,
         machine_id: &str,
-        ids: Vec<String>,
+        ids: &[String],
     ) -> Result<()> {
         let notifications = ids
-            .into_iter()
+            .iter()
             .map(|id| Envelope::Notify {
                 audience: Audience::Users(users.into()),
                 message: ControlMessage::CatalogChanged {
                     team_id: team_id.into(),
                     machine_id: machine_id.into(),
-                    session_id: Some(id),
+                    session_id: Some(id.clone()),
                 },
             })
             .collect();
@@ -590,6 +657,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(*stopped.borrow(), None);
+        flush_client_delivery().await;
         assert!(matches!(
             receive.recv().await,
             Some(ControlMessage::PeerRevoked { .. })
@@ -694,6 +762,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revoke_burst_does_not_close_a_healthy_viewer() {
+        let hub = Hub::default();
+        let (send, mut receive) = mpsc::channel(128);
+        let (shutdown, stopped) = watch::channel(None);
+        hub.add_client("login", "user", "connection", send, shutdown)
+            .await
+            .unwrap();
+        let peers = (0..64)
+            .map(|index| {
+                serde_json::from_value(serde_json::json!({
+                    "peerId": format!("peer-{index}"),
+                    "serverId": "server",
+                    "teamId": "team",
+                    "actor": {"kind": "user", "userId": "user", "deviceId": "device"},
+                    "targetMachine": {
+                        "id": "machine",
+                        "originId": "origin",
+                        "localMachineId": "machine"
+                    },
+                    "transport": "webrtc",
+                    "purpose": "agent",
+                    "actions": [],
+                    "issuedAt": "now",
+                    "expiresAt": "later"
+                }))
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        hub.revoke(peers, "logout").await.unwrap();
+        flush_client_delivery().await;
+        assert_eq!(*stopped.borrow(), None);
+        for index in 0..64 {
+            let Some(ControlMessage::PeerRevoked { peer_id, .. }) = receive.recv().await else {
+                panic!("expected PeerRevoked {index}");
+            };
+            assert_eq!(peer_id, format!("peer-{index}"));
+        }
+        assert_eq!(*stopped.borrow(), None);
+    }
+
+    #[tokio::test]
+    async fn stalled_client_backpressure_does_not_block_other_clients_or_daemon_rpc() {
+        let hub = Hub::default();
+        let (daemon, mut daemon_messages) = mpsc::channel(1);
+        let (shutdown, daemon_stopped) = watch::channel(None);
+        hub.add_daemon(
+            "daemon",
+            "team",
+            "machine",
+            "daemon-socket",
+            daemon,
+            shutdown,
+        )
+        .await
+        .unwrap();
+        let (slow, mut slow_messages) = mpsc::channel(1);
+        let (shutdown, slow_stopped) = watch::channel(None);
+        slow.try_send(ControlMessage::Ping).unwrap();
+        hub.add_client("slow-login", "user", "slow", slow, shutdown)
+            .await
+            .unwrap();
+        let (fast, mut fast_messages) = mpsc::channel(1);
+        let (shutdown, fast_stopped) = watch::channel(None);
+        hub.add_client("fast-login", "user", "fast", fast, shutdown)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_millis(200), async {
+            hub.notify_users(
+                &["user".into()],
+                ControlMessage::PeerRevoked {
+                    peer_id: "revoked-peer".into(),
+                    reason: "revoked".into(),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                fast_messages.recv().await,
+                Some(ControlMessage::PeerRevoked { .. })
+            ));
+            assert_daemon_rpc(&hub, &mut daemon_messages).await;
+            hub.send_client("fast-login", ControlMessage::Ping)
+                .await
+                .unwrap();
+            assert!(matches!(
+                fast_messages.recv().await,
+                Some(ControlMessage::Ping)
+            ));
+        })
+        .await
+        .expect("a full client socket must not stall other viewers or daemon RPC");
+
+        assert!(slow_stopped.borrow().is_none());
+        assert_eq!(*fast_stopped.borrow(), None);
+        assert_eq!(*daemon_stopped.borrow(), None);
+        assert!(matches!(
+            slow_messages.recv().await,
+            Some(ControlMessage::Ping)
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), slow_messages.recv())
+                .await
+                .unwrap(),
+            Some(ControlMessage::PeerRevoked { .. })
+        ));
+        assert!(slow_stopped.borrow().is_none());
+    }
+
+    #[tokio::test]
     async fn a_slow_viewers_candidate_burst_does_not_block_revocation_other_viewers_or_rpc() {
         let hub = Hub::default();
         let (daemon, mut daemon_messages) = mpsc::channel(1);
@@ -730,6 +908,7 @@ mod tests {
                 peer_id: "peer".into(), reason: "revoked".into(),
             }).await.unwrap();
         }).await.expect("candidate delivery must never wait for the critical queue deadline");
+        flush_client_delivery().await;
         assert!(matches!(
             slow_messages.recv().await,
             Some(ControlMessage::PeerRevoked { .. })
@@ -742,6 +921,14 @@ mod tests {
         assert_eq!(*fast_stopped.borrow(), None);
         assert_eq!(*daemon_stopped.borrow(), None);
         assert_daemon_rpc(&hub, &mut daemon_messages).await;
+    }
+
+    /// Let each viewer's delivery task move critical messages onto the outbox
+    /// before asserting command priority over already-queued hints/candidates.
+    async fn flush_client_delivery() {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
     }
 
     async fn assert_daemon_rpc(hub: &Hub, messages: &mut mpsc::Receiver) {

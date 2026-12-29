@@ -224,22 +224,51 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return parts.join("")
 }
 
+const IMAGE_EXTENSIONS: Record<string, string> = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/gif": ".gif",
+  "image/webp": ".webp",
+  "image/avif": ".avif",
+  "image/bmp": ".bmp",
+  "image/svg+xml": ".svg",
+  "image/vnd.microsoft.icon": ".ico",
+}
+
+function attachmentFileName(file: File): string {
+  const mime = file.type.split(";")[0]?.trim().toLowerCase() ?? ""
+  const extension = IMAGE_EXTENSIONS[mime]
+  const raw = file.name.trim()
+  if (!raw) return extension ? `image${extension}` : mime.startsWith("image/") ? "image.png" : "attachment"
+  if (extension && !/\.[a-z0-9]+$/iu.test(raw)) return `${raw}${extension}`
+  return raw
+}
+
 export async function attachmentsFromFiles(files: Iterable<File>, current = () => true): Promise<ComposerAttachment[]> {
   const result: ComposerAttachment[] = []
   for (const file of files) {
     const bytes = new Uint8Array(await file.arrayBuffer())
     if (!current()) return []
-    if (file.type.startsWith("image/")) {
-      result.push({ id: crypto.randomUUID(), kind: "image", name: file.name || "image.png", mimeType: file.type || "image/png", data: bytesToBase64(bytes), size: bytes.byteLength })
-    } else {
-      result.push({ id: crypto.randomUUID(), kind: "local_file", name: file.name || "attachment", ...(file.type ? { mimeType: file.type } : {}), size: bytes.byteLength, bytes })
-    }
+    result.push({
+      id: crypto.randomUUID(),
+      kind: "local_file",
+      name: attachmentFileName(file),
+      ...(file.type ? { mimeType: file.type } : {}),
+      size: bytes.byteLength,
+      bytes,
+    })
   }
   return result
 }
 
 export function hasSubmittableText(draft: string, attachments: readonly ComposerAttachment[]): boolean {
-  return Boolean(draft.trim()) || attachments.some(item => item.kind === "github" || item.kind === "pasted_text" && Boolean(item.text.trim()))
+  return Boolean(draft.trim()) || attachments.some(item =>
+    item.kind === "github"
+    || item.kind === "image"
+    || item.kind === "local_file"
+    || item.kind === "machine_file"
+    || item.kind === "stored_workspace"
+    || item.kind === "pasted_text" && Boolean(item.text.trim()))
 }
 
 export function sessionTitleFromDraft(draft: string, attachments: readonly ComposerAttachment[]): string {
@@ -248,6 +277,9 @@ export function sessionTitleFromDraft(draft: string, attachments: readonly Compo
   for (const attachment of attachments) {
     if (attachment.kind === "github") return truncateGeneratedTitle(githubReferenceLabel(attachment.item))
     if (attachment.kind === "pasted_text" && attachment.text.trim()) return truncateGeneratedTitle(attachment.text.trim().split(/\r\n|\r|\n/u)[0]!)
+    if (attachment.kind === "image" || attachment.kind === "local_file" || attachment.kind === "machine_file" || attachment.kind === "stored_workspace") {
+      return truncateGeneratedTitle(attachment.name)
+    }
   }
   return "Session"
 }

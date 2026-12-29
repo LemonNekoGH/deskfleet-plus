@@ -9,7 +9,7 @@ import { setPeerTelemetrySink } from "./peer-telemetry.ts"
 import type { LocalChannelEvent, LocalChannelsApi } from "./local-channels.ts"
 const disposers: (() => void)[] = []
 afterEach(() => { for (const dispose of disposers.splice(0)) dispose(); setPeerTelemetrySink(undefined); vi.useRealTimers() })
-function fixture(host: Partial<DeskfleetDesktopApi> = {}, local = false) {
+function fixture(host: Partial<DeskfleetDesktopApi> = {}, local = false, managedSync = false) {
   let listener!: (event: CentralEvent) => void
   const rpc = vi.fn<(...args: Parameters<CentralApi["rpc"]>) => Promise<unknown>>().mockResolvedValue({ result: true })
   const central = {
@@ -21,7 +21,7 @@ function fixture(host: Partial<DeskfleetDesktopApi> = {}, local = false) {
     sessions: vi.fn(async () => [{ session: { id: "1" }, turns: [] }] as never),
   } as unknown as CentralApi
   const machine: Machine = { id: "central7", teamId: "team2", name: "Remote", originId: "origin", localMachineId: "1", capabilities: {}, online: false }
-  const remote = remoteMachineClient({ platform: "web", locale: "en-US", ...host } as DeskfleetDesktopApi, central, machine, { local })
+  const remote = remoteMachineClient({ platform: "web", locale: "en-US", ...host } as DeskfleetDesktopApi, central, machine, { local, managedSync })
   disposers.push(remote.dispose)
   return { remote, central, rpc, machine, emit: (event: CentralEvent) => listener(event) }
 }
@@ -38,6 +38,19 @@ function offerHttpFixture() {
   f.central.offerPeer = client.offerPeer.bind(client)
   return { ...f, fetch, bodies }
 }
+
+test("the managed reader owns invalidations and does not join a stale catalog request", async () => {
+  const f = fixture({}, false, true)
+  const changed = vi.fn()
+  f.remote.api.catalog.onChanged(changed)
+  f.central.catalog = vi.fn().mockResolvedValue({ snapshot: { machineId: "7", workspaces: [] } })
+  const pending = f.remote.api.catalog.list()
+  f.emit({ type: "catalogChanged", teamId: "team2", machineId: "central7", sessionId: "10" })
+  f.remote.invalidateCatalog()
+  await Promise.all([pending, f.remote.api.catalog.list()])
+  expect(f.central.catalog).toHaveBeenCalledTimes(2)
+  expect(changed).not.toHaveBeenCalled()
+})
 
 test("retained viewers request a compact snapshot when the daemon is offline", async () => {
   const f = fixture()
@@ -383,6 +396,31 @@ test("an offer failure records a failed attempt without exporting its error", as
   vi.mocked(f.central.offerPeer).mockRejectedValueOnce(new Error("Sensitive server details"))
   await expect(f.remote.api.agent.offer({ sessionId: "local-peer", sdp: "offer" })).rejects.toThrow("Sensitive server details")
   expect(sink).toHaveBeenLastCalledWith({ name: "peer_connection", teamId: "team2", metadata: { feature: "agent", relay: "allowed", outcome: "failed" } })
+})
+
+test.each([false, true])("terminal hints refresh only the matching online registration's terminal list (managed sync %s)", async managed => {
+  const f = fixture({}, false, managed)
+  const hint = { type: "terminalsChanged", teamId: f.machine.teamId, machineId: f.machine.id } as const
+  const changed = vi.fn(), other = vi.fn()
+  const stop = f.remote.api.terminal.onListChanged!(changed)
+  f.emit(hint)
+  f.remote.updateMachine({ ...f.machine, online: true })
+  f.remote.api.catalog.onChanged(other)
+  f.remote.api.providers.onChanged(other)
+  f.emit({ ...hint, teamId: "another-team" })
+  f.emit({ ...hint, machineId: "another-machine" })
+  expect(changed).not.toHaveBeenCalled()
+  f.emit(hint)
+  await Promise.resolve()
+  expect(changed).toHaveBeenCalledOnce()
+  expect(other).not.toHaveBeenCalled()
+  f.emit({ type: "connection", connected: false })
+  f.emit(hint)
+  expect(changed).toHaveBeenCalledOnce()
+  stop()
+  f.remote.updateMachine({ ...f.machine, online: true }, true)
+  f.emit(hint)
+  expect(changed).toHaveBeenCalledOnce()
 })
 
 test("retains known terminal tabs during a daemon signaling outage", async () => {

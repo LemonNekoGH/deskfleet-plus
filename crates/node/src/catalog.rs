@@ -602,6 +602,28 @@ impl NativeCatalog {
     }
 
     #[napi]
+    pub async fn agent_sync_outbox(&self, after: String, limit: u32) -> Result<String> {
+        json(
+            self.catalog
+                .agent_sync_outbox(parse_id(after)?, limit)
+                .await
+                .map_err(native_error)?,
+        )
+    }
+
+    #[napi]
+    pub async fn agent_sync_ack(&self, versions: Vec<String>) -> Result<()> {
+        let versions = versions
+            .into_iter()
+            .map(parse_id)
+            .collect::<Result<Vec<_>>>()?;
+        self.catalog
+            .agent_sync_ack(versions)
+            .await
+            .map_err(native_error)
+    }
+
+    #[napi]
     pub async fn agent_sync_index(&self, session_ids: Vec<String>) -> Result<String> {
         let ids = session_ids
             .into_iter()
@@ -877,12 +899,15 @@ impl NativeCatalog {
     #[napi]
     pub async fn agent_commit(&self, transaction: String) -> Result<String> {
         let transaction = serde_json::from_str(&transaction).map_err(native_error)?;
-        json(
-            self.catalog
-                .agent_commit(transaction)
-                .await
-                .map_err(native_error)?,
-        )
+        let mut result = self
+            .catalog
+            .agent_commit(transaction)
+            .await
+            .map_err(native_error)?;
+        // AgentJournal publishes the sequenced events. The caller already
+        // holds the session and never consumes a second copy of it.
+        result.session = None;
+        json(result)
     }
 
     #[napi]

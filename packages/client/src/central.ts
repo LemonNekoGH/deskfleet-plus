@@ -11,6 +11,7 @@ import type { RegisterSuperAgentMachineSessionInput, SuperAgentConclusion, Super
 import type { SiteUsagePeriod, SiteUsageTrends } from "./site-usage.ts"
 import type { ScheduleSnapshot, SearchPage, SearchQuery } from "./search.ts"
 import type { CatalogSnapshot } from "./catalog.ts"
+import type { ChangePage, MachineWatermark, SyncPosition } from "./registration-sync.ts"
 import type { AgentEvent, AgentSnapshot } from "@deskfleet/protocol/agent"
 import type { DesktopEvent, DesktopStart, IceCandidate, VideoCodec } from "./desktop-media.ts"
 import type { NotificationSettings } from "./settings.ts"
@@ -79,7 +80,7 @@ export interface AgentSessionSummary {
 export type CentralEvent =
   | { type: "peerTelemetry"; event: PeerTelemetryEvent }
   | { type: "peerEvent"; peerId: string; event: Omit<DesktopEvent, "sessionId"> }
-  | Extract<ControlMessage, { type: "peerRevoked" | "catalogChanged" | "machinesChanged" | "presence" | "githubPullRequestChanged" }>
+  | Extract<ControlMessage, { type: "peerRevoked" | "catalogChanged" | "terminalsChanged" | "machinesChanged" | "presence" | "githubPullRequestChanged" }>
   | { type: "connection"; connected: boolean }
   | { type: "accountChanged" }
 
@@ -175,6 +176,8 @@ export interface CentralApi {
   removeMember(teamId: string, userId: string): Promise<void>
   transferOwnership(teamId: string, userId: string): Promise<void>
   machines(teamId: string): Promise<Machine[]>
+  syncWatermarks(teamId: string): Promise<{ machines: MachineWatermark[] }>
+  syncChanges(teamId: string, machineId: string, position?: SyncPosition): Promise<ChangePage>
   /** Any Team member can rename a machine; its daemon's hostname is unchanged. */
   renameMachine(teamId: string, machineId: string, name: string): Promise<Machine>
   /** Administrator removal revokes the machine's credential and its live peers. */

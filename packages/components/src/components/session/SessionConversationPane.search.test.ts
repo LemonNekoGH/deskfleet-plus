@@ -180,6 +180,153 @@ async function shortHistory() {
   return { view, pane, root, pageHistory, setHistoryAnchor }
 }
 
+function observeTranscriptRows() {
+  const measurements = new Map<Element, (height: number) => void>()
+  vi.stubGlobal("ResizeObserver", class {
+    callback: ResizeObserverCallback
+    constructor(callback: ResizeObserverCallback) { this.callback = callback }
+    observe(row: Element) {
+      if (!row.hasAttribute("data-conversation-row")) return
+      measurements.set(row, height => {
+        const size = [{ blockSize: height, inlineSize: 600 }]
+        this.callback([{ target: row, borderBoxSize: size, contentBoxSize: size,
+          devicePixelContentBoxSize: size, contentRect: new DOMRect(0, 0, 600, height) }], this)
+      })
+    }
+    unobserve(row: Element) { measurements.delete(row) }
+    disconnect() {}
+  })
+  cleanup.push(() => vi.unstubAllGlobals())
+  return (row: Element, height: number) => measurements.get(row)!(height)
+}
+
+test("a wheel prepend survives clamped scroll writes on the first and subsequent measurements", async () => {
+  const measure = observeTranscriptRows()
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(400)
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600)
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(80)
+  const { root, view, pageHistory } = await shortHistory()
+  const last = view.snapshot.inputs[0]!
+  last.acceptedSeq = "7"
+  view.events = [agentEvent(7, "input", last)]
+  view.historySeq = view.snapshotSeq = view.snapshot.session.lastEventSeq = "7"
+  await flushPromises()
+  const viewport = root.element
+  const list = root.get<HTMLElement>("ol").element
+  const rowTop = () => parseFloat(root.get<HTMLElement>(`[data-conversation-row="input-${last.id}"]`).element.style.top) - viewport.scrollTop
+  Object.defineProperty(viewport, "scrollHeight", { get: () => 355 + parseFloat(list.style.paddingTop) })
+  vi.spyOn(viewport, "scrollTo").mockImplementation((options?: number | ScrollToOptions, y?: number) => {
+    const top = typeof options === "number" ? y! : options?.top ?? 0
+    viewport.scrollTop = Math.max(0, Math.min(viewport.scrollHeight - viewport.clientHeight, top))
+  })
+  expect(viewport.scrollHeight - viewport.clientHeight).toBe(35)
+  viewport.scrollTop = 0
+  const before = rowTop()
+  pageHistory.mockImplementationOnce(async () => {
+    const inputs = Array.from({ length: 6 }, (_, i) => agentInput({ id: String(i + 1), acceptedSeq: String(i + 1), state: "delivered" }))
+    view.snapshot.inputs.unshift(...inputs)
+    view.events = [...inputs.map((input, i) => agentEvent(i + 1, "input", input)), ...view.events]
+    view.hasEarlier = false
+    return true
+  })
+  await root.trigger("wheel", { deltaY: -70 })
+  await flushPromises()
+  expect(viewport.scrollTop).toBeGreaterThan(35)
+  expect(rowTop()).toBe(before)
+  await root.trigger("scroll")
+
+  // A late resize above the reader exceeds the remaining 35px. The
+  // browser can only accept the full offset after the list grows.
+  const joined = viewport.scrollTop
+  const preceding = root.get('[data-conversation-row="input-6"]').element
+  measure(preceding, 780)
+  await vi.waitFor(() => expect(viewport.scrollTop).toBe(joined + 700))
+  expect(rowTop()).toBe(before)
+  await root.trigger("scroll")
+
+  // Continue into the preceding row while it is still settling. The
+  // retained input should move by exactly the reader's scroll distance.
+  viewport.scrollTop -= 80
+  await root.trigger("scroll")
+  measure(preceding, 80)
+  await vi.waitFor(() => expect(viewport.scrollTop).toBe(joined - 80))
+  expect(rowTop()).toBe(before + 80)
+})
+
+test.each([
+  "append", "remove plan", "trim first chunk", "collapsed tools", "only group visible",
+])("paging through one response keeps new text below the reader on %s", async change => {
+  let height = 680
+  const measure = observeTranscriptRows()
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(400)
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+    return this.hasAttribute("data-conversation-row") ? height : 400
+  })
+  vi.spyOn(HTMLElement.prototype, "scrollTo").mockImplementation(function (this: HTMLElement, options?: number | ScrollToOptions, y?: number) {
+    const top = typeof options === "number" ? y! : options?.top ?? 0
+    this.scrollTop = Math.max(0, Math.min(this.scrollHeight - this.clientHeight, top))
+  })
+  const { root, view, pageHistory, pane } = await shortHistory()
+  const chunk = (seq: number) => agentEvent(seq, "acp", { sessionId: "provider", update: {
+    sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Paragraph ${seq}\n\n` },
+  } })
+  const groupOnly = change === "only group visible"
+  const tools = change === "collapsed tools" || groupOnly
+  const removePlan = change === "remove plan" || tools
+  const trim = change === "trim first chunk"
+  view.events = trim ? [chunk(1), chunk(2)] : [chunk(2)]
+  if (removePlan) {
+    view.snapshot.session.lastEventSeq = view.historySeq = view.snapshotSeq = tools ? "6" : "4"
+    view.events.unshift(agentEvent(1, "acp", { sessionId: "provider", update: {
+      sessionUpdate: "plan_update", plan: { type: "markdown", planId: "a", content: "Plan" },
+    } }))
+  }
+  if (tools) {
+    for (const seq of [3, 4]) view.events.push(agentEvent(seq, "acp", { sessionId: "provider", update: {
+      sessionUpdate: "tool_call", toolCallId: String(seq), title: "Inspect", kind: "read", status: "completed",
+    } }))
+  }
+  await flushPromises()
+  const viewport = root.element
+  if (tools) expect(root.get("[data-activity-trigger]").attributes("aria-expanded")).toBe("false")
+  if (trim) expect(root.get("[data-conversation-row]").attributes("data-conversation-row")).toBe("response-message-1")
+  if (removePlan) {
+    expect(root.get("[data-conversation-row]").attributes("data-conversation-row")).toBe("response-plan-1")
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this === viewport) return new DOMRect(0, 0, 600, 400)
+      const visible = groupOnly ? this.hasAttribute("data-activity-group") : this.dataset.conversationEntry === "message-2"
+      if (!visible) return new DOMRect()
+      const planHeight = view.hasLater ? 64 : 0
+      if (groupOnly) return new DOMRect(0, planHeight + 480 - viewport.scrollTop, 600, 32)
+      return new DOMRect(0, planHeight - viewport.scrollTop, 600, height - planHeight)
+    })
+  }
+  Object.defineProperty(viewport, "scrollHeight", { get: () => height })
+  viewport.scrollTop = 280
+  await root.trigger("scroll")
+  await flushPromises()
+  pageHistory.mockClear().mockImplementationOnce(async (_, _target, _prepare, mayPublish) => {
+    if (mayPublish?.() === false) return false
+    height += 950
+    if (trim) view.events.shift()
+    if (removePlan) view.events.push(agentEvent(tools ? 5 : 3, "acp", { sessionId: "provider", update: {
+      sessionUpdate: "plan_removed", planId: "a",
+    } }))
+    view.events.push(chunk(Number(view.historySeq)))
+    view.hasLater = false
+    return true
+  })
+  await root.trigger("wheel", { deltaY: 120 })
+  await flushPromises()
+  measure(root.get("[data-conversation-row]").element, height)
+  await vi.waitFor(() => expect(root.get<HTMLElement>("ol").element.style.paddingTop).toBe("1630px"))
+  expect(pageHistory).toHaveBeenCalledExactlyOnceWith("30", "later", undefined, expect.any(Function))
+  expect(root.findAll("[data-conversation-row]")).toHaveLength(1)
+  expect(root.get("[data-conversation-row]").attributes("data-conversation-row")).toBe("response-message-2")
+  expect(viewport.scrollTop).toBe(removePlan ? 216 : 280)
+  expect(pane.find("[data-scroll-to-bottom]").exists()).toBe(true)
+})
+
 async function wheelToLastPage(height: number) {
   const reading = useConversationReadingStore().session("30")
   reading.scroll = { top: 0, bottom: false, anchor: { row: "input-40", seq: "2", offset: 0 } }
@@ -342,6 +489,49 @@ test("dragging a text selection on a short page does not replace the selected co
     expect(selection.toString()).toBe(text.data)
     expect(pageHistory).not.toHaveBeenCalled()
   } finally { selection.removeAllRanges() }
+})
+
+test.each(["extend", "evict", "split", "reverse"])("reading ahead checks the current viewport before publishing (%s)", async action => {
+  const { view, root, pageHistory } = await shortHistory()
+  const next = agentInput({ id: "41", acceptedSeq: "3", state: "delivered" })
+  view.snapshot.inputs.push(next)
+  view.events.push(agentEvent(3, "input", next))
+  view.hasLater = false
+  await flushPromises()
+  const viewport = root.element
+  Object.defineProperties(viewport, { clientHeight: { value: 600 }, scrollHeight: { value: 2600 } })
+  vi.spyOn(viewport, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 600, 600))
+  const rows = root.findAll("[data-conversation-row]")
+  vi.spyOn(rows[0]!.element, "getBoundingClientRect").mockReturnValue(new DOMRect(0, -100, 600, 500))
+  const last = vi.spyOn(rows[1]!.element, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 700, 600, 600))
+  const read = Promise.withResolvers<void>()
+  let published = false
+  pageHistory.mockImplementationOnce(async (_, _target, _prepare, mayPublish) => {
+    await read.promise
+    published = mayPublish!(action === "split" ? "replace" : { first: "1", last: "2" })
+    return published
+  })
+  for (const top of [1200, 700]) {
+    viewport.scrollTop = top
+    await root.trigger("scroll")
+  }
+  expect(pageHistory).not.toHaveBeenCalled()
+  viewport.scrollTop = 500
+  await root.trigger("scroll")
+  expect(pageHistory).toHaveBeenCalledExactlyOnceWith("30", "earlier", undefined, expect.any(Function))
+  if (action === "reverse") await root.trigger("wheel", { deltaY: 90 })
+  if (action === "evict") last.mockReturnValue(new DOMRect(0, 424, 600, 600))
+  read.resolve()
+  await flushPromises()
+  expect(published).toBe(action === "extend")
+  if (action === "evict" || action === "split") {
+    viewport.scrollTop = 150
+    await root.trigger("scroll")
+    expect(pageHistory).toHaveBeenCalledTimes(1)
+    viewport.scrollTop = 0
+    await root.trigger("scroll")
+    expect(pageHistory).toHaveBeenCalledTimes(2)
+  }
 })
 
 test.each([700, 680])("a prepend does not page back when the first scroll event reports %i px", async top => {

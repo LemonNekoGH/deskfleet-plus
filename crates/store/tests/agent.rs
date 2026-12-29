@@ -7,10 +7,14 @@ use serde_json::{Value, json};
 
 #[path = "agent/elicitations.rs"]
 mod elicitations;
+#[path = "agent/outbox.rs"]
+mod outbox;
 #[path = "agent/queries.rs"]
 mod queries;
 #[path = "agent/runtime.rs"]
 mod runtime;
+#[path = "support/sql_meter.rs"]
+mod sql_meter;
 #[path = "agent/unread.rs"]
 mod unread;
 #[path = "agent/usage.rs"]
