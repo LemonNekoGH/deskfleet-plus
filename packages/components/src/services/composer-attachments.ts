@@ -5,9 +5,9 @@ import type { GitChangeKind } from "@deskfleet/protocol/git"
 import type { SuperAttachmentInfo, SuperAttachmentRequest } from "@deskfleet/protocol/super-agent"
 import { truncateGeneratedTitle } from "@deskfleet/protocol/titles"
 import { filePathToUri, type FileEntry, type FilesApi, type FileTarget } from "@deskfleet/client/files"
-import { getActiveCommentsSdk } from "../core/container.ts"
 import { githubReferenceLabel } from "./github-composer-reference.ts"
-import { resolvePreviewContribution, type PreviewCommentWindow } from "./preview.ts"
+import { textContentToBlocks } from "./inline-comments.ts"
+import type { PreviewCommentWindow } from "./preview.ts"
 
 export const PASTED_TEXT_LINE_THRESHOLD = 25
 export const PASTED_TEXT_CHAR_THRESHOLD = 1500
@@ -94,6 +94,24 @@ export function cancelAttachmentUpload(id: string): void {
   uploadStates.delete(id)
 }
 
+function isDraftAttachmentUri(uri: string | undefined): boolean {
+  return Boolean(uri && /^file:/iu.test(uri) && /(?:^|\/)session-attachments\/\.drafts\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\//iu.test(uri))
+}
+
+export function invalidateDraftAttachmentUploads(attachments: readonly ComposerAttachment[]): boolean {
+  let invalidated = false
+  for (const item of attachments) {
+    if (item.kind !== "local_file") continue
+    if (!isDraftAttachmentUri(item.uploadedUri ?? uploadStates.get(item.id)?.uri)) continue
+    cancelAttachmentUpload(item.id)
+    item.uploadedUri = undefined
+    item.uploadedTargetKey = undefined
+    item.attachmentGrant = undefined
+    invalidated = true
+  }
+  return invalidated
+}
+
 async function startAttachmentUpload(
   item: Extract<ComposerAttachment, { kind: "local_file" }>,
   target: FileTarget,
@@ -106,6 +124,7 @@ async function startAttachmentUpload(
   if (item.uploadedTargetKey && item.uploadedTargetKey !== targetKey) {
     item.uploadedUri = undefined
     item.uploadedTargetKey = undefined
+    item.attachmentGrant = undefined
   }
   const controller = new AbortController()
   const state: AttachmentUploadState = reactive({
@@ -156,6 +175,7 @@ export function retryAttachmentUpload(params: {
   if (!params.target || !key || !params.filesApi?.uploadAttachment) return
   params.item.uploadedUri = undefined
   params.item.uploadedTargetKey = undefined
+  params.item.attachmentGrant = undefined
   void startAttachmentUpload(params.item, params.target, key, params.sessionId, params.filesApi)
 }
 
@@ -293,36 +313,12 @@ function attachmentToBlocks(item: Exclude<ComposerAttachment, { kind: "stored_wo
   }
   if (item.kind === "image") return [{ type: "image", mimeType: item.mimeType, data: item.data }]
   if (item.kind === "pasted_text") {
-    const resourceUri = item.uri ?? `deskfleet://pasted-text/${item.id}.txt`
-    if (item.comment) {
-      const normalizeContext = {
-        uri: resourceUri,
-        text: item.text,
-        label: item.label,
-        comment: item.comment,
-        previewImage: item.previewImage,
-      }
-      if (item.comment.origin?.kind === "plugin") {
-        const originContribution = getActiveCommentsSdk()?.resolveOrigin(item.comment.origin.originId)
-        if (originContribution?.normalizeToLlmContent) {
-          return originContribution.normalizeToLlmContent(normalizeContext)
-        }
-      }
-      const colonIndex = item.comment.targetKey.lastIndexOf(":")
-      const inferredPreviewId = item.comment.previewId
-        ?? (colonIndex >= 0 ? item.comment.targetKey.slice(colonIndex + 1) : undefined)
-      const contribution = resolvePreviewContribution(inferredPreviewId)
-      if (contribution?.comments) {
-        return contribution.comments.normalizeToLlmContent(normalizeContext)
-      }
-    }
-    const resource: AgentInput["content"][number] = {
-      type: "resource",
-      resource: { uri: resourceUri, mimeType: "text/plain", text: item.text },
-    }
-    return item.previewImage
-      ? [resource, { type: "image", mimeType: item.previewImage.mimeType, data: item.previewImage.data }]
-      : [resource]
+    return textContentToBlocks({
+      uri: item.uri ?? `deskfleet://pasted-text/${item.id}.txt`,
+      text: item.text,
+      label: item.label,
+      previewImage: item.previewImage,
+    }, item.comment)
   }
   if (item.kind === "machine_file") return [{ type: "resource_link", uri: item.uri, name: item.name, ...(item.size !== undefined ? { size: item.size } : {}) }]
   return [{
@@ -359,10 +355,31 @@ export function workspaceReusedAttachments(attachments: readonly ComposerAttachm
   return refs
 }
 
+const MAX_OPTIMISTIC_INLINE_IMAGE_BYTES = 8 * 1024 * 1024
+
+function localFileImageMime(item: Extract<ComposerAttachment, { kind: "local_file" }>): string | undefined {
+  const explicit = item.mimeType?.split(";")[0]?.trim().toLowerCase()
+  if (explicit) return explicit in IMAGE_EXTENSIONS ? explicit : undefined
+  const extension = item.name.match(/\.[a-z0-9]+$/iu)?.[0]?.toLowerCase()
+  if (!extension) return undefined
+  if (extension === ".jpeg") return "image/jpeg"
+  for (const [mime, ext] of Object.entries(IMAGE_EXTENSIONS)) {
+    if (ext === extension) return mime
+  }
+  return undefined
+}
+
 export function previewPromptContent(draft: string, attachments: readonly ComposerAttachment[]): AgentInput["content"] {
   const blocks: AgentInput["content"] = []
   for (const item of attachments) {
     if (item.kind === "stored_workspace") continue
+    if (item.kind === "local_file" && item.bytes.byteLength > 0 && item.bytes.byteLength <= MAX_OPTIMISTIC_INLINE_IMAGE_BYTES) {
+      const mimeType = localFileImageMime(item)
+      if (mimeType) {
+        blocks.push({ type: "image", mimeType, data: bytesToBase64(item.bytes) })
+        continue
+      }
+    }
     blocks.push(...attachmentToBlocks(item))
   }
   if (draft.trim()) blocks.push({ type: "text", text: draft })
@@ -381,7 +398,10 @@ export async function buildPromptContent(params: {
     if (item.kind === "stored_workspace") continue
     if (item.kind === "local_file" && !item.uploadedUri) {
       if (!params.filesApi?.uploadAttachment || !params.target) throw new Error("File transfer is unavailable for this machine.")
-      item.uploadedUri = (await params.filesApi.uploadAttachment({ target: params.target, sessionId: params.sessionId, name: item.name, data: item.bytes })).uri
+      const uploaded = await params.filesApi.uploadAttachment({ target: params.target, sessionId: params.sessionId, name: item.name, data: item.bytes })
+      item.uploadedUri = uploaded.uri
+      item.uploadedTargetKey = attachmentTargetKey(params.target)
+      item.attachmentGrant = uploaded.attachmentGrant
     }
     blocks.push(...attachmentToBlocks(item, item.kind === "local_file" ? item.uploadedUri : undefined))
   }

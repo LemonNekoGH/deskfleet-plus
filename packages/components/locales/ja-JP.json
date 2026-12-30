@@ -1179,6 +1179,7 @@
     "resizeSidebar": "サイドバーのサイズを変更",
     "back": "戻る",
     "forward": "進む",
+    "home": "元の画面に戻る",
     "hidePanel": "変更パネルを非表示",
     "windows": "ワークスペースウィンドウ",
     "closeWindow": "{title} を閉じる",
@@ -1435,8 +1436,10 @@
     "launchAtStartup": "ログイン時に起動",
     "launchAtStartupDescription": "ログイン時に DeskFleet を自動で起動します。",
     "launchAtStartupUnavailable": "Linux、macOS、Windows にインストールしたアプリで利用できます。",
-    "keepAwake": "スリープを防止",
-    "keepAwakeDescription": "DeskFleet の実行中は、トレイに格納されている間も、このコンピューターとディスプレイのスリープを防ぎます。",
+    "keepAwakeAgent": "Agent 作業のためスリープを防止",
+    "keepAwakeAgentDescription": "ディスプレイのスリープは許可しつつ、Agent・ターミナル・定期タスクのためにこのコンピューターとネットワークをオンラインに保ちます（macOS の AC 接続時のクラムシェル状態やトレイ格納中も有効）。",
+    "keepAwakeRemoteControl": "リモート操作のためスリープを防止",
+    "keepAwakeRemoteControlDescription": "リモートデスクトップの表示と操作のため、トレイに格納されている間もこのコンピューターとディスプレイのスリープを防ぎます。",
     "privacyScreen": "プライバシースクリーン",
     "privacyScreenDescription": "誰かがこのコンピューターのリモートデスクトップに接続している間、周囲の人に画面を見られないよう表示を隠します。",
     "linuxKeyring": "システムキーリングを使用",
@@ -1744,6 +1747,9 @@
     "connected": "接続済み",
     "disconnected": "接続が切れました。ターミナルはマシン上で引き続き実行されています。",
     "reconnect": "再接続",
+    "takenOver": "ターミナルは別のクライアントに移動されました",
+    "takenOverDescription": "このシェルを操作できる対話クライアントは一度に 1 つだけです。引き継ぐと制御をこちらに戻します。",
+    "takeOver": "ターミナルを引き継ぐ",
     "interrupted": "シェルが中断されました。シェルを終了するまでは保存済みの履歴を確認できます。",
     "ended": "プロセスが終了しました",
     "exited": "プロセスが終了しました ({code})",
@@ -1839,7 +1845,9 @@
     "start": "転送を開始",
     "invalidPort": "リモートポートとローカルポートは 1〜65535 の整数で指定してください。ローカルポートは空欄にもできます。",
     "copyFailed": "アドレスをコピーできませんでした。",
-    "unavailable": "このコンピューターではポート転送を利用できません。"
+    "unavailable": "このコンピューターではポート転送を利用できません。",
+    "ohosBackgroundSuspension": "外部ブラウザーへ切り替えると、HarmonyOS により DeskFleet がバックグラウンドで一時停止され、有効なポート転送が中断・切断される場合があります。長時間利用する場合は分割表示で前面に保つか、Web プレビューをご利用ください。",
+    "backgroundServiceTimeout": "バックグラウンドサービスの時間制限に達したため、ポート転送が停止しました。再接続するには転送を再度開始してください。"
   },
   "systemStatus": {
     "title": "システムの状態",
@@ -1898,6 +1906,7 @@
     "displayCount": "{count} 台のディスプレイ",
     "display": "ディスプレイ {id}",
     "openDisplay": "{machine} の{display}を開く",
+    "previewUnavailable": "プレビューは利用できません",
     "connecting": "プレビューに接続中…"
   },
   "desktop": {

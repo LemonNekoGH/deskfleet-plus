@@ -120,10 +120,6 @@ export function encoderFailure(message: string): Error & { reason: DesktopErrorR
   return Object.assign(new Error(message), { reason: "encoder" as const })
 }
 
-export function isEncoderFailure(error: unknown): error is Error & { reason: DesktopErrorReason } {
-  return typeof error === "object" && error !== null && (error as { reason?: unknown }).reason === "encoder"
-}
-
 function failureMessage(error: unknown): string {
   if (error instanceof AggregateError) return `${error.message}: ${error.errors.map(failureMessage).join("; ")}`
   return error instanceof Error ? error.message : String(error)
@@ -201,7 +197,7 @@ export interface ControlMethods {
   shutdown: { params: Record<string, never>; result: null }
   /** Emergency stop: close every active remote desktop peer and return the stopped count. */
   desktopDisconnect: { params: Record<string, never>; result: number }
-  capabilities: { params: Record<string, never>; result: DesktopCapabilities }
+  capabilities: { params: { preview?: boolean }; result: DesktopCapabilities }
 }
 
 /** Validated by the machine selected by the backend, independent of discovery framing. */

@@ -1,68 +1,34 @@
 import { serveSmokeMachine } from "./fixtures/smoke-machine.ts"
 import assert from "node:assert/strict"
-import { spawn, type ChildProcess } from "node:child_process"
 import { createHash } from "node:crypto"
 import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises"
-import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
-import { build } from "esbuild"
+import { buildSmokeFixture, createElectronSmoke, rendererDirectory } from "./fixtures/electron-smoke.ts"
 import { DaemonClient } from "@deskfleet/daemon/control-client"
 import { startDaemon } from "../../daemon/src/daemon.ts"
 import { daemonDiscoveryPath, readDaemonDiscovery } from "@deskfleet/daemon/control-discovery"
 import type { LocalAgentSmokeContext, LocalAgentSmokeResult } from "./fixtures/local-agent-main.ts"
 
 const directory = await realpath(await mkdtemp(join(tmpdir(), "deskfleet-agent-smoke-")))
-const executable = createRequire(import.meta.url)("electron") as string
+const smoke = createElectronSmoke<LocalAgentSmokeResult>("local-agent", directory, 60_000, { clearRunAsNode: true })
 const appPath = resolve(import.meta.dirname, "..")
-const profileDirectory = join(directory, "profile")
+const { profileDirectory } = smoke
 const daemonDirectory = join(profileDirectory, "daemon")
 const checkoutPath = join(directory, "checkout")
 const codexFixture = join(import.meta.dirname, "fixtures", "local-agent-codex.ts")
 const customCodex = join(checkoutPath, process.platform === "win32" ? "custom-codex.cmd" : "custom-codex")
-const rendererDirectory = join(appPath, "out/renderer")
 const preloadPath = join(directory, "local-preload.cjs")
 const mainEntry = join(appPath, "out/main/index.js")
 let external: Awaited<ReturnType<typeof startDaemon>> | undefined
-let electron: ChildProcess | undefined
-let exited: Promise<void> | undefined
-let diagnostics = ""
-
-async function stopClient(): Promise<void> {
-  if (!electron || electron.exitCode !== null || electron.signalCode !== null) return
-  if (electron.connected) electron.send({ close: true })
-  const timer = setTimeout(() => electron!.kill("SIGKILL"), 3_000)
-  await exited
-  clearTimeout(timer)
-}
 
 async function launchClient(phase: LocalAgentSmokeContext["phase"], previous?: LocalAgentSmokeResult): Promise<LocalAgentSmokeResult> {
   const context: LocalAgentSmokeContext = { phase, rendererDirectory, preloadPath, mainEntry, profileDirectory, daemonDirectory, checkoutPath, customCodex, ...previous }
-  const env: NodeJS.ProcessEnv = { ...process.env }
-  delete env.ELECTRON_RUN_AS_NODE
-  electron = spawn(executable, [join(directory, "main.mjs"), `--user-data-dir=${profileDirectory}`, `--local-agent-smoke-context=${JSON.stringify(context)}`], {
-    cwd: resolve(import.meta.dirname, "../../.."), env, stdio: ["ignore", "ignore", "pipe", "ipc"],
+  return smoke.run(context, {
+    label: `local Agent ${phase}`, errorPrefix: `Electron local Agent ${phase} phase failed: `,
+    attach: child => external && serveSmokeMachine(child, external),
   })
-  const client = electron
-  const closeMachine = external && serveSmokeMachine(electron, external)
-  exited = new Promise(resolveExit => { client.once("exit", () => resolveExit()); client.once("error", () => resolveExit()) })
-  client.stderr?.setEncoding("utf8").on("data", (data: string) => { diagnostics += data })
-  try {
-    return await new Promise<LocalAgentSmokeResult>((resolveResult, rejectResult) => {
-      const timer = setTimeout(() => rejectResult(new Error(`Electron local Agent ${phase} smoke timed out`)), 60_000)
-      const fail = (error: unknown) => { clearTimeout(timer); rejectResult(error) }
-      client.once("error", fail)
-      client.once("exit", code => fail(new Error(`Electron exited early (${code})`)))
-      client.on("message", (message: { result?: LocalAgentSmokeResult; error?: string }) => {
-        if (message.error) fail(new Error(`Electron local Agent ${phase} phase failed: ${message.error}`))
-        if (message.result) { clearTimeout(timer); resolveResult(message.result) }
-      })
-    })
-  } finally {
-    await stopClient()
-    await closeMachine?.()
-  }
 }
 
 async function discoveryExists(): Promise<boolean> {
@@ -92,7 +58,7 @@ async function shutdownDaemon(): Promise<void> {
 }
 
 try {
-  await build({ entryPoints: [join(import.meta.dirname, "fixtures/local-preload.ts")], outfile: preloadPath, bundle: true, platform: "node", format: "cjs", external: ["electron"], target: "node24" })
+  await buildSmokeFixture("local-preload.ts", preloadPath)
   await Promise.all([stat(join(rendererDirectory, "index.html")), stat(preloadPath), stat(mainEntry)])
   await Promise.all([mkdir(checkoutPath), mkdir(profileDirectory)])
   if (process.platform === "win32") {
@@ -102,8 +68,7 @@ try {
     await chmod(customCodex, 0o755)
   }
   await Promise.all([
-    build({
-      entryPoints: [join(import.meta.dirname, "fixtures/local-agent-main.ts")], outfile: join(directory, "main.mjs"), bundle: true, platform: "node", format: "esm", external: ["electron"], target: "node24",
+    buildSmokeFixture("local-agent-main.ts", smoke.mainPath, {
       // Match the shipped bundle's support for CommonJS dependencies in the hosted daemon.
       banner: { js: "import { createRequire as createNodeRequire } from 'node:module'; const require = createNodeRequire(import.meta.url);" },
     }),
@@ -114,14 +79,15 @@ try {
   const created = await launchClient("start")
   assert.ok(created.workspaceId && created.terminalId && created.stoppedTerminalId && created.providerId)
   assert.equal(created.survivedWindowClose, true, "The hosted daemon must outlive the app's windows")
-  assert.equal(JSON.parse(await readFile(join(profileDirectory, "keep-awake.json"), "utf8")).enabled, true)
+  assert.deepEqual(JSON.parse(await readFile(join(profileDirectory, "preferences.json"), "utf8")).keepAwake, { agent: true, remoteControl: true })
   assert.equal(await discoveryExists(), false, "Quitting the app must stop the daemon it hosts")
   const restarted = await launchClient("restart", created)
   assert.equal(restarted.providerId, created.providerId, "Provider identity must survive an app restart")
   assert.notEqual(restarted.daemonIdentity, created.daemonIdentity, "A relaunched app must host a new daemon")
   assert.equal(await discoveryExists(), false, "Turning off must remove daemon discovery")
-  assert.equal(JSON.parse(await readFile(join(profileDirectory, "settings.json"), "utf8")).localAgentEnabled, false)
-  assert.equal(JSON.parse(await readFile(join(profileDirectory, "keep-awake.json"), "utf8")).enabled, false)
+  const savedPreferences = JSON.parse(await readFile(join(profileDirectory, "preferences.json"), "utf8"))
+  assert.equal(savedPreferences.localAgent.enabled, false)
+  assert.deepEqual(savedPreferences.keepAwake, { agent: false, remoteControl: false })
   await launchClient("disabled")
   assert.equal(await discoveryExists(), false, "Persisted disabled preference must prevent daemon startup")
   // A separately started daemon explicitly using this profile is reused and outlives the app.
@@ -133,12 +99,11 @@ try {
   } finally { await external.close() }
   console.log("Production Electron local Agent: provider creation/editing/removal, a failed provider test, icon selection and restart persistence, startup permission denial, Settings off/on, Keep Awake persistence and window-independent lifetime, catalog refresh, terminal interruption, window-independent and app-bound lifetime, same-profile daemon reuse, and disabled startup passed")
 } catch (error) {
-  if (diagnostics) console.error(diagnostics)
+  smoke.printDiagnostics()
   const log = await readFile(join(daemonDirectory, "daemon.log"), "utf8").catch(() => "")
   if (log) console.error(log)
   throw error
 } finally {
-  await stopClient()
   try { await shutdownDaemon() }
   finally { await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) }
 }

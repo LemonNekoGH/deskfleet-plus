@@ -1,58 +1,32 @@
 <script setup lang="ts">
-import UiButton from "../common/UiButton.vue"
-import UiSwitch from "../common/UiSwitch.vue"
-import { usePlatformClient } from "../../composables/usePlatformClient.ts"
-
-import { computed, onMounted, ref } from "vue"
 import { useI18n } from "vue-i18n"
-import type { KeepAwakeState } from "@deskfleet/client/settings"
-import SettingsRow from "./SettingsRow.vue"
-
-const platformClient = usePlatformClient()
+import { usePlatformClient } from "../../composables/usePlatformClient.ts"
+import SettingsSwitchRow from "./SettingsSwitchRow.vue"
+import { useDesktopSetting } from "./useDesktopSetting.ts"
 
 const { t } = useI18n()
-const state = ref<KeepAwakeState | null>(null)
-const loading = ref(true)
-const saving = ref(false)
-const requestError = ref<string | null>(null)
-const busy = computed(() => loading.value || saving.value)
-
-async function load() {
-  loading.value = true
-  requestError.value = null
-  try {
-    state.value = await platformClient.settings.getKeepAwake()
-  } catch (error) {
-    requestError.value = error instanceof Error ? error.message : String(error)
-  } finally { loading.value = false }
-}
-
-async function setEnabled(enabled: boolean) {
-  saving.value = true
-  requestError.value = null
-  try {
-    state.value = await platformClient.settings.setKeepAwake(enabled)
-  } catch (error) {
-    requestError.value = error instanceof Error ? error.message : String(error)
-  } finally { saving.value = false }
-}
-
-onMounted(load)
+const { settings } = usePlatformClient()
+const { state, disabled, status, retry, requestError, save } = useDesktopSetting(() => settings.getKeepAwake())
 </script>
 
 <template>
-  <SettingsRow :label="t('settings.keepAwake')" label-id="keep-awake-label" description-id="keep-awake-description">
-    <template #description>{{ t("settings.keepAwakeDescription") }}</template>
-    <span v-if="busy" role="status" class="text-[13px] text-ui-text-muted">{{ loading ? t("settings.loading") : t("catalog.saving") }}</span>
-    <UiButton v-if="!state && requestError" type="button" :disabled="busy" @click="load">{{ t("settings.retryLoad") }}</UiButton>
-    <UiSwitch
-      aria-labelledby="keep-awake-label"
-      aria-describedby="keep-awake-description"
-      :model-value="state?.enabled ?? false"
-      :disabled="busy || !state"
-      class="ml-2 disabled:cursor-default"
-      @update:model-value="setEnabled"
-     />
-  </SettingsRow>
+  <SettingsSwitchRow
+    id="keep-awake-agent"
+    :label="t('settings.keepAwakeAgent')"
+    :description="t('settings.keepAwakeAgentDescription')"
+    :model-value="state?.agent ?? false"
+    :disabled
+    :status
+    :retry
+    @update:model-value="agent => save(() => settings.setKeepAwake({ agent }))"
+  />
+  <SettingsSwitchRow
+    id="keep-awake-remote-control"
+    :label="t('settings.keepAwakeRemoteControl')"
+    :description="t('settings.keepAwakeRemoteControlDescription')"
+    :model-value="state?.remoteControl ?? false"
+    :disabled
+    @update:model-value="remoteControl => save(() => settings.setKeepAwake({ remoteControl }))"
+  />
   <p v-if="requestError" role="alert" class="m-0 -mt-1 break-words px-4 pb-3 text-[13px] text-ui-danger">{{ requestError }}</p>
 </template>

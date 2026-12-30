@@ -13,9 +13,11 @@ import { SessionDefaultsStore } from "../agent/session-defaults.ts"
 import { AgentSessions } from "../agent/sessions.ts"
 import { CentralClient } from "../central/client.ts"
 import type { ControlPeers } from "../control/server.ts"
+import type { PreviewPermissions } from "../desktop/preview.ts"
 import { DaemonCatalog } from "../machine/catalog.ts"
 import { readDefaultShell, readRemoteAgentSettings } from "../machine/host-settings.ts"
 import { MachineOperations } from "../machine/operations.ts"
+import { RegistrationCleanupError } from "../machine/registration-startup.ts"
 import { dispatchMcp } from "../mcp/dispatch.ts"
 import { RemoteMcp } from "../mcp/remote.ts"
 import { SessionResultDelivery } from "../mcp/results.ts"
@@ -35,18 +37,19 @@ import { SuperAgentService, type SuperUserState } from "../super-agent/service.t
 import { LocalSuperStore } from "../super-agent/store.ts"
 import { createCoordinatorTriageModel } from "../super-agent/triage.ts"
 import { superWorkspaces } from "../super-agent/workspaces.ts"
-import { TerminalSessions } from "../terminals/terminals.ts"
+import { TerminalSessions, type TerminalFactory } from "../terminals/terminals.ts"
 import { WorktreeCleanup } from "../worktrees/cleanup.ts"
 
 export interface MachineOptions {
   peers: ControlPeers
-  capabilities: () => Promise<DesktopCapabilities>
+  capabilities: (preview?: boolean) => Promise<DesktopCapabilities>
+  desktopPermissions?: PreviewPermissions
   agentProvider?: AgentProvider
   superRoute?: typeof routeSuperMessage
   agentQuotas?: AgentQuotaAuthority
   auvPath?: string
   workspaceDirectory?: string
-  terminals?: TerminalSessions
+  terminalFactory?: TerminalFactory
   openCatalog?: Parameters<DaemonCatalog["init"]>[0]
   peerUpdates?: (current: ProviderUpdates) => Iterable<ProviderUpdates>
   centralTransport?: CentralTransport
@@ -194,8 +197,9 @@ export function createMachineContainer(
   const terminals = provide(runtimeContainer, "machine:terminals", {
     dependsOn: { dir, catalog },
     async build({ dependsOn, on, effect }) {
-      const value = remember("machine:terminals", options.terminals ?? new TerminalSessions({
+      const value = remember("machine:terminals", new TerminalSessions({
         directory: join(dependsOn.dir, "terminals"),
+        factory: options.terminalFactory,
         defaultShell: () => readDefaultShell(hostDirectory),
       }))
       effect(() => dependsOn.catalog.onSessionRelease(worktreeId => value.hangupOwned(worktreeId)))
@@ -421,6 +425,7 @@ export function createMachineContainer(
         {
           onDesktopControllersChanged: options.onDesktopControllersChanged,
           onDesktopViewersChanged: () => options.desktopViewersChanged?.(),
+          desktopPermissions: options.desktopPermissions,
         },
       ))
       dependsOn.centralFinalizer.attach(value)
@@ -529,7 +534,7 @@ export function createMachineContainer(
         await start(runtimeContainer)
       } catch (error) {
         try { await closeAll() }
-        catch (cleanupError) { throw new AggregateError([error, cleanupError], "Machine startup and cleanup failed", { cause: error }) }
+        catch (cleanupError) { throw new RegistrationCleanupError([error, cleanupError], "Machine startup and cleanup failed", { cause: error }) }
         throw error
       }
     },

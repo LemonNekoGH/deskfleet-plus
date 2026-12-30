@@ -17,6 +17,7 @@ import { useLocalDaemonSettings } from "../composables/useLocalDaemonSettings.ts
 import { useOptionalMachineClient, usePlatformClient } from "../composables/usePlatformClient.ts"
 import { useNavigationMotion } from "../composables/useNavigationMotion.ts"
 import { useAppearanceStore } from "../stores/appearance.ts"
+import { useLayoutStore } from "../stores/layout.ts"
 import { useProvidersStore } from "../stores/providers.ts"
 
 const { t } = useI18n()
@@ -27,6 +28,7 @@ const client = usePlatformClient()
 const hasLocalDaemonSettings = useLocalDaemonSettings()
 const devicePermissions = useOptionalPluginService(devicePermissionsApiKey)
 const appearance = useAppearanceStore()
+const layout = useLayoutStore()
 const providers = useOptionalMachineClient() ? useProvidersStore() : undefined
 const motion = useNavigationMotion()
 const compact = useMediaQuery(COMPACT_SETTINGS_QUERY)
@@ -66,6 +68,7 @@ watch([compact, () => route.name], ([isCompact, name]) => {
 function leave(): void {
   const state = window.history.state as { back?: string | null } | null
   if (state?.back != null) router.back()
+  else if (layout.chromelessRouteDiverged) layout.returnToScopedRoute()
   else void router.push("/")
 }
 </script>

@@ -74,6 +74,7 @@ let package = Package(
                 .linkedFramework("Network"),
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("ReplayKit"),
+                .linkedFramework("SafariServices"),
                 .linkedFramework("Security"),
                 .linkedFramework("Speech"),
                 .linkedFramework("SystemConfiguration"),

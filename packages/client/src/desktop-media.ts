@@ -2,7 +2,6 @@ import type {
   AndroidEmulatorAction,
   AndroidEmulatorSummary,
   DesktopCapabilities,
-  DesktopErrorReason,
   DesktopEvent,
   DesktopOffer,
   DesktopStart,
@@ -48,7 +47,9 @@ export interface DesktopMediaApi {
   /** The grant's structured reason, consulted only after a transport failure. */
   connectionFailureReason?(sessionId: string): RelayDeniedReason | null | undefined
   target(options?: { background?: boolean }): Promise<LocalDesktopTarget>
-  capabilities(): Promise<DesktopCapabilities>
+  capabilities(options?: { preview?: boolean }): Promise<DesktopCapabilities>
+  /** Subscribe to one display on the shared machine transport. Returns the subscription cleanup. */
+  preview?(displayId: number, onFrame: (jpeg: Uint8Array) => void, onError: (error: Error) => void): () => void
   androidEmulators?(): Promise<AndroidEmulatorSummary[]>
   startAndroidEmulator?(id: string): Promise<AndroidEmulatorSummary>
   stopAndroidEmulator?(id: string): Promise<void>
@@ -61,8 +62,3 @@ export interface DesktopMediaApi {
   close(sessionId: string): Promise<void>
   onEvent(listener: (event: DesktopEvent) => void): () => void
 }
-
-export type DesktopMediaResult<T> = { ok: true; value: T } | { ok: false; error: string; reason?: DesktopErrorReason }
-
-export const DESKTOP_MEDIA_CHANNEL = "deskfleet:desktop-media"
-export const DESKTOP_MEDIA_EVENT = "deskfleet:desktop-event"

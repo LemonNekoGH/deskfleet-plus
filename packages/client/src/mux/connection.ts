@@ -1,3 +1,4 @@
+import { Deferred } from "../core/deferred.ts"
 import {
   MUX_CONNECTION_QUEUE_BYTES, MUX_FRAME_BYTES, MUX_HEADER_BYTES, MUX_MAX_STREAMS,
   MUX_MESSAGE_BYTES, MUX_STREAM_QUEUE_BYTES, MUX_WINDOW_BYTES,
@@ -63,7 +64,8 @@ const CLOSED = "Mux stream is closed"
 export class MuxStream {
   readonly id: number
   readonly purpose: MuxPurpose
-  readonly ready: Promise<void>
+  readonly #opening = new Deferred()
+  readonly ready = this.#opening.promise
   onClose: ((error?: Error) => void) | undefined
   /** Called on decreases; adapters can apply their own low-water threshold. */
   onBufferedAmountLow: (() => void) | undefined
@@ -72,12 +74,9 @@ export class MuxStream {
   #state: "connecting" | "open" | "closed" = "connecting"
   #error: Error | undefined
   #buffered = 0
-  #resolve!: () => void
-  #reject!: (error: Error) => void
 
   constructor(connection: MuxConnection, id: number, purpose: MuxPurpose) {
     this.#connection = connection; this.id = id; this.purpose = purpose
-    this.ready = new Promise((resolve, reject) => { this.#resolve = resolve; this.#reject = reject })
     // A view can close before its asynchronous transport adapter observes ready.
     void this.ready.catch(() => {})
   }
@@ -91,7 +90,7 @@ export class MuxStream {
 
   /** @internal */ opened(): void {
     if (this.#state !== "connecting") return
-    this.#state = "open"; this.#resolve(); this.#connection.deliver(this.id)
+    this.#state = "open"; this.#opening.resolve(); this.#connection.deliver(this.id)
   }
   /** @internal */ buffered(delta: number): void {
     this.#buffered += delta
@@ -99,7 +98,7 @@ export class MuxStream {
   }
   /** @internal */ closed(error?: Error): void {
     if (this.#state === "closed") return
-    this.#state = "closed"; this.#error = error; this.#buffered = 0; this.#reject(error ?? new Error(CLOSED))
+    this.#state = "closed"; this.#error = error; this.#buffered = 0; this.#opening.reject(error ?? new Error(CLOSED))
     this.#receiver = undefined
     try { this.onClose?.(error) } catch { /* A consumer's cleanup cannot retain sibling streams. */ }
     finally { this.onClose = undefined; this.onBufferedAmountLow = undefined }
@@ -108,6 +107,10 @@ export class MuxStream {
 
 /** Four physical lanes, bounded logical streams, and consumption-based receive credit. */
 export class MuxConnection {
+  /** Observe remote closes before stream callbacks can request a replacement. */
+  onRemoteClose?: (purpose: MuxPurpose, error?: string) => void
+  /** Last logical stream retired while the physical peer is still open. */
+  onIdle?: (lastPurpose: MuxPurpose) => void
   readonly #options: MuxConnectionOptions
   readonly #streams = new Map<number, StreamState>()
   readonly #pumping = new Set<MuxDataLane>()
@@ -185,7 +188,12 @@ export class MuxConnection {
       if (this.#retired(value.id)) return
       throw new Error("Unknown Mux stream")
     }
-    if (value.type === "close") { this.#finish(state, value.error ? new Error(value.error) : undefined); this.#kickAll(); return }
+    if (value.type === "close") {
+      this.onRemoteClose?.(state.stream.purpose, value.error)
+      this.#finish(state, value.error ? new Error(value.error) : undefined)
+      this.#kickAll()
+      return
+    }
     if (value.type === "opened") {
       if (!state.local || state.stream.state !== "connecting") throw new Error("Unexpected Mux opened response")
       const negotiated = Math.min(state.receiveWindow, value.window ?? MUX_WINDOW_BYTES)
@@ -399,6 +407,7 @@ export class MuxConnection {
     for (const job of state.outgoing) job.reject(error ?? new Error(CLOSED))
     state.outgoing = []; state.incoming.clear()
     state.stream.closed(error)
+    if (!this.#closed && !this.#streams.size) this.onIdle?.(state.stream.purpose)
   }
 
   close(error?: Error): void {

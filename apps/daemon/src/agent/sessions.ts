@@ -81,6 +81,7 @@ export class AgentSessions {
   readonly #catalog: DaemonCatalog
   readonly #providersMeta: () => SessionDefaultsProviderInfo[]
   readonly #sessionDefaults?: AgentSessionDefaultsHost
+  readonly #credentialDisconnectGraceMs?: number
   readonly #mcp?: AgentMcp
   readonly #terminals?: TerminalSessions
   readonly #quotas: AgentQuotaAuthority
@@ -103,7 +104,7 @@ export class AgentSessions {
   readonly #isClosed = () => this.#closed
   #closed = false
 
-  constructor(catalog: DaemonCatalog, native: AgentPersistence, provider: AgentProvider = codexProvider, providers?: AgentProviders, mcp?: AgentMcp, terminals?: TerminalSessions, quotas: AgentQuotaAuthority = unavailableAgentQuotas, sessionDefaults?: AgentSessionDefaultsHost) {
+  constructor(catalog: DaemonCatalog, native: AgentPersistence, provider: AgentProvider = codexProvider, providers?: AgentProviders, mcp?: AgentMcp, terminals?: TerminalSessions, quotas: AgentQuotaAuthority = unavailableAgentQuotas, sessionDefaults?: AgentSessionDefaultsHost, credentialDisconnectGraceMs?: number) {
     this.#catalog = catalog
     this.journal = new AgentJournal(native)
     this.#references = new ComposerReferences(catalog, this.journal)
@@ -111,6 +112,7 @@ export class AgentSessions {
     this.#terminals = terminals
     this.#quotas = quotas
     this.#sessionDefaults = sessionDefaults
+    this.#credentialDisconnectGraceMs = credentialDisconnectGraceMs
     this.#admissions = new SessionAdmissions(this.journal, quotas)
     const resolveProvider: ResolveAgentProvider = providers ? (id, signal) => providers.resolve(id, signal) : async id => {
       if (id !== "codex") throw new Error("Agent provider is unavailable")
@@ -369,15 +371,24 @@ export class AgentSessions {
   }
 
   async requireActive(sessionId: string): Promise<AgentSnapshot> {
-    const snapshot = await this.journal.read(sessionId)
-    requireActiveSession(snapshot.session)
-    return snapshot
+    const session = await this.journal.session(sessionId)
+    requireActiveSession(session)
+    if (!session.superAgent) {
+      return { session, runs: [], inputs: [], turns: [], permissions: [], elicitations: [] }
+    }
+    const state = await this.journal.runtime(sessionId)
+    requireActiveSession(state.session)
+    const activeTurn = state.turns.findLast(turn => turn.state === "running" || turn.state === "starting")
+    if (!activeTurn || state.inputs.some(input => input.id === activeTurn.initialInputId)) return state
+    const active = await this.journal.runtime(sessionId, { inputId: activeTurn.initialInputId, includeSteering: true })
+    requireActiveSession(active.session)
+    return active
   }
 
   /** Serialize resource admission with archive, without holding a database transaction. */
   withActiveSession<T>(sessionId: string, action: () => Promise<T>): Promise<T> {
     return this.journal.serial(sessionId, async () => {
-      await this.requireActive(sessionId)
+      requireActiveSession(await this.journal.session(sessionId))
       if (this.#closed) throw new Error("Agent service is stopping")
       return action()
     })
@@ -729,8 +740,9 @@ export class AgentSessions {
     }
     if (existing.status === "completed") {
       if (!isSnapshotReference(existing.result)) return existing.result
-      return returnsSessionUpdate(method)
-        ? { session: await this.journal.session(existing.result.sessionId) }
+      if (returnsSessionUpdate(method)) return { session: await this.journal.session(existing.result.sessionId) }
+      return method === "_deskfleet/session/yolo"
+        ? this.journal.viewerSnapshot(existing.result.sessionId)
         : this.journal.read(existing.result.sessionId)
     }
     if (existing.sessionId && (method === "_deskfleet/session/create"
@@ -752,7 +764,7 @@ export class AgentSessions {
       runtime = new AgentRuntime(this.journal, this.#catalog, this.#discovery, sessionId, this.#mcp, this.#terminals, this.#quotas, {
         attached: id => this.#presence.attached(id),
         onChange: listener => this.#presence.onAttachmentChange(listener),
-      })
+      }, this.#credentialDisconnectGraceMs)
       this.#runtimes.set(sessionId, runtime)
     }
     return runtime

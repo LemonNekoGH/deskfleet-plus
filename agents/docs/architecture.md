@@ -161,8 +161,14 @@ The server retains that existing deadline so older clients with a 65-second
 HTTP budget and API instances in a rolling deployment share the same limit.
 Operations with explicit shorter deadlines keep them. Retry eligibility does not
 change these timeout budgets. Admission writes opt into retries using their
-stable operation IDs and generations; generic RPC, MCP tools,
-authentication, checkout, and peer mutations are not automatically replayed.
+stable operation IDs and generations. A structured `503 machine_offline`
+during Session creation or local Agent grant setup permits one more attempt
+after one second within the original deadline. Each attempt checks the same
+admission immediately before dispatch. Creation reuses the exact operation ID
+and parameters. Failed local setup has issued no claim to the client, so the
+server authorizes a fresh grant. Ambiguous network failures and timeouts do
+not trigger either retry. Other RPCs, MCP tools, authentication, checkout and
+peer mutations keep their single attempt.
 Catalog/history synchronization retains its own durable retry mechanism.
 Caller cancellation and daemon shutdown stop active requests and backoff waits.
 
@@ -765,6 +771,16 @@ another backend belongs to a separate identity namespace. Resource APIs resolve
 Removing one Team's registration or switching the client's selected Team leaves
 other registrations running.
 
+At startup the host retains the full saved directory index separately from
+active registrations. A catalog that fails to open after successful cleanup
+remains indexed and appears in `failedRegistrations` by backend and Team.
+Healthy registrations stay available. Preparing the failed Team retries its
+original directory. Desktop reuses an already configured registration after
+recovery. The host can supply a terminal factory. Every runtime owns a fresh
+terminal registry backed by its registration's history directory, including
+after a retry or runtime restart. A shared identity conflict, failed startup
+cleanup or failure of every saved registration aborts startup.
+
 This boundary isolates DeskFleet APIs, resource records, and history. All
 registrations still execute as the same OS user and can use the same source
 paths, installed tools, CLI credentials, and desktop. It does not provide an OS
@@ -1085,8 +1101,9 @@ Worktree; terminal transcripts stay solely on the daemon.
 ## Daemon and session lifecycle
 
 Settings → Appearance belongs to the client viewing the team. Language, color
-theme, interface font, terminal font, and terminal palette are saved in the desktop profile's
-`appearance.json`, or in browser-local storage for Web. They do not modify the
+theme, interface font, terminal font, and terminal palette are saved under
+`appearance` in the desktop profile's `preferences.json` (migrating legacy
+`appearance.json`), or in browser-local storage for Web. They do not modify the
 selected machine or synchronize through the backend. Changes apply to existing
 client windows, including native desktop chrome and menus; new windows load the
 saved preferences before mounting their UI. Font fields accept CSS `font-family`
@@ -1174,8 +1191,9 @@ AUV's installed desktop identity. macOS and Windows need no separate AUV step;
 their AUV backends use the executable's existing TCC and Windows input grants.
 Linux has no Full Disk Access or macOS System Settings instructions.
 
-The host saves the current step and a `machine-control` flow marker in
-`onboarding.json` under its user-data directory and resumes it after restart.
+The host saves the current step and a `machine-control` flow marker under
+`onboarding` in `preferences.json` under its user-data directory (migrating
+legacy `onboarding.json`) and resumes it after restart.
 Unfinished files from the earlier permission-first flow return to sign-in and
 the machine-control choice before daemon startup. Migration retains their next
 permission, or remembers that an old account step already finished its applicable
@@ -1277,9 +1295,9 @@ the page only reads updater state; checking never authorizes installation.
 Preferences enables automatic background downloads by default. When enabled,
 Preferences also shows **Pause on metered networks** and, on desktop, **Install
 updates on quit**. Both sub-preferences default to on and keep their values when
-automatic downloads are disabled. The main process saves these preferences in
-`updates.json`. Existing files without one of the sub-preferences use the
-default.
+automatic downloads are disabled. The main process saves these preferences under `updates` in `preferences.json`
+(migrating legacy `updates.json`). Existing files without one of the
+sub-preferences use the default.
 
 Before an automatic download, the native library reads the current OS network
 cost: NetworkManager's primary connection on Linux, Windows connection cost,
@@ -1584,6 +1602,7 @@ created on demand.
 | File browsing, transfer, and Agent file references | Authorized files stream on the shared Mux peer, or a legacy files WebRTC DataChannel |
 | Client and machine-hosted Agent loopback TCP forwarding | Independently authorized ports WebRTC DataChannel; byte transport stays in Rust |
 | Desktop video/audio | WebRTC media tracks |
+| Desktop thumbnails | Read-only JPEG streams on the shared Machine Mux bulk channel |
 | Desktop input | WebRTC DataChannel |
 | Local discovery, host setup, and enrollment | Authenticated IPC; discovery credentials do not authorize Team resources |
 
@@ -1611,7 +1630,11 @@ PeerConnection or RTC statistics APIs.
 
 The local channel carries Agent requests and live events, Git reads and
 invalidations, and terminal attachment, input, output, resize, and replay without
-creating a PeerConnection, negotiating SDP/ICE, or allocating TURN. Payloads cross
+creating a PeerConnection, negotiating SDP/ICE, or allocating TURN. The Session
+store also uses its connected local Agent channel for Session configuration,
+provider usage and command receipts. These reads use management RPC when the
+store has no connected local Agent channel. Session creation always requires
+the authorized management API. Payloads on the local channel cross
 the narrow Electron preload bridge to a main-process adapter, then an
 authenticated Unix-domain socket or Windows named pipe to the daemon. The
 Electron-hosted daemon remains in the main process; no extra daemon process is
@@ -1649,7 +1672,7 @@ cover both transports.
 ### Remote WebRTC transport
 
 For clients, API servers, and daemons supporting `fixed4-v1`, Agent/Git,
-terminals, and files share one PeerConnection per authenticated backend login,
+terminals, files, and supported desktop previews share one PeerConnection per authenticated backend login,
 Team, and Machine. Four reliable, ordered DataChannels are negotiated once:
 
 | Lane | Responsibility |
@@ -1657,7 +1680,7 @@ Team, and Machine. Four reliable, ordered DataChannels are negotiated once:
 | Control | Logical stream open/close and consumption credits |
 | Terminal | Terminal requests, readiness, and live output |
 | Agent | ACP requests, replies, and Session notifications |
-| Bulk | File frames and terminal history replay |
+| Bulk | File frames, terminal history replay, and JPEG thumbnails |
 
 The [Mux engine](../../packages/client/src/mux/connection.ts) supplies independent
 logical streams with bounded queues, receive credits (128 KiB for Agent and
@@ -1688,6 +1711,11 @@ Closing a logical stream releases its handler without stopping a shell or Agent
 process, or closing sibling streams. Peer failure, grant expiry, revocation, and
 account changes release all streams. Business requests are never automatically
 replayed after a transport failure.
+
+When the host stops a desktop preview, the registry retires that Mux grant
+from reuse. The next request negotiates a fresh grant. Existing streams on
+the old peer stay connected until they close. While grants for the same
+Machine overlap, each counts toward the preview limit.
 
 Daemon capability `mux` and the API-derived `muxServer` marker must both name
 `fixed4-v1`. Missing or incompatible capabilities select the existing separate
@@ -1836,6 +1864,15 @@ context require explicit expansion. Each review starts a Web Worker on demand
 to prepare diff rows and syntax highlighting, and terminates it on disposal.
 After an invalidation, identical diff responses keep their rendered cards.
 
+Inline comment drafts use the owning server, user, Team and Machine as their
+storage scope. Session numbers are local to that scope. Local-only desktop
+keeps the default catalog and explicitly selected local Machines under
+separate keys. A partial account stays in memory. Unscoped legacy data
+remains untouched because it has no verifiable owner. Peer events must match
+both the scope and the current stored value. Git anchors include repository
+ID, change kind and path. ACP resource URIs carry the repository ID, and
+locating a comment requires that repository to be present.
+
 The daemon separately projects active Sessions' GitHub repository and branch
 identities into its synchronized catalog for sidebar PR indicators. This compact
 projection contains canonical repository names and branch names, never remote
@@ -1868,7 +1905,8 @@ Each Session's right-hand window group includes a Desktops tab beside Changes.
 Its default scope comes from that Session's owning machine, independently of
 account navigation or the new-session workspace selection. Users can switch to
 all remote machines in the current Team. It discovers their displays and opens
-independent, read-only preview peers at up to 320 x 180 and 1 fps. Panel-owned
+read-only [JPEG preview streams](media.md#desktop-thumbnails) for visible displays
+at up to 320 x 180 and 1 fps. Panel-owned
 adapters retain explicit Team and Machine scope without opening workspace
 catalogs. Inactive or hidden tabs and paused previews stop their streams; closing
 the Session releases its adapters. Changing Sessions resets the scope. The compact
@@ -1900,7 +1938,7 @@ by concurrent reads without a background polling service.
 The sidebar's Remote desktop capsule opens an independent, Team-wide overview.
 It defaults to a single responsive grid of every remote machine's displays, with
 the machine name on each thumbnail. Like the Session previews, it excludes the
-viewing Electron client's own machine and uses silent, read-only preview peers.
+viewing Electron client's own machine and uses silent, read-only JPEG previews.
 The overview owns its adapters without opening the other machines' catalogs;
 pausing or hiding the page stops streams, and leaving it releases the adapters.
 Opening a display on another machine keeps the overview in navigation history.

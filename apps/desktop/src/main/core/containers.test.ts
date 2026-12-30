@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events"
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { BrowserWindow } from "electron"
@@ -16,7 +16,7 @@ import { httpCentralSystemKey } from "../sdk/system/index.ts"
 import { raceAbortSignal } from "./central-account.ts"
 import { createDesktopAccountContainer, createDesktopCoreContainer } from "./containers.ts"
 import { createDesktopIpc } from "./ipc.ts"
-import { exitPromptCoreKey, keepAwakeCoreKey, notificationSettingsCoreKey } from "./keys.ts"
+import { desktopPreferencesCoreKey, exitPromptCoreKey, keepAwakeCoreKey } from "./keys.ts"
 import type { BackgroundLifecycle } from "./lifecycle.ts"
 import type { LocalAgentRuntime } from "./local-agent-controller.ts"
 
@@ -68,6 +68,7 @@ test("starts Stage 1 local daemon before Stage 2 touches CentralAccount and tear
   const core = createDesktopCoreContainer({
     lifecycle: stubLifecycle, mainIpc: ipc.mainIpc,
     userData, platform: "darwin", auvPath: "/tmp/auv",
+    keepAwakeNative: null,
     powerSaveBlocker: {
       start: () => { events.push("keepAwake:start"); return 1 },
       stop: () => { events.push("keepAwake:stop"); return true },
@@ -77,6 +78,10 @@ test("starts Stage 1 local daemon before Stage 2 touches CentralAccount and tear
 
   await core.start()
   expect(events).toEqual(["keepAwake:start", "localAgent:start"])
+  expect(JSON.parse(await readFile(join(userData, "preferences.json"), "utf8"))).toEqual({
+    keepAwake: { agent: true, remoteControl: true },
+    onboarding: { flow: "machine-control", step: "complete" },
+  })
 
   interface EchoApi { echo(message: string): Promise<string> }
   const mainEchoPlugin = defineDesktopMainPlugin("echo-tool", container => {
@@ -110,9 +115,9 @@ test("starts Stage 1 local daemon before Stage 2 touches CentralAccount and tear
   await account.start()
 
   const pluginContainer = account.pluginContainers[0]!
+  expect(peek(pluginContainer, desktopPreferencesCoreKey).kind).toBe("missing")
   expect(peek(pluginContainer, keepAwakeCoreKey).kind).toBe("missing")
   expect(peek(pluginContainer, exitPromptCoreKey).kind).toBe("missing")
-  expect(peek(pluginContainer, notificationSettingsCoreKey).kind).toBe("missing")
   expect(peek(pluginContainer, httpCentralSystemKey).kind).toBe("missing")
   expect(account.exitPrompt()).toBeDefined()
   expect(account.updates()).toBeDefined()
@@ -180,6 +185,7 @@ test("stopping Stage 1 while Stage 2 waits on a locked keyring aborts Stage 2 wi
   const core = createDesktopCoreContainer({
     lifecycle: stubLifecycle, mainIpc: ipc.mainIpc,
     userData, platform: "linux", auvPath: "/tmp/auv",
+    keepAwakeNative: null,
     powerSaveBlocker: { start: () => 1, stop: () => { events.push("keepAwake:stop"); return true } },
     localAgentRuntime: stubRuntime(events),
   })
@@ -221,6 +227,7 @@ test("partial resolve with unit.replace builds only the requested dependency sub
   const core = createDesktopCoreContainer({
     lifecycle: stubLifecycle, mainIpc: ipc.mainIpc,
     userData: "/unused", platform: "linux", auvPath: "/tmp/auv",
+    keepAwakeNative: null,
     powerSaveBlocker: { start: () => { events.push("keepAwake:start"); return 1 }, stop: () => true },
     localAgentRuntime: stubRuntime(events),
   })
@@ -229,6 +236,7 @@ test("partial resolve with unit.replace builds only the requested dependency sub
 
   await account.resolve("networkDiagnostics")
   expect(events).toEqual([])
+  expect(peek(core.container, desktopPreferencesCoreKey).kind).toBe("not-running")
   expect(peek(core.container, keepAwakeCoreKey).kind).toBe("not-running")
   expect(peek(account.container, exitPromptCoreKey).kind).toBe("not-running")
 
