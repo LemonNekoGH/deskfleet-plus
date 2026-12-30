@@ -31,7 +31,7 @@ objc2-foundation = { workspace = true, features = [
     "NSObject",
     "NSObjCRuntime",
 ] }
-objc2-core-foundation = { workspace = true }
+objc2-core-foundation = { workspace = true, features = ["CFDictionary"] }
 objc2-core-graphics = { workspace = true, features = [
     "CGColorSpace",
     "CGDirectDisplay",
@@ -39,7 +39,7 @@ objc2-core-graphics = { workspace = true, features = [
     "CGError",
     "CGWindow",
 ] }
-objc2-io-kit = { workspace = true, features = ["pwr_mgt"] }
+objc2-io-kit = { workspace = true, features = ["pwr_mgt", "libc"] }
 objc2-io-surface = { workspace = true, features = [
     "IOSurfaceRef",
     "IOSurfaceTypes",
@@ -76,6 +76,7 @@ windows = { workspace = true, features = [
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_System_WinRT_Display",
+    "Win32_UI_HiDpi",
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

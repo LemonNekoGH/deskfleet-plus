@@ -1,3 +1,4 @@
+import { Deferred } from "./core/deferred.ts"
 import { DesktopInputUnavailableError, offerDesktopInput, selectDesktopInput } from "@deskfleet/protocol/desktop-input"
 import type { CentralApi } from "./central.ts"
 import { createDesktopLiveSettings, type DesktopLiveSettings } from "./desktop-live-settings.ts"
@@ -69,8 +70,7 @@ export function openNativeDesktopAttempt(
     },
     onError: fail,
   })
-  let resolveReady!: () => void, rejectReady!: (error: Error) => void
-  const ready = new Promise<void>((resolve, reject) => { resolveReady = resolve; rejectReady = reject })
+  const { promise: ready, resolve: resolveReady, reject: rejectReady } = new Deferred()
   void ready.catch(() => {})
   let startup = setTimeout(() => fail(new Error("Native desktop connection timed out")), PEER_SETUP_TIMEOUT_MS)
 
@@ -134,7 +134,7 @@ export function openNativeDesktopAttempt(
       await central.startPeer(peerId!, {
         displayId: request.displayId, ...(initial.control ? { control: true } : {}),
         ...(audioAvailable ? { audio: initial.audio } : {}),
-        ...(policy.codecPreference === "pyrowave" ? { forceCodec: true } : {}),
+        ...(selectedCodec === "pyrowave" ? { forceCodec: true } : {}),
       })
     } finally { startPending = false }
     if (closed) return
@@ -301,7 +301,11 @@ export function openNativeDesktopAttempt(
       if (!availableCodecs.includes(policy.codecPreference)) throw new Error("The selected video codec is unavailable for this display. Choose Auto or another codec.")
       selectedCodec = policy.codecPreference
     } else {
-      selectedCodec = (["av1", "h265", "h264"] as const).find(codec => !excluded.has(codec) && availableCodecs.includes(codec))
+      const standardCodecs = ["av1", "h265", "h264"] as const
+      const candidates = standardCodecs.some(codec => availableCodecs.includes(codec))
+        ? standardCodecs
+        : (["pyrowave"] as const)
+      selectedCodec = candidates.find(codec => !excluded.has(codec) && availableCodecs.includes(codec))
     }
     if (!selectedCodec || !display) throw new Error("No common native desktop video codec is available")
     update({ codec: selectedCodec })

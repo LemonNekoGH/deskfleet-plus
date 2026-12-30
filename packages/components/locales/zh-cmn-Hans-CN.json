@@ -1179,6 +1179,7 @@
     "resizeSidebar": "调整侧边栏宽度",
     "back": "后退",
     "forward": "前进",
+    "home": "返回初始页面",
     "hidePanel": "隐藏变更面板",
     "windows": "工作区窗口",
     "closeWindow": "关闭{title}",
@@ -1435,8 +1436,10 @@
     "launchAtStartup": "开机自启",
     "launchAtStartupDescription": "登录系统时自动打开 DeskFleet。",
     "launchAtStartupUnavailable": "适用于 Linux、macOS 和 Windows 上已安装的应用。",
-    "keepAwake": "保持唤醒",
-    "keepAwakeDescription": "DeskFleet 运行时保持本机和屏幕唤醒，关闭到托盘后仍然有效。",
+    "keepAwakeAgent": "保持唤醒以便 Agent 工作",
+    "keepAwakeAgentDescription": "保持本机与网络在线以运行 Agent、终端和定时任务，同时允许屏幕正常息屏（macOS 插电合盖及关闭到托盘后仍然有效）。",
+    "keepAwakeRemoteControl": "保持唤醒以便远程控制",
+    "keepAwakeRemoteControlDescription": "保持本机和屏幕唤醒以便随时查看和操控远程桌面，关闭到托盘后仍然有效。",
     "privacyScreen": "隐私屏",
     "privacyScreenDescription": "当有人连接此电脑的远程桌面时遮挡本机屏幕，防止附近的人看到屏幕内容。",
     "linuxKeyring": "使用系统密钥环",
@@ -1744,6 +1747,9 @@
     "connected": "已连接",
     "disconnected": "连接已断开，终端仍在目标机器上运行。",
     "reconnect": "重新连接",
+    "takenOver": "终端已切换到另一客户端",
+    "takenOverDescription": "同一时间仅允许一个交互式客户端控制此 Shell。接管后将把控制权切回此处。",
+    "takeOver": "接管终端",
     "interrupted": "Shell 已中断，挂断前仍可查看已保存的历史。",
     "ended": "进程已结束",
     "exited": "进程已退出（{code}）",
@@ -1839,7 +1845,9 @@
     "start": "开始映射",
     "invalidPort": "远程端口和本地端口须为 1–65535 之间的整数，本地端口也可留空。",
     "copyFailed": "无法复制地址。",
-    "unavailable": "此电脑暂无法使用端口映射。"
+    "unavailable": "此电脑暂无法使用端口映射。",
+    "ohosBackgroundSuspension": "切换到外部浏览器后，HarmonyOS 可能会在后台挂起 DeskFleet，导致活跃的端口映射暂停或断开。如需长时间使用，请使用分屏保持 DeskFleet 在前台，或使用内置网页预览。",
+    "backgroundServiceTimeout": "由于系统达到后台服务时长限制，端口映射已停止。请重新开始映射以恢复连接。"
   },
   "systemStatus": {
     "title": "系统状态",
@@ -1898,6 +1906,7 @@
     "displayCount": "{count} 个显示器",
     "display": "显示器 {id}",
     "openDisplay": "打开 {machine} 的{display}",
+    "previewUnavailable": "预览不可用",
     "connecting": "正在连接预览…"
   },
   "desktop": {

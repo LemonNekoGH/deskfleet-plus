@@ -50,6 +50,76 @@ function operations(client: HttpCentralClient, team = "team") {
   ].map(result => result.catch(error => error))
 }
 
+const createParams = { operationId: "74ee05a8-ca91-4783-913d-ec09fdc5c879", provider: "provider", context: "directory", deferStartup: true } as const
+const offline = () => Response.json({ error: { code: "machine_offline", message: "target machine is unavailable" } }, { status: 503 })
+
+test("a replaced route during Session creation retries the same operation on the same registration", async () => {
+  vi.useFakeTimers()
+  const f = setup()
+  const bodies: unknown[] = []
+  f.fetch.mockImplementation(async request => {
+    bodies.push(await (request as Request).json())
+    return bodies.length === 1 ? offline() : Response.json({ session: { id: "42" } })
+  })
+  const result = f.client.rpc("team", "machine", "_deskfleet/session/create", createParams).catch(error => error)
+  await vi.advanceTimersByTimeAsync(500)
+  expect(f.fetch).toHaveBeenCalledOnce()
+  await vi.advanceTimersByTimeAsync(500)
+  expect(await result).toEqual({ session: { id: "42" } })
+  expect(f.fetch).toHaveBeenCalledTimes(2)
+  const payload = { method: "_deskfleet/session/create", params: createParams }
+  expect(bodies).toEqual([payload, payload])
+  for (const [request] of f.fetch.mock.calls) {
+    expect(request).toMatchObject({ method: "POST", url: "https://fleet.example/api/teams/team/machines/machine/rpc" })
+  }
+})
+
+test("a local Agent grant rejected by an offline route gets one fresh attempt", async () => {
+  vi.useFakeTimers()
+  const f = setup()
+  const bodies: unknown[] = []
+  f.fetch.mockImplementation(async request => {
+    bodies.push(await (request as Request).json())
+    return offline()
+  })
+  const result = f.client.createLocalPeer("team", "machine", "agent").catch(error => error)
+  await vi.advanceTimersByTimeAsync(5_000)
+  expect(await result).toMatchObject({ status: 503, code: "machine_offline" })
+  expect(f.fetch).toHaveBeenCalledTimes(2)
+  const payload = { teamId: "team", machineId: "machine", purpose: "agent" }
+  expect(bodies).toEqual([payload, payload])
+  for (const [request] of f.fetch.mock.calls) {
+    expect(request).toMatchObject({ method: "POST", url: "https://fleet.example/api/peers/local" })
+  }
+})
+
+test.each(["dispose", "resume", "exchange"] as const)("a pending Session creation retry cannot cross %s", async action => {
+  vi.useFakeTimers()
+  const f = setup()
+  f.fetch.mockResolvedValueOnce(offline())
+  const result = f.client.rpc("team", "machine", "_deskfleet/session/create", createParams).catch(error => error)
+  await vi.advanceTimersByTimeAsync(500)
+  if (action === "dispose") await f.client.dispose()
+  else if (action === "resume") f.resume()
+  else await f.client.exchange("code", "verifier")
+  await vi.advanceTimersByTimeAsync(1_000)
+  expect(await result).toMatchObject({ message: expect.stringMatching(/recovering/) })
+  expect(f.fetch.mock.calls.filter(([request]) => (request as Request).url.endsWith("/rpc"))).toHaveLength(1)
+})
+
+test("unrelated RPCs, ambiguous failures and busy routes do not replay writes", async () => {
+  const f = setup()
+  f.fetch.mockResolvedValueOnce(offline())
+    .mockResolvedValueOnce(Response.json({ error: { code: "machine_busy" } }, { status: 503 }))
+    .mockRejectedValueOnce(new TypeError("fetch failed"))
+    .mockResolvedValueOnce(new Response("Unavailable", { status: 503 }))
+  await expect(f.client.rpc("team", "machine", "workspaceDelete", { workspaceId: "w" })).rejects.toMatchObject({ code: "machine_offline" })
+  await expect(f.client.rpc("team", "machine", "_deskfleet/session/create", createParams)).rejects.toMatchObject({ code: "machine_busy" })
+  await expect(f.client.createLocalPeer("team", "machine", "agent")).rejects.toThrow("fetch failed")
+  await expect(f.client.rpc("team", "machine", "_deskfleet/session/create", createParams)).rejects.toMatchObject({ status: 503 })
+  expect(f.fetch).toHaveBeenCalledTimes(4)
+})
+
 test.each([false, true])("initial pageshow preserves startup admission when signaling ready is %s", async signalingReady => {
   const f = setup(false, signalingReady)
   f.events.mockClear()
@@ -168,6 +238,31 @@ test("an earlier roster response cannot admit work after another resume", async 
   await f.readyRoster(false, 1)
   expect(await current).toMatchObject({ message: expect.stringMatching(/offline/) })
   expect(f.requests.filter(request => request.method === "POST")).toHaveLength(0)
+})
+
+test.each(["resume", "disconnect"])("%s fences work started by a roster abort listener", async action => {
+  vi.useFakeTimers()
+  const f = setup()
+  f.resume(); f.socket.message("pong")
+  const first = f.client.createPeer("team", "machine", "mux")
+  await f.readyRoster(); await first
+  f.socket.onmessage?.({ data: JSON.stringify({ type: "machinesChanged", teamId: "team" }) })
+  const replaced = f.client.createPeer("team", "machine", "mux").catch(error => error)
+  await vi.waitFor(() => expect(f.pending).toHaveLength(2))
+  let reentrant: Promise<unknown> | undefined
+  f.pending[1]!.request.signal.addEventListener("abort", () => {
+    reentrant = f.client.createPeer("team", "machine", "mux").catch(error => error)
+  })
+  if (action === "resume") f.resume()
+  else f.socket.onclose!({ code: 1006 })
+  await vi.advanceTimersByTimeAsync(0)
+  expect(await replaced).toMatchObject({ message: expect.stringMatching(/recovering/) })
+  expect(f.pending).toHaveLength(2)
+  if (action === "resume") {
+    f.socket.message("pong")
+    await f.readyRoster(true, 2)
+    expect(await reentrant).toEqual({})
+  } else expect(await reentrant).toMatchObject({ message: expect.stringMatching(/recovering/) })
 })
 
 test.each(["dispose", "logout", "exchange"] as const)("%s cancels an admission read before a late roster can dispatch", async action => {
@@ -308,6 +403,20 @@ test("presence during an in-flight roster read still fences the admitted machine
   expect(f.requests.filter(request => request.method === "POST")).toHaveLength(0)
 })
 
+test("presence cannot admit a Machine absent from the Team roster", async () => {
+  const f = setup()
+  f.resume(); f.socket.message("pong")
+  const first = f.client.createPeer("team", "machine", "mux")
+  await vi.waitFor(() => expect(f.pending).toHaveLength(1))
+  f.socket.onmessage?.({ data: JSON.stringify({ type: "presence", teamId: "team", machineId: "machine", online: true }) })
+  f.pending[0]!.resolve(Response.json([]))
+  await expect(first).rejects.toThrow(/offline/)
+  const next = f.client.createPeer("team", "machine", "mux")
+  await f.readyRoster(true, 1)
+  await expect(next).resolves.toEqual({})
+  expect(f.requests.filter(request => request.method === "POST")).toHaveLength(1)
+})
+
 test("replacing a stale roster fences a late beforeFetch from the previous snapshot", async () => {
   const f = setup(true)
   f.resume(); f.socket.message("pong")
@@ -324,7 +433,7 @@ test("replacing a stale roster fences a late beforeFetch from the previous snaps
   const late = f.client.rpc("team", "machine", "systemStatus", {}).catch(error => error)
   await vi.waitFor(() => expect(f.requests.some(request => request.url.endsWith("/api/auth/config"))).toBe(true))
   f.socket.onmessage?.({ data: JSON.stringify({ type: "machinesChanged", teamId: "team" }) })
-  // A concurrent admit replaces the stale snapshot and clears its machines.
+  // A concurrent admit replaces the stale snapshot.
   const next = f.client.createLocalPeer("team", "machine", "terminal").catch(error => error)
   await vi.waitFor(() => expect(f.pending.length).toBeGreaterThan(1))
   csrf.resolve(Response.json({ csrfToken: "fixture-csrf" }))

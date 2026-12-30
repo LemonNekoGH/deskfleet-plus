@@ -4,6 +4,12 @@ pub mod nat;
 pub mod network_cost;
 pub mod rtc;
 
+#[cfg(any(feature = "host", test))]
+pub(crate) mod android_emulator_state;
+#[cfg(test)]
+#[path = "../../../scripts/quint-traces.rs"]
+pub(crate) mod quint_traces;
+
 #[cfg(feature = "host")]
 pub mod android_emulator;
 #[cfg(all(feature = "host", any(target_os = "linux", test)))]
@@ -18,6 +24,8 @@ pub mod filesystem_permissions;
 pub mod git;
 #[cfg(feature = "host")]
 pub mod input;
+#[cfg(feature = "host")]
+pub mod keep_awake;
 #[cfg(feature = "host")]
 pub mod local_applications;
 #[cfg(feature = "host")]

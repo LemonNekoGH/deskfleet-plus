@@ -1179,6 +1179,7 @@
     "resizeSidebar": "Resize sidebar",
     "back": "Back",
     "forward": "Forward",
+    "home": "Return to initial view",
     "hidePanel": "Hide changes panel",
     "windows": "Workspace windows",
     "closeWindow": "Close {title}",
@@ -1435,8 +1436,10 @@
     "launchAtStartup": "Launch at startup",
     "launchAtStartupDescription": "Open DeskFleet automatically when you log in.",
     "launchAtStartupUnavailable": "Available in the installed app on Linux, macOS, and Windows.",
-    "keepAwake": "Keep Awake",
-    "keepAwakeDescription": "Keep this computer and its display awake while DeskFleet is running, including in the tray.",
+    "keepAwakeAgent": "Keep awake for Agent work",
+    "keepAwakeAgentDescription": "Keep this computer and network awake for Agents, terminals, and scheduled tasks while allowing the display to sleep (including closed-lid on AC power on macOS and in the tray).",
+    "keepAwakeRemoteControl": "Keep awake for remote control",
+    "keepAwakeRemoteControlDescription": "Keep this computer and its display awake for remote desktop viewing and control, including in the tray.",
     "privacyScreen": "Privacy screen",
     "privacyScreenDescription": "Cover this computer's display while someone is connected to its remote desktop, hiding its contents from people nearby.",
     "linuxKeyring": "Use system keyring",
@@ -1744,6 +1747,9 @@
     "connected": "Connected",
     "disconnected": "Disconnected. The terminal keeps running on its machine.",
     "reconnect": "Reconnect",
+    "takenOver": "Terminal moved to another client",
+    "takenOverDescription": "Only one interactive viewer can control this shell at a time. Take over to bring control back here.",
+    "takeOver": "Take over terminal",
     "interrupted": "Shell interrupted. Saved history is available until hangup.",
     "ended": "Process ended",
     "exited": "Process exited ({code})",
@@ -1839,7 +1845,9 @@
     "start": "Start forwarding",
     "invalidPort": "Enter a remote port from 1 to 65535 and a local port from 1 to 65535, or leave the local port blank.",
     "copyFailed": "Could not copy the address.",
-    "unavailable": "Port forwarding is unavailable for this machine."
+    "unavailable": "Port forwarding is unavailable for this machine.",
+    "ohosBackgroundSuspension": "HarmonyOS may suspend DeskFleet in the background when you switch to an external browser, which can pause or close active port forwards. Keep DeskFleet in split-screen or use Web Preview for longer sessions.",
+    "backgroundServiceTimeout": "Port forwarding stopped because the system reached its background service time limit. Start forwarding again to reconnect."
   },
   "systemStatus": {
     "title": "System status",
@@ -1898,6 +1906,7 @@
     "displayCount": "{count} displays",
     "display": "Display {id}",
     "openDisplay": "Open {machine}, {display}",
+    "previewUnavailable": "Preview unavailable",
     "connecting": "Connecting preview…"
   },
   "desktop": {

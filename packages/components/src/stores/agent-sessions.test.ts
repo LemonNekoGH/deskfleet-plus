@@ -3,9 +3,9 @@ import { conversationCacheKey, type ConversationCache } from "../services/conver
 import { createMachinePreview, machinePreviewKey } from "../services/machine-preview.ts"
 import { flushPromises, mount } from "@vue/test-utils"
 import { createPinia, disposePinia, setActivePinia } from "pinia"
-import { afterEach, beforeEach, expect, test, vi } from "vitest"
+import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest"
 import { computed, createApp, defineComponent, h, isReactive, ref } from "vue"
-import type { AgentCommand, AgentEvent, AgentPreview } from "@deskfleet/protocol/agent"
+import type { AgentCommand, AgentEvent, AgentMethods, AgentPreview, AgentReceipt } from "@deskfleet/protocol/agent"
 import type { AgentConfiguration } from "@deskfleet/protocol/agent-configuration"
 import { agentElicitation, agentEvent, agentInput, agentPermission, agentSnapshot, actor } from "../test/agent.ts"
 import { catalogFixture } from "../test/catalog.ts"
@@ -71,6 +71,26 @@ test("an attend interrupted by a dropped connection does not register on the rep
   expect(mock.call.mock.calls.map(([method]) => method)).toEqual(["initialize"])
   await expect(store.attend("30")).resolves.toBe(true)
   expect(mock.call.mock.calls.filter(([method]) => method === "_deskfleet/session/attend")).toHaveLength(1)
+})
+
+test("a late handshake rejection cannot restart initialization on the replacement channel", async () => {
+  const store = useAgentSessionsStore()
+  const old = deferred<void>()
+  const current = deferred<void>()
+  mock.call.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise)
+  mock.state("connected")
+  const dropped = store.attend("30")
+  await flushPromises()
+  mock.state("error")
+  mock.state("connected")
+  const replacement = store.attend("30")
+  await flushPromises()
+  old.reject(new Error("Channel closed"))
+  await dropped
+  const latest = store.attend("31")
+  current.resolve()
+  await expect(Promise.all([replacement, latest])).resolves.toEqual([false, true])
+  expect(mock.call.mock.calls.map(([method]) => method)).toEqual(["initialize", "initialize", "_deskfleet/session/attend"])
 })
 
 test("leave does not open a connection after the channel has already closed", async () => {
@@ -711,6 +731,88 @@ test.each([false, true])("a completed create event survives a lost response with
   expect(store.operations).toEqual({})
 })
 
+const revisions = [{ path: "/repo", revision: "a".repeat(40) }, { path: "/other", revision: "b".repeat(40) }]
+test.each([
+  ["provider", {}, { provider: "other" }],
+  ["context", {}, { context: "worktree" }],
+  ["machine cwd", { workspaceId: undefined, cwd: "/first" }, { cwd: "/second" }],
+  ["workspace cwd", { cwd: "/first" }, { cwd: "/second" }],
+  ["branch", { context: "worktree", baseBranch: "main" }, { baseBranch: "feature" }],
+  ["revisions", { context: "worktree", baseRevisions: revisions }, { baseRevisions: revisions.toReversed() }],
+  ["model", {}, { model: "other" }],
+  ["mode", {}, { mode: "plan" }],
+  ["effort", {}, { reasoningEffort: "high" }],
+  ["configuration", {}, { configValues: { review: true } }],
+  ["approval", {}, { yolo: true }],
+  ["startup", {}, { deferStartup: true }],
+] as const)("a changed %s cannot consume the previous create receipt", async (_, initial, change) => {
+  const store = useAgentSessionsStore(); await store.open("30")
+  type Target = Omit<AgentMethods["_deskfleet/session/create"]["params"], "operationId">
+  const create = ({ workspaceId, context, provider, baseBranch, baseRevisions, yolo, cwd, deferStartup, ...config }: Target) => {
+    store.draftConfiguration = { provider, ...config }
+    return store.create(workspaceId, "Draft", context, provider, baseBranch, baseRevisions, yolo, { cwd, deferStartup })
+  }
+  const target: Target = { workspaceId: "20", provider: "codex", context: "directory", ...initial }
+  mock.call.mockRejectedValueOnce(new Error("Lost create response"))
+  await expect(create(target)).rejects.toThrow("Lost create response")
+  const op = Object.values(store.operations)[0]!
+  receive(agentEvent(1, "command", {
+    id: "50", operationId: op.operationId, actor, sessionId: "31", method: op.method, params: op.params,
+    isCanonical: true, status: "completed", result: { kind: "session_snapshot", sessionId: "31" }, receivedAt: "now",
+  }))
+  expect(op.result).toEqual({ kind: "session_snapshot", sessionId: "31" })
+  const created = agentSnapshot(); created.session.id = "32"
+  mock.call.mockResolvedValueOnce(created)
+  await expect(create({ ...target, ...change })).resolves.toEqual(created)
+  expect(mock.call).toHaveBeenLastCalledWith("_deskfleet/session/create", expect.objectContaining({
+    ...change, operationId: expect.not.stringMatching(op.operationId),
+  }))
+  expect(store.operations).toEqual({})
+})
+
+test("machine and Super Agent drafts keep separate retries when both have no workspace", async () => {
+  const store = useAgentSessionsStore(); await store.open("30")
+  const create = (superAgent: boolean) => store.create(undefined, "Draft", "directory", "codex", undefined, undefined, false, {
+    deferStartup: true, superAgent, cwd: "/repo",
+  })
+  mock.call.mockRejectedValueOnce(new Error("Disconnected")).mockRejectedValueOnce(new Error("Disconnected"))
+  await expect(create(false)).rejects.toThrow("Disconnected")
+  await expect(create(true)).rejects.toThrow("Disconnected")
+  const operations = Object.values(store.operations)
+  expect(operations).toHaveLength(2)
+  for (const operation of operations.toReversed()) {
+    const created = agentSnapshot()
+    created.session.id = operation.params.superAgent ? "31" : "32"
+    mock.call.mockResolvedValueOnce(null).mockResolvedValueOnce(created)
+    await expect(create(!!operation.params.superAgent)).resolves.toEqual(created)
+    expect(mock.call).toHaveBeenLastCalledWith("_deskfleet/session/create", operation.params)
+  }
+  expect(store.operations).toEqual({})
+})
+
+test("a create retry can finish after the original RPC has removed its operation", async () => {
+  const store = useAgentSessionsStore()
+  await store.open("30")
+  const created = agentSnapshot()
+  created.session.id = "31"
+  const response = deferred<typeof created>()
+  const lookup = deferred<AgentCommand | null>()
+  mock.call.mockReturnValueOnce(response.promise).mockReturnValueOnce(lookup.promise).mockResolvedValueOnce(created)
+  const first = store.create("20", "First", "directory", "codex")
+  const retry = store.create("20", "First", "directory", "codex")
+  await flushPromises()
+  const op = Object.values(store.operations)[0]!
+  receive(agentEvent(1, "command", {
+    id: "50", operationId: op.operationId, actor, sessionId: "31", method: op.method, params: op.params,
+    isCanonical: true, status: "completed", result: { kind: "session_snapshot", sessionId: "31" }, receivedAt: "now",
+  }))
+  response.resolve(created)
+  await first
+  lookup.resolve(null)
+  await expect(retry).resolves.toEqual(created)
+  expect(mock.call.mock.calls.filter(([method]) => method === "_deskfleet/session/create")).toHaveLength(1)
+})
+
 test("a completed create receipt resolves its session snapshot without creating another Session", async () => {
   const store = useAgentSessionsStore(); await store.open("30")
   mock.call.mockRejectedValueOnce(new Error("Lost create response"))
@@ -1082,6 +1184,48 @@ test("a lost submission response preserves its operation ID and clears only the 
   await store.open("30")
   expect(store.operations).toEqual({})
   expect(store.drafts["30"]).toBe("Second draft")
+  expect(mock.call.mock.calls.filter(([method]) => method === "_deskfleet/input/submit")).toHaveLength(1)
+})
+
+test.each(["succeeds", "fails"])("a failed background receipt lookup leaves the first input pending until submission %s", async outcome => {
+  const previous = platformClient.agent.control
+  const control = vi.fn(() => undefined)
+  platformClient.agent.control = control
+  onTestFinished(() => { platformClient.agent.control = previous })
+  const store = useAgentSessionsStore()
+  const snapshot = agentSnapshot()
+  snapshot.session.lifecycle = "provisioning"
+  const response = Promise.withResolvers<AgentReceipt>()
+  const peer = mock.call.getMockImplementation()!
+  mock.call.mockImplementation(async (method, params) => {
+    if (method === "_deskfleet/input/submit") return response.promise
+    if (method === "_deskfleet/session/subscribe") return snapshot
+    if (method === "_deskfleet/command/get") throw new HttpError(503, "target machine is unavailable", undefined, "machine_offline")
+    return peer(method, params)
+  })
+  mock.state("connected")
+  store.drafts["30"] = "First"
+  const submission = store.submit("30", "First", "backlog")
+  await store.open("30")
+  await flushPromises()
+  const pending = Object.values(store.operations)[0]!
+  expect(control).toHaveBeenCalledWith("_deskfleet/command/get", { operationId: pending.operationId }, "connected")
+  expect(mock.call).toHaveBeenCalledWith("_deskfleet/command/get", { operationId: pending.operationId })
+  expect(pending.error).toBeUndefined()
+  expect(store.drafts["30"]).toBe("First")
+
+  if (outcome === "succeeds") {
+    response.resolve({ operationId: pending.operationId, sessionId: "30", commandId: "50" })
+    await submission
+    expect(store.operations).toEqual({})
+    expect(store.drafts["30"]).toBe("")
+  } else {
+    response.reject(new Error("Agent connection closed"))
+    await expect(submission).rejects.toThrow("Agent connection closed")
+    await expect(store.checkOperation(pending.operationId)).rejects.toMatchObject({ code: "machine_offline" })
+    expect(store.operations[pending.operationId]?.error).toBe("Agent connection closed")
+    expect(store.drafts["30"]).toBe("First")
+  }
   expect(mock.call.mock.calls.filter(([method]) => method === "_deskfleet/input/submit")).toHaveLength(1)
 })
 
@@ -2150,7 +2294,7 @@ test.each([false, true])("pending catalog reads preserve concurrent session chan
   } finally { platformClient.agent.history = previous }
 })
 
-test("session creation unwraps reactive parameters for structuredClone and recovers from failed or modified retries", async () => {
+test("session creation unwraps reactive parameters and recovers from lost responses and failed commands", async () => {
   const store = useAgentSessionsStore(); await store.open("30")
   const reactiveRevisions = ref([{ path: "/repo", revision: "a".repeat(40) }])
   expect(() => structuredClone(reactiveRevisions.value)).toThrow()
@@ -2158,7 +2302,8 @@ test("session creation unwraps reactive parameters for structuredClone and recov
   const created = agentSnapshot()
   created.session = { ...created.session, id: "31", workspaceId: "20", context: "worktree" }
 
-  // 1. Transport failure before daemon records command: retry with identical params reuses operationId and plain params.
+  // A missing command may race admission. Title edits preserve the original wire request.
+  store.draftConfiguration = { provider: "codex", configValues: { review: true, safety: "strict" } }
   mock.call.mockImplementationOnce(async (_method: string, params: unknown) => {
     structuredClone(params)
     throw new Error("Lost create response")
@@ -2168,6 +2313,7 @@ test("session creation unwraps reactive parameters for structuredClone and recov
   expect(isReactive(firstOperation.params)).toBe(false)
   expect(() => structuredClone(firstOperation.params)).not.toThrow()
 
+  store.draftConfiguration = { provider: "codex", configValues: { safety: "strict", review: true } }
   mock.call
     .mockImplementationOnce(async (method: string, params: unknown) => {
       structuredClone(params)
@@ -2180,10 +2326,10 @@ test("session creation unwraps reactive parameters for structuredClone and recov
       expect(params).toEqual(firstOperation.params)
       return created
     })
-  await expect(store.create("20", "First attempt", "worktree", "codex", undefined, reactiveRevisions.value)).resolves.toEqual(created)
+  await expect(store.create("20", "Edited prompt", "worktree", "codex", undefined, reactiveRevisions.value)).resolves.toEqual(created)
   expect(store.operations).toEqual({})
 
-  // 2. Failed command on daemon or modified parameters replaces the failed operation instead of wedging future creates.
+  // A terminal failure permits a fresh command even on the same target.
   mock.call.mockRejectedValueOnce(new Error("Worktree creation failed"))
   await expect(store.create("20", "Broken branch", "worktree", "codex", "missing-branch")).rejects.toThrow("Worktree creation failed")
   const failedOperation = Object.values(store.operations)[0]!
@@ -2198,7 +2344,7 @@ test("session creation unwraps reactive parameters for structuredClone and recov
       expect((params as { operationId: string }).operationId).not.toBe(failedOperation.operationId)
       return created
     })
-  await expect(store.create("20", "Fixed branch", "worktree", "codex", "main")).resolves.toEqual(created)
+  await expect(store.create("20", "Restored branch", "worktree", "codex", "missing-branch")).resolves.toEqual(created)
   expect(store.operations).toEqual({})
 })
 
@@ -2915,7 +3061,7 @@ test("remote previews retain a bounded suffix without advancing the journal", as
   } finally { platformClient.agent.history = previous }
 })
 
-test("filling a short viewport never pages the latest turns out of sight and back in", async () => {
+test("filling a mounted short viewport extends past a paged body without losing the latest turns", async () => {
   accelerated = true
   const { events } = pagedSession(9)
   // A collapsed thought can exceed the byte budget without taking up any height.
@@ -2928,7 +3074,7 @@ test("filling a short viewport never pages the latest turns out of sight and bac
   vi.spyOn(store, "pageHistory").mockImplementation(async (id, ...args) => {
     const view = store.views[id]!
     windows.push(`${view.events[0]?.seq}-${view.events.at(-1)?.seq}`)
-    if (windows.length > 2) return false // Bound a regression that would otherwise loop forever.
+    if (windows.length > 3) return false // Bound a regression that would otherwise loop forever.
     return page(id, ...args)
   })
   const wrapper = mount(defineComponent({
@@ -2940,12 +3086,12 @@ test("filling a short viewport never pages the latest turns out of sight and bac
   try {
     await store.open("30")
     await vi.waitFor(() => expect(store.views["30"]!.paging).toBe(false))
-    // Two earlier turns fit alongside the live tail. The next one cannot.
-    expect(windows).toEqual(["13-18", "9-18"])
+    expect(windows).toEqual(["13-18", "9-18", "7-18"])
+    expect(store.views["30"]!.events.map(event => event.seq)).toEqual(events.map(event => event.seq))
     receive(agentEvent(19, "input", agentInput({ acceptedSeq: "19" })))
     await flushPromises()
     expect(store.views["30"]!.events.at(-1)?.seq).toBe("19")
-    expect(windows).toHaveLength(2)
+    expect(windows).toHaveLength(3)
   } finally { wrapper.unmount() }
 })
 
@@ -3012,7 +3158,7 @@ test.each([true, false])("pages whole turns in either direction and repairs only
   expect(current.events.at(-1)).toEqual(permission)
 })
 
-async function detachedAtMissingCheckpoint() {
+async function detachedAtMissingCheckpoint(mounted = false) {
   accelerated = ranges = true
   const { snapshot, events, load } = pagedSession(12)
   const store = useAgentSessionsStore()
@@ -3021,6 +3167,7 @@ async function detachedAtMissingCheckpoint() {
   const view = store.views["30"]!
 
   // The command reply arrived, but its final journal notification did not.
+  if (mounted) view.readers = 1
   const session = { ...snapshot.session, lastEventSeq: "25", yolo: true }
   const missing = agentEvent(25, "session", session)
   events.push(missing)
@@ -3032,6 +3179,14 @@ async function detachedAtMissingCheckpoint() {
   load.mockClear()
   return { store, view, load, missing, snapshot }
 }
+
+test("a mounted reader can repair a checkpoint after prepending earlier turns", async () => {
+  const { store, view, missing } = await detachedAtMissingCheckpoint(true)
+  const previous = [...view.events]
+  expect(await store.pageHistory("30", "later")).toBe(true)
+  expect(view.hasLater).toBe(false)
+  expect(view.events).toEqual([...previous, missing])
+})
 
 test.each(["later", "latest"] as const)("paging %s repairs a checkpoint ahead of the last notification", async target => {
   const { store, view, load, missing } = await detachedAtMissingCheckpoint()
@@ -3328,6 +3483,140 @@ function sessionWithLiveTrim() {
   const advance = () => { for (const event of events.slice(96)) receive(event) }
   return { events, load, advance }
 }
+
+test("a mounted reader grows in both directions while the live and released windows stay bounded", async () => {
+  accelerated = true
+  const { events } = pagedSession()
+  const store = useAgentSessionsStore()
+  await store.open("30")
+  const current = store.views["30"]!
+  current.readers = 1
+  for (let first = 78; first >= -6; first -= 12) {
+    expect(await store.pageHistory("30", "earlier")).toBe(true)
+    expect(current.events).toEqual(events.slice(Math.max(first, 0)))
+    expect(current.hasLater).toBe(false)
+  }
+  expect(current.hasEarlier).toBe(false)
+  expect(store.liveEvents("30")).toEqual(events.slice(90))
+  expect(await store.readConversationPreview("30")).toMatchObject({ events: events.slice(90), hasEarlier: true })
+  expect(await store.pageHistory("30", { seq: "1" })).toBe(true)
+  expect(current.events).toEqual(events.slice(0, 4))
+  for (let last = 16; last <= 100; last += 12) {
+    expect(await store.pageHistory("30", "later")).toBe(true)
+    expect(current.events).toEqual(events.slice(0, last))
+    expect(current.hasEarlier).toBe(false)
+  }
+  expect(current.hasLater).toBe(false)
+  current.readers = 2
+  store.releaseHistory("30")
+  expect(current.events).toEqual(events.slice(0, 100))
+  current.readers = 0
+  store.releaseHistory("30")
+  expect(current.events).toEqual(events.slice(48))
+  expect(current.hasEarlier).toBe(true)
+  expect(store.liveEvents("30")).toEqual(events.slice(90))
+})
+
+test.each(["earlier", "later"] as const)("a mounted reader never replaces a split response while paging %s", async direction => {
+  accelerated = true
+  const { snapshot, events } = pagedSession(1)
+  const body = "a".repeat(8192)
+  events.splice(0, events.length, ...Array.from({ length: 480 }, (_, index) => textChunk(index + 1, body)))
+  snapshot.session.lastEventSeq = String(events.length)
+  const store = useAgentSessionsStore()
+  await store.open("30")
+  const current = store.views["30"]!
+  current.readers = 1
+  if (direction === "later") expect(await store.pageHistory("30", { seq: "1" })).toBe(true)
+  for (let n = 0; n < 8 && current.events.length < events.length; n++) {
+    const previous = current.events.length
+    expect(await store.pageHistory("30", direction)).toBe(true)
+    const added = direction === "earlier" ? current.events.slice(0, -previous) : current.events.slice(previous)
+    expect(added.length).toBeGreaterThan(0)
+    expect(added.reduce((sum, event) => sum + eventBytes(event), 0)).toBeLessThanOrEqual(readerBytes)
+    const expected = direction === "earlier" ? events.slice(-current.events.length) : events.slice(0, current.events.length)
+    expect(current.events.map(event => event.seq)).toEqual(expected.map(event => event.seq))
+  }
+  expect(current.events).toHaveLength(events.length)
+  expect(current.hasEarlier).toBe(false)
+  expect(current.hasLater).toBe(false)
+})
+
+test("a prepend racing a live trim and preview keeps the growing display attached", async () => {
+  accelerated = true
+  vi.useFakeTimers()
+  const { events, advance } = sessionWithLiveTrim()
+  const store = useAgentSessionsStore()
+  await store.open("30")
+  const current = store.views["30"]!
+  current.readers = 1
+  store.setHistoryAnchor("30", "91")
+  expect(await store.pageHistory("30", "earlier", async () => {
+    advance()
+    receivePreview(preview("stream", "146", 0, ["draft"]))
+    await vi.advanceTimersByTimeAsync(33)
+  })).toBe(true)
+  expect(current.hasLater).toBe(false)
+  expect(current.historyAfter).toBe("98")
+  expect(current.events.slice(0, -1)).toEqual(events.slice(78))
+  expect(current.events.at(-1)?.seq).toBe("147")
+  expect(store.liveEvents("30").slice(0, -1)).toEqual(events.slice(98))
+  receive(textChunk(147, "draft"))
+  await vi.advanceTimersByTimeAsync(33)
+  expect(current.historySeq).toBe("147")
+  expect(current.events).toHaveLength(events.length - 78 + 1)
+})
+
+test("a mounted reader keeps every event when one repair exceeds the live journal", async () => {
+  accelerated = true
+  const { events } = sessionWithLiveTrim()
+  const store = useAgentSessionsStore()
+  await store.open("30")
+  const current = store.views["30"]!
+  current.readers = 1
+  await store.pageHistory("30", "earlier")
+  receive(events.at(-1)!)
+  await vi.waitFor(() => expect(current.historySeq).toBe("146"))
+  expect(current.hasLater).toBe(false)
+  expect(current.events).toEqual(events.slice(78))
+  expect(store.liveEvents("30")).toEqual(events.slice(98))
+})
+
+test("printing across a journal gap restores a mounted reader and resumes forward paging", async () => {
+  accelerated = true
+  const { events, advance } = sessionWithLiveTrim()
+  const store = useAgentSessionsStore()
+  await store.open("30")
+  const current = store.views["30"]!
+  current.readers = 1
+  await store.pageHistory("30", "earlier")
+  expect(await store.pageHistory("30", "all")).toBe(true)
+  advance()
+  store.finishPrint("30")
+  expect(current.hasLater).toBe(true)
+  expect(current.events).toEqual(events.slice(78, 96))
+  expect(await store.pageHistory("30", "later")).toBe(true)
+  expect(current.events).toEqual(events.slice(78, 108))
+})
+
+test("a mounted reader can page across a skipped checkpoint without losing its existing transcript", async () => {
+  accelerated = ranges = true
+  const { snapshot, events } = pagedSession(1)
+  const store = useAgentSessionsStore()
+  await store.open("30")
+  const current = store.views["30"]!
+  current.readers = 1
+  snapshot.session.lastEventSeq = "4"
+  events.push(textChunk(3, "missing"), textChunk(4, "tail"))
+  mock.call.mockImplementation(async (method, params) => method === "_deskfleet/session/subscribe" ? snapshot
+    : method === "_deskfleet/session/history" ? params.tail ? events.slice(3) : events.slice(Number(params.afterSeq), Number(params.afterSeq) + params.limit) : {})
+  await store.open("30")
+  expect(current.events).toEqual(events.slice(0, 2))
+  expect(current).toMatchObject({ historyAfter: "3", historySeq: "4", hasEarlier: false, hasLater: true })
+  expect(await store.pageHistory("30", "later")).toBe(true)
+  expect(current.events).toEqual(events)
+  expect(current.hasLater).toBe(false)
+})
 
 test.each([false, true])("printing across a live trim keeps a contiguous reader (anchored %s)", async anchored => {
   accelerated = true

@@ -8,7 +8,13 @@ import type {
 } from "@deskfleet/protocol/host-settings"
 import type { BrowserNotificationPermission } from "./browser-notifications.ts"
 import type { LocalAgentSettingsApi, PrivacyScreenState } from "./local-agent.ts"
-import { notificationSettingsSchema, type NotificationSettings } from "@deskfleet/protocol/settings-catalog"
+import {
+  keepAwakePatchSchema,
+  notificationSettingsSchema,
+  type KeepAwakePatch,
+  type KeepAwakeState,
+  type NotificationSettings,
+} from "@deskfleet/protocol/settings-catalog"
 import type { RemoteAgentSettings } from "@deskfleet/protocol/remote-agent-settings"
 import type { WorktreePreferences } from "@deskfleet/protocol/worktree-preferences"
 
@@ -19,22 +25,25 @@ export type {
   HostSettingsPatch,
   HostSettingsSnapshot,
   HostShellOption,
+  KeepAwakePatch,
+  KeepAwakeState,
   NotificationSettings,
   PrivacyScreenState,
   RemoteAgentSettings,
   WorktreePreferences,
 }
 
-export const SETTINGS_CHANNEL = "deskfleet:settings"
-export const SETTINGS_CHANGED_EVENT = "deskfleet:settings-changed"
-
 export interface LaunchAtStartupState {
   available: boolean
   enabled: boolean
 }
 
-export interface KeepAwakeState {
-  enabled: boolean
+export function validateKeepAwakePatch(value: unknown): KeepAwakePatch {
+  const result = keepAwakePatchSchema.safeParse(value)
+  if (!result.success || Object.keys(result.data).length === 0) {
+    throw new Error("Keep Awake settings must contain boolean preferences")
+  }
+  return result.data
 }
 
 export interface LinuxKeyringState {
@@ -68,8 +77,6 @@ export function validateNotificationSettings(value: unknown): NotificationSettin
   return result.data
 }
 
-export type SettingsResult<T> = { ok: true; value: T } | { ok: false; error: string }
-
 export interface SettingsApi extends LocalAgentSettingsApi {
   getHostSettings(): Promise<HostSettingsSnapshot>
   patchHostSettings(patch: HostSettingsPatch): Promise<HostSettingsSnapshot>
@@ -77,7 +84,7 @@ export interface SettingsApi extends LocalAgentSettingsApi {
   getLaunchAtStartup(): Promise<LaunchAtStartupState>
   setLaunchAtStartup(enabled: boolean): Promise<LaunchAtStartupState>
   getKeepAwake(): Promise<KeepAwakeState>
-  setKeepAwake(enabled: boolean): Promise<KeepAwakeState>
+  setKeepAwake(patch: KeepAwakePatch): Promise<KeepAwakeState>
   getPrivacyScreen?(): Promise<PrivacyScreenState>
   setPrivacyScreen?(enabled: boolean): Promise<PrivacyScreenState>
   getLinuxKeyring?(): Promise<LinuxKeyringState>

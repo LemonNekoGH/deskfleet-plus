@@ -1,9 +1,10 @@
 import { join } from "node:path"
-import type { AndroidEmulatorInfo, DesktopStreamPool, DisplayInfo, LocalApplication, LocalNetworkAccessRequest, NativeCatalog, NativeInfo, NativePeer, NativeTerminal, NotificationPermission, PeerConfig, SystemStatus, TerminalConfig, LinuxDesktopAccess } from "./bindings.d.ts"
+import type { AndroidEmulatorInfo, DesktopPreview, DesktopStreamPool, DisplayInfo, LocalApplication, LocalNetworkAccessRequest, NativeCatalog, NativeInfo, NativePeer, NativeTerminal, NotificationPermission, PeerConfig, SystemStatus, TerminalConfig, LinuxDesktopAccess } from "./bindings.d.ts"
 import type { NatTestResult } from "./bindings.d.ts"
 import type { NativeSpeech, NativeSpeechStatus } from "./bindings.d.ts"
+import type { NativeKeepAwakeOutcome, NativeKeepAwakeRequest } from "./bindings.d.ts"
 
-export type { AndroidEmulatorInfo, DesktopConfig, DesktopStreamPool, DisplayInfo, IceCandidate, IceServer, MediaFailure, NativeInfo, NativePeer, NativeTerminal, NotificationPermission, PeerConfig, PeerEvent, TerminalConfig, TerminalEvent, VideoCodec, LinuxDesktopAccess } from "./bindings.d.ts"
+export type { AndroidEmulatorInfo, DesktopConfig, DesktopPreview, DesktopStreamPool, DisplayInfo, IceCandidate, IceServer, MediaFailure, NativeInfo, NativePeer, NativeTerminal, NotificationPermission, PeerConfig, PeerEvent, TerminalConfig, TerminalEvent, VideoCodec, LinuxDesktopAccess } from "./bindings.d.ts"
 export type { CatalogDirectory, CatalogSnapshot, CatalogWorkspace, CatalogWorkspaceSession, CatalogWorktree, NativeCatalog } from "./bindings.d.ts"
 export type { SystemStatus } from "./bindings.d.ts"
 export type { LocalApplication, LocalApplicationKind } from "./bindings.d.ts"
@@ -11,6 +12,7 @@ export type { LocalNetworkAccessRequest } from "./bindings.d.ts"
 export type { NatMapping, NatFiltering, NatTestStatus, NatTestResult } from "./bindings.d.ts"
 export type { NativeSpeech, NativeSpeechEvent, NativeSpeechStatus } from "./bindings.d.ts"
 export type { GitBranchConfig, GitPolicyPreflight, GitRemote, GitWatchState } from "./bindings.d.ts"
+export type { NativeKeepAwakeOutcome, NativeKeepAwakeRequest } from "./bindings.d.ts"
 
 type Bindings = typeof import("./bindings.d.ts")
 let bindings: Bindings | undefined
@@ -33,6 +35,11 @@ export function nativeInfo(): NativeInfo {
 /** Lock the current interactive OS session for the privacy screen emergency action. */
 export function lockScreen(): Promise<void> {
   return (bindings ??= loadBindings()).lockScreen()
+}
+
+/** Apply native OS keep-awake assertions for this process. */
+export function setKeepAwake(request: NativeKeepAwakeRequest): Promise<NativeKeepAwakeOutcome> {
+  return (bindings ??= loadBindings()).setKeepAwake(request)
 }
 
 export function gitInspectPolicy(path: string, gitDirOnly = false) {
@@ -85,6 +92,10 @@ export function createDesktopStreamPool(): DesktopStreamPool {
   return new (bindings ??= loadBindings()).DesktopStreamPool()
 }
 
+export function createDesktopPreview(displayId: number): DesktopPreview {
+  return new (bindings ??= loadBindings()).DesktopPreview(displayId)
+}
+
 export function createTerminal(config: TerminalConfig): Promise<NativeTerminal> {
   return (bindings ??= loadBindings()).createTerminal(config)
 }
@@ -125,6 +136,11 @@ export function startAndroidEmulator(avdId: string): Promise<AndroidEmulatorInfo
 
 export function stopAndroidEmulator(id: string): Promise<void> {
   return (bindings ??= loadBindings()).stopAndroidEmulator(id)
+}
+
+/** Stop every DeskFleet-spawned Android Emulator cleanly on daemon shutdown. */
+export function stopAllAndroidEmulators(): Promise<number> {
+  return (bindings ??= loadBindings()).stopAllAndroidEmulators()
 }
 
 export function sendAndroidEmulatorAction(id: string, action: string): Promise<void> {
@@ -209,6 +225,11 @@ export function waitLinuxDesktopAccessChange(seen: number): Promise<number | nul
 /** Close the daemon's Linux desktop access resources. */
 export function closeLinuxDesktopAccess(): Promise<void> {
   return (bindings ??= loadBindings()).closeLinuxDesktopAccess()
+}
+
+/** Check whether the selected desktop can supply unencoded preview frames. */
+export function desktopPreviewSupported(): Promise<boolean> {
+  return (bindings ??= loadBindings()).desktopPreviewSupported()
 }
 
 /** Discover platform desktop support without opening a consent dialog. */
