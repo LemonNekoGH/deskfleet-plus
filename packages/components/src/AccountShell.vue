@@ -21,10 +21,8 @@ import SeasonalAppIconPrompt from "./components/common/SeasonalAppIconPrompt.vue
 import TeamAccessDialog from "./components/account/TeamAccessDialog.vue"
 import TeamOnboarding from "./components/account/TeamOnboarding.vue"
 import ShareTargetDialog from "./components/share/ShareTargetDialog.vue"
+import ShellStatusStrip from "./components/chrome/ShellStatusStrip.vue"
 import AccountFooter from "./components/sidebar/AccountFooter.vue"
-import AccountNotices from "./components/sidebar/AccountNotices.vue"
-import AppUpdateNotice from "./components/sidebar/AppUpdateNotice.vue"
-import WindowsDesktopServiceNotice from "./components/sidebar/WindowsDesktopServiceNotice.vue"
 import SidebarLink from "./components/sidebar/SidebarLink.vue"
 import { router } from "./router/index.ts"
 import { accountSessionKey, createAccountSession } from "./composables/useAccountSession.ts"
@@ -44,6 +42,7 @@ import { createFollowUpMachineResolver } from "./services/workspace-agent-follow
 import { useAppearanceStore } from "./stores/appearance.ts"
 import { machineBatteriesKey, useMachineBatteriesStore } from "./stores/machine-batteries.ts"
 import { useOutlineAudioStore } from "./stores/outline-audio.ts"
+import { promptSnippetsStoreKey, usePromptSnippetsStore } from "./stores/prompt-snippets.ts"
 import { platformClientKey } from "./composables/usePlatformClient.ts"
 import { incomingShareApiKey, useOptionalPluginService } from "./sdk/index.ts"
 
@@ -84,6 +83,9 @@ async function refreshNotificationPermission(): Promise<void> {
   }
 }
 watch(notificationsEnabled, () => { void refreshNotificationPermission() }, { immediate: true })
+const browserNotificationPrompt = computed(() =>
+  !browserNotificationOnboardingComplete.value && browserNotificationPermission.value === "default",
+)
 const { t } = useI18n()
 const workspaceMode = useWorkspaceAgentMode()
 const session = createAccountSession(props.host.central!, props.host.initialError, props.host.remoteWorkspaceAgent, () => workspaceMode.value)
@@ -93,7 +95,10 @@ provide(accountSessionKey, session)
 const batteries = useMachineBatteriesStore()
 batteries.attachAccount(session)
 provide(machineBatteriesKey, batteries)
-const runtimes = createMachineRuntimes(props.host, session, useAppearanceStore(), useOutlineAudioStore(), batteries)
+const promptSnippets = usePromptSnippetsStore()
+promptSnippets.attachAccount(session)
+provide(promptSnippetsStoreKey, promptSnippets)
+const runtimes = createMachineRuntimes(props.host, session, useAppearanceStore(), useOutlineAudioStore(), batteries, promptSnippets)
 provide(machineRuntimesKey, runtimes)
 if (runtimes.workspaceAgentSummary) provide(workspaceAgentSummaryKey, runtimes.workspaceAgentSummary)
 const stopBeforeSignOut = session.onBeforeSignOut?.(async ({ serverUrl, userId }) => {
@@ -232,6 +237,9 @@ function closeIncomingShare(): void {
   activeIncomingShare.value = undefined
   void pullIncomingShare()
 }
+const showShellStatusStrip = computed(() =>
+  ready.value && onboarding.value?.step === "complete" && !!account.value.user && !browserNotificationPrompt.value,
+)
 </script>
 
 <template>
@@ -242,8 +250,9 @@ function closeIncomingShare(): void {
         <p role="status" class="m-0 whitespace-pre-wrap break-words px-5 py-2 text-sm">{{ site.announcement }}</p>
       </UiScrollArea>
     </div>
+    <ShellStatusStrip v-if="showShellStatusStrip" />
     <template v-if="ready && onboarding">
-      <BrowserNotificationOnboarding v-if="!browserNotificationOnboardingComplete && browserNotificationPermission === 'default'" :site-name="site?.siteName ?? 'DeskFleet'" :show-demo="!account.user" @complete="browserNotificationOnboardingComplete = true" />
+      <BrowserNotificationOnboarding v-if="browserNotificationPrompt" :site-name="site?.siteName ?? 'DeskFleet'" :show-demo="!account.user" @complete="browserNotificationOnboardingComplete = true" />
       <WelcomePage v-else-if="onboarding.step !== 'complete' || !account.user" :host="host" :state="onboarding" @change="onboarding = $event" />
       <!-- Only the selected route mounts here; opened machines retain their stores and peers. -->
       <MachineSurface v-else-if="machine" :key="machineScopeKey" :session="session" :machine="machine" @ready="finishBillingReturn" />
@@ -257,9 +266,6 @@ function closeIncomingShare(): void {
           </nav>
           <div class="hidden md:block md:flex-1" />
           <div :class="route.name === 'super-agent' ? 'hidden md:contents' : 'contents'">
-            <AccountNotices />
-            <WindowsDesktopServiceNotice />
-            <AppUpdateNotice />
             <AccountFooter />
           </div>
         </aside>

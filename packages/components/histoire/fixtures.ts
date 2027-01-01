@@ -659,7 +659,7 @@ export function createStoryCentral(): CentralApi & SiteAdministrationApi {
     githubPullRequest: async () => ({ pullRequest: null }),
     githubRepositoryItems: async () => ({ items: [], nextCursor: null }),
     promptSnippets: async () => ({ snippets: [], revision: 0, updatedAt: null }),
-    updatePromptSnippets: async snippets => ({ snippets, revision: 1, updatedAt: "2026-12-19T00:00:00.000Z" }),
+    updatePromptSnippets: async (snippets, expectedRevision) => ({ snippets, revision: expectedRevision + 1, updatedAt: "2026-12-19T00:00:00.000Z" }),
     search: async () => ({ results: [] }),
     scheduleSnapshot: async () => ({ tasks: structuredClone(schedules), lastObservedAt: "2026-10-31T12:00:00Z" }),
     manageGithub: async () => {},
@@ -879,6 +879,10 @@ export function createStoryCentral(): CentralApi & SiteAdministrationApi {
         elicitations: [{ id: "elic-1", state: "pending", createdAt: "2026-10-29T14:21:00Z" }],
       },
     ],
+    forceArchiveSession: async (_teamId: string, _machineId: string, sessionId: string) => ({
+      sessionId, archiveState: "archived" as const,
+    }),
+    forceReleaseMachineCapacity: async () => ({ archivedSessionIds: [] as string[], releasedReservations: 0 }),
     session: async () => ({
       snapshot: structuredClone(storySessionSnapshot),
       lastEventSeq: "6",

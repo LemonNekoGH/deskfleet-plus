@@ -19,6 +19,12 @@ export interface ScheduleInput {
   enabled: boolean
   /** When true, dispatched Sessions auto-approve permission requests (YOLO). Absent or false keeps the previous approval behavior. */
   yolo?: boolean
+  /**
+   * When false, completed new-Session runs stay active. Absent or true archives the
+   * Session after the run finishes (and any hosted report settles) when the worktree is clean.
+   * Existing-Session targets ignore this field.
+   */
+  archiveCompleted?: boolean
   target: ScheduleTarget
   trigger: ScheduleTrigger
 }
@@ -154,6 +160,9 @@ export function scheduleInput(value: unknown): ScheduleInput {
   resourceId(input.workspaceId)
   if (typeof input.enabled !== "boolean") throw new Error("Invalid schedule enabled state")
   if (input.yolo !== undefined && typeof input.yolo !== "boolean") throw new Error("Invalid schedule YOLO flag")
+  if (input.archiveCompleted !== undefined && typeof input.archiveCompleted !== "boolean") {
+    throw new Error("Invalid schedule archiveCompleted flag")
+  }
   const target = scheduleObject(input.target)
   if (target.baseBranch !== undefined && (target.kind !== "new" || target.context !== "worktree")) {
     throw new Error("A scheduled base branch requires a new worktree")
@@ -174,12 +183,36 @@ export function scheduleInput(value: unknown): ScheduleInput {
     }
   } else throw new Error("Invalid schedule target")
   // Omit false so legacy payloads and older readers stay byte-compatible when YOLO is unused.
+  // Omit archiveCompleted unless false so default auto-archive stays compact for new-Session targets.
   return { title: nonempty(input.title, "title", 200), prompt: nonempty(input.prompt, "prompt", 100_000), workspaceId: input.workspaceId as string,
-    enabled: input.enabled, ...(input.yolo === true ? { yolo: true } : {}), target: parsed, trigger: scheduleTrigger(input.trigger) }
+    enabled: input.enabled, ...(input.yolo === true ? { yolo: true } : {}),
+    ...(input.archiveCompleted === false ? { archiveCompleted: false } : {}),
+    target: parsed, trigger: scheduleTrigger(input.trigger) }
+}
+
+function sameScheduleConfiguration(
+  left: ScheduleTarget & { kind: "new" },
+  right: ScheduleTarget & { kind: "new" },
+): boolean {
+  const a = left.configuration
+  const b = right.configuration
+  if (a === b) return true
+  if (!a || !b) return !a && !b
+  if (a.model !== b.model || a.reasoningEffort !== b.reasoningEffort || a.mode !== b.mode) return false
+  const leftValues = a.configValues ?? {}
+  const rightValues = b.configValues ?? {}
+  const leftKeys = Object.keys(leftValues).sort()
+  const rightKeys = Object.keys(rightValues).sort()
+  if (leftKeys.length !== rightKeys.length) return false
+  return leftKeys.every((key, index) => key === rightKeys[index] && leftValues[key] === rightValues[key])
 }
 
 export function sameScheduleTarget(left: ScheduleTarget, right: ScheduleTarget): boolean {
   return left.kind === "existing"
     ? right.kind === "existing" && left.sessionId === right.sessionId
-    : right.kind === "new" && left.context === right.context && left.provider === right.provider && left.baseBranch === right.baseBranch
+    : right.kind === "new"
+      && left.context === right.context
+      && left.provider === right.provider
+      && left.baseBranch === right.baseBranch
+      && sameScheduleConfiguration(left, right)
 }

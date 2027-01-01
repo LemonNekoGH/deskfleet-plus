@@ -14,6 +14,7 @@ import { useFleetStore } from "../../stores/fleet.ts"
 import {
   clampWebPreviewDimension,
   computeWebPreviewFitScale,
+  formatForwardedLoopbackUrl,
   formatWebPreviewTabTitle,
   formatWebPreviewUrl,
   parseWebPreviewInput,
@@ -64,6 +65,18 @@ const fitToStage = ref(true)
 const stageRef = useTemplateRef<HTMLElement>("stageRef")
 const { width: stageWidth, height: stageHeight } = useElementSize(stageRef)
 const drag = ref<{ x: number; y: number; w: number; h: number; scale: number } | null>(null)
+const iframeMasked = ref(false)
+
+function isSplitterTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest(".dv-sash, .ui-sash"))
+}
+
+function dismissOpenMenus(): void {
+  if (!document.querySelector('[role="menu"]')) return
+  // Close menus with an outside pointerdown. Do not synthesize Escape — FocusOverlay
+  // and other window key handlers would treat that as a real dismiss.
+  document.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }))
+}
 
 const account = useAccountSession()
 const machine = computed(() =>
@@ -74,7 +87,10 @@ const machine = computed(() =>
         ? fleet.findMachine(props.machineId)
         : undefined),
 )
-const useDirectLocal = computed(() => Boolean(machine.value?.local && client.platform !== "web"))
+const isLocalDesktop = computed(() => Boolean(machine.value?.local && client.platform !== "web"))
+// Chromium's CSP3 parser rejects bracketed IPv6 host literals ([::1]) in frame-src, so local
+// Desktop [::1] previews tunnel through 127.0.0.1:<localPort> rather than framing [::1] directly.
+const useDirectLocal = computed(() => isLocalDesktop.value && committedTarget.value?.host !== "::1")
 const teamId = computed(() =>
   props.hostMachine?.teamId
   ?? account?.machines.value.find(item => item.id === machine.value?.id)?.teamId
@@ -86,7 +102,12 @@ const actualUrl = computed(() => {
   const target = committedTarget.value
   if (!target || !machine.value || machineOffline.value) return undefined
   if (useDirectLocal.value) return formatWebPreviewUrl(target, true)
-  return forward.value ? `http://127.0.0.1:${forward.value.localPort}${target.path}` : undefined
+  return forward.value ? formatForwardedLoopbackUrl(target, forward.value.localPort, true) : undefined
+})
+const externalUrl = computed(() => {
+  const target = committedTarget.value
+  if (isLocalDesktop.value && target && machine.value) return formatWebPreviewUrl(target, true)
+  return actualUrl.value
 })
 const title = computed(() => formatWebPreviewTabTitle(committedTarget.value, t("webPreview.title")))
 const committedLogicalUrl = computed(() => (committedTarget.value ? formatWebPreviewUrl(committedTarget.value) : ""))
@@ -118,14 +139,15 @@ watch([actualUrl, iframeKey], ([url]) => {
 watchImmediate(
   [
     () => machine.value?.id,
-    () => Boolean(machine.value?.local || machine.value?.online),
+    () => Boolean(machine.value?.online),
+    isLocalDesktop,
     useDirectLocal,
     teamId,
     () => committedTarget.value?.host,
     () => committedTarget.value?.port,
     retryNonce,
   ],
-  ([machineId, reachable, direct, resolvedTeamId, host, port], _previous, onCleanup) => {
+  ([machineId, online, localDesktop, direct, resolvedTeamId, host, port], _previous, onCleanup) => {
     let cancelled = false
     let startedId: string | undefined
 
@@ -139,12 +161,16 @@ watchImmediate(
       if (startedId) void portsApi?.stop(startedId).catch(() => {})
     })
 
-    if (direct || !machineId || !reachable || !resolvedTeamId || !host || !port) {
+    if (direct || !machineId || !host || !port) {
       connecting.value = false
       return
     }
-    if (!portsApi) {
-      connectError.value = t("webPreview.unavailable")
+    if (!online || !resolvedTeamId || !portsApi) {
+      if (localDesktop) {
+        connectError.value = t(!portsApi ? "webPreview.unavailable" : "webPreview.ipv6TunnelUnavailable")
+      } else if (online && resolvedTeamId && !portsApi) {
+        connectError.value = t("webPreview.unavailable")
+      }
       connecting.value = false
       return
     }
@@ -180,6 +206,11 @@ useEventListener("pointermove", event => {
   }
 })
 useEventListener(["pointerup", "pointercancel"], () => { drag.value = null })
+useEventListener(document, "pointerdown", event => {
+  if (isSplitterTarget(event.target)) iframeMasked.value = true
+}, { capture: true })
+useEventListener(document, ["pointerup", "pointercancel"], () => { iframeMasked.value = false }, { capture: true })
+useEventListener(window, "blur", dismissOpenMenus)
 
 async function ensureForwardAlive(): Promise<boolean> {
   const current = forward.value
@@ -198,6 +229,10 @@ async function ensureForwardAlive(): Promise<boolean> {
   return true
 }
 
+function isSameOrigin(previous: WebPreviewTarget | null, next: WebPreviewTarget): boolean {
+  return previous?.protocol === next.protocol && previous?.host === next.host && previous?.port === next.port
+}
+
 async function applyTarget(raw: string): Promise<void> {
   const parsed = parseWebPreviewInput(raw)
   if (!parsed) {
@@ -205,7 +240,7 @@ async function applyTarget(raw: string): Promise<void> {
     return
   }
   const previous = committedTarget.value
-  const sameOrigin = previous?.host === parsed.host && previous?.port === parsed.port
+  const sameOrigin = isSameOrigin(previous, parsed)
   const samePath = previous?.path === parsed.path
   const logicalUrl = formatWebPreviewUrl(parsed)
   committedTarget.value = parsed
@@ -222,7 +257,7 @@ watch(
     const parsed = nextUrl ? parseWebPreviewInput(nextUrl) : null
     if (!parsed) return
     const previous = committedTarget.value
-    const sameOrigin = previous?.host === parsed.host && previous?.port === parsed.port
+    const sameOrigin = isSameOrigin(previous, parsed)
     const samePath = previous?.path === parsed.path
     const explicitNavigation = nextNavId !== undefined && nextNavId !== prevNavId
     if (sameOrigin && samePath && !explicitNavigation) return
@@ -246,7 +281,7 @@ async function reload(): Promise<void> {
 }
 
 function openExternal(): void {
-  const url = actualUrl.value
+  const url = externalUrl.value
   if (!url) return
   if (client.openExternal) void client.openExternal(url)
   else window.open(url, "_blank", "noopener,noreferrer")
@@ -281,7 +316,7 @@ function onCornerKeydown(event: KeyboardEvent): void {
         <UiButton v-if="addressDirty && addressInput.trim()" type="submit" size="sm" variant="primary" data-web-preview-go class="h-8 shrink-0 px-2.5 text-xs">{{ t('webPreview.open') }}</UiButton>
       </form>
       <WebPreviewViewportMenu :viewport="viewport" :fit-to-stage="fitToStage" :scale="fixedScale" :disabled="!actualUrl" @update:viewport="viewport = $event" @update:fit-to-stage="fitToStage = $event" />
-      <UiButton variant="ghost" size="icon" :label="t('webPreview.openExternal')" :disabled="!actualUrl" data-web-preview-external @click="openExternal">
+      <UiButton variant="ghost" size="icon" :label="t('webPreview.openExternal')" :disabled="!externalUrl" data-web-preview-external @click="openExternal">
         <ExternalLink :size="15" :stroke-width="1.75" aria-hidden="true" />
       </UiButton>
     </header>
@@ -332,9 +367,9 @@ function onCornerKeydown(event: KeyboardEvent): void {
           :class="viewport.mode === 'fixed' ? 'overflow-hidden rounded-[5px]' : 'h-full w-full'"
           :style="viewport.mode === 'fixed' ? { width: `${viewport.width}px`, height: `${viewport.height}px`, transform: fixedScale < 1 ? `scale(${fixedScale})` : undefined, transformOrigin: 'top left' } : undefined"
         >
-          <iframe :key="iframeKey" :src="actualUrl" :title="title" sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-downloads" data-web-preview-iframe class="block h-full w-full border-0 bg-white" @load="finishPageLoad" @error="finishPageLoad" />
+          <iframe :key="iframeKey" :src="actualUrl" :title="title" sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-downloads" data-web-preview-iframe class="block h-full w-full border-0 bg-white" :class="iframeMasked && 'pointer-events-none'" @load="finishPageLoad" @error="finishPageLoad" @focus="dismissOpenMenus" />
         </div>
-        <div v-if="drag" class="absolute inset-0 z-10" aria-hidden="true" />
+        <div v-if="drag || iframeMasked" class="absolute inset-0 z-10" aria-hidden="true" />
         <button v-if="viewport.mode === 'fixed'" type="button" data-web-preview-resize="corner" :aria-label="t('webPreview.resizeViewport')" class="absolute -bottom-2 -right-2 z-20 h-3.5 w-3.5 cursor-nwse-resize touch-none select-none rounded-full border border-ui-surface bg-ui-border ui-motion hover:bg-ui-accent focus-visible:bg-ui-accent focus-visible:outline-none" @pointerdown="startCornerResize" @keydown="onCornerKeydown" />
       </div>
     </div>

@@ -561,7 +561,31 @@
       "title": "アクティブなセッションの上限に達しました",
       "description": "現在のチームプランの未アーカイブセッション上限に達しました。別のセッションをアーカイブするか、プランをアップグレードしてください。",
       "mobileDescription": "現在のチームプランの未アーカイブセッション上限に達しました。別のセッションをアーカイブしてから続行してください。"
-    }
+    },
+    "agentConnectionClosed": "エージェント接続が閉じられました",
+    "historyIncomplete": "会話履歴が不完全です。再接続して欠落したイベントを読み込んでください",
+    "historyCheckpointIncomplete": "会話チェックポイントが欠落した制御をカバーしていません",
+    "historyContentUnavailable": "履歴コンテンツページを利用できません",
+    "sessionSummaryMissing": "登録済みインベントリにセッション概要がまだありません",
+    "localDaemonUnavailable": "ローカルデーモンを利用できません",
+    "workspaceNotLocal": "ワークスペースはローカルデーモン上にありません",
+    "workspaceCreating": "これらのディレクトリのワークスペースを作成中です",
+    "workspaceChangedRetry": "ワークスペースが変更されました。名前とディレクトリを確認してから再試行してください。",
+    "workspaceAgentUnavailable": "このマシンでは Workspace Agent を利用できません",
+    "workspaceAgentConnectionChanged": "ディスパッチ前に Workspace Agent の接続が変更されました",
+    "followUpUnsupported": "対象マシンはプロアクティブなバックグラウンドフォローアップに対応していません",
+    "followUpUnavailableHost": "このホストではプロアクティブフォローアップを利用できません",
+    "attachmentUnavailable": "添付ファイルを利用できません",
+    "videoCodecUnavailable": "選択したビデオコーデックを利用できません。",
+    "desktopInputInvalid": "無効なデスクトップ入力レスポンスです",
+    "desktopResponseWrongChannel": "デスクトップ応答が誤ったチャネルにあります",
+    "desktopConfigurationInvalid": "無効なデスクトップ設定レスポンスです",
+    "desktopConnectionLost": "デスクトップ接続が切断されました",
+    "enrollLocalUnavailable": "このクライアントからはこのコンピュータに接続できません",
+    "selectTeamFirst": "先にチームを選択してください",
+    "clipboardUnavailable": "クリップボードを利用できません",
+    "unsupportedClientRequest": "サポートされていないクライアントリクエストです",
+    "permissionIdentityMissing": "権限リクエストに永続 ID がありません"
   },
   "pullRequest": {
     "indicator": "PR #{number} · {state} · {title}",
@@ -1095,6 +1119,8 @@
     "approvals": "承認",
     "yolo": "YOLO",
     "yoloHint": "このタスク実行時にエージェントの権限要求を自動承認します。既存セッションが対象の場合、実行後も YOLO はオンのままです。",
+    "archiveCompleted": "完了したセッションをアーカイブ",
+    "archiveCompletedHint": "新規セッションの実行が終わり（レポートがある場合は配信後）、ワークツリーがクリーンならセッションをアーカイブし、チームのアクティブセッション枠を解放します。",
     "yoloConfirmation": {
       "title": "このタスクで YOLO を有効にしますか？",
       "description": "YOLO が有効な間、このタスクの実行で発生するエージェントの権限要求は自動承認されます。新規セッションは YOLO 付きで作成され、既存セッション対象では実行後も YOLO がオンのままになります。",
@@ -2029,7 +2055,7 @@
     "notGit": "Git チェックアウトではありません",
     "clean": "変更はありません",
     "allViewedHidden": "すべての変更が確認済みのため非表示です",
-    "gitUnavailable": "Git の状態はオンラインのローカルマシン上にあるセッションで確認できます。",
+    "gitUnavailable": "このマシンがオンラインのときに Git の状態を確認できます。",
     "gitPaused": "リアルタイム更新を一時停止中",
     "gitStale": "最後に読み込んだ変更を表示しています。",
     "gitLoading": "Git の変更を読み込み中…",
@@ -2415,6 +2441,7 @@
     "forking": "セッションを分岐中…",
     "deleteDirectoryQuestion": "このセッションと会話を削除しますか？作業ディレクトリとファイルはそのまま残ります。",
     "archive": "セッションをアーカイブ",
+    "forceArchive": "オフラインを強制アーカイブ",
     "restore": "セッションを復元",
     "retryArchive": "アーカイブを再試行",
     "archiveQuestion": "このセッションをアーカイブしますか？実行中のエージェントとターミナルは停止します。会話、作業ディレクトリ、ファイルは保持されます。",
@@ -2745,6 +2772,7 @@
     "pdfPasswordRequired": "この PDF にはパスワードが必要です。PDF リーダーで開いてください。",
     "pdfPreviousPage": "前のページ",
     "pdfNextPage": "次のページ",
+    "pdfGoToPage": "ページ番号",
     "pdfPage": "{total} ページ中 {page} ページ",
     "csvEmpty": "この CSV ファイルは空です。",
     "csvPreviewLimit": "先頭の {rows} 行と {columns} 列を表示しています。",
@@ -3251,7 +3279,7 @@
     "new": "新しい Web プレビュー",
     "reload": "再読み込み",
     "addressLabel": "プレビューのアドレスまたはポート",
-    "addressPlaceholder": "ポートまたは localhost URL を入力（例: 5173）",
+    "addressPlaceholder": "ポートまたは localhost URL を入力（例: 5173 または https://localhost:5173）",
     "open": "開く",
     "openInPreview": "プレビューで開く",
     "openExternal": "ブラウザーで開く",
@@ -3272,7 +3300,7 @@
       "desktop": "デスクトップ"
     },
     "resizeViewport": "ビューポートサイズを調整します。矢印キーでも調整できます。",
-    "invalidAddress": "ループバックポートまたは HTTP URL（localhost、127.0.0.1、[::1]）を入力してください。",
+    "invalidAddress": "ループバックポートまたは HTTP/HTTPS URL（localhost、127.0.0.1、[::1]）を入力してください。",
     "emptyTitle": "ローカル Web サーバーをプレビュー",
     "emptyDescription": "このセッションのマシンの開発サーバーにポートまたはループバック URL で接続します。",
     "offlineTitle": "マシンがオフラインです",
@@ -3280,7 +3308,8 @@
     "connecting": "プレビュートンネルに接続中…",
     "connectErrorTitle": "プレビューに接続できませんでした",
     "retry": "再試行",
-    "unavailable": "このプラットフォームでは Web プレビューを利用できません。"
+    "unavailable": "このプラットフォームでは Web プレビューを利用できません。",
+    "ipv6TunnelUnavailable": "アプリ内で [::1] をプレビューするにはマシンがオンラインである必要があります。再接続するか、localhost または 127.0.0.1 を使用するか、システムブラウザーで開いてください。"
   },
   "localDaemon": {
     "notStartedTitle": "ローカル Daemon が起動していません",
@@ -3421,17 +3450,33 @@
     "removeTitle": "/{command} を削除しますか？",
     "removeHint": "このスニペットはコンポーザーに表示されなくなります。既存の下書きは変更されません。",
     "errors": {
+      "limit": "プロンプトスニペットは最大 500 件まで保存できます。",
       "command": "コマンド名を入力してください。",
+      "commandTooLong": "コマンド名は 48 文字以内で入力してください。",
       "commandInvalid": "スペースやスラッシュを含まない 1 語で入力してください。",
       "commandReserved": "このコマンドは DeskFleet が予約しています。",
       "commandDuplicate": "別のプロンプトスニペットが同じコマンドを使用しています。",
-      "content": "プロンプト本文を入力してください。"
+      "descriptionTooLong": "説明は 160 文字以内で入力してください。",
+      "content": "プロンプト本文を入力してください。",
+      "contentTooLong": "プロンプト本文は 100 KB 以内にしてください。"
     },
     "sync": {
       "syncing": "DeskFleet アカウントと同期しています…",
       "synced": "DeskFleet アカウントと同期済みです。",
+      "conflict": "同期を完了するには、以下の競合する変更を解決してください。",
       "error": "DeskFleet アカウントと同期できませんでした。変更はこのデバイスに保存されています。",
       "retry": "再試行"
+    },
+    "conflicts": {
+      "title": "競合するプロンプトスニペットを解決",
+      "description": "これらのプロンプトスニペットは、同期前に別のデバイスでも変更されました。残すバージョンを選択してください。",
+      "thisDevice": "このデバイス",
+      "cloudAccount": "アカウント版",
+      "deleted": "削除済み",
+      "keepLocal": "このデバイスを残す",
+      "keepLocalNamed": "/{command} はこのデバイスを残す",
+      "useCloud": "アカウント版を使用",
+      "useCloudNamed": "/{command} はアカウント版を使用"
     }
   },
   "exitPrompt": {
@@ -3538,11 +3583,24 @@
     "push": "プッシュ",
     "pushAhead": "プッシュ ({count})",
     "publishBranch": "ブランチを公開",
+    "fetch": "フェッチ",
+    "pull": "プル",
+    "pullBehind": "プル ({count})",
     "noChangesToCommit": "コミットする変更はありません。",
     "commitSuccess": "{oid} をコミットしました",
     "pushSuccess": "{branch} を {remote} にプッシュしました",
+    "fetchSuccess": "{remote} からフェッチしました",
+    "pullSuccess": "{remote} から {branch} をプルしました",
     "stageFile": "{path} をステージ",
     "unstageFile": "{path} のステージを解除",
+    "discardFile": "{path} の変更を破棄",
+    "discardUntrackedFile": "未追跡の {path} を削除",
+    "discardAction": "変更を破棄",
+    "deleteFileAction": "ファイルを削除",
+    "discardDialogTitle": "ファイルの変更を破棄しますか？",
+    "discardDialogBody": "「{path}」の未ステージの変更は元に戻せなくなります。",
+    "discardUntrackedTitle": "未追跡ファイルを削除しますか？",
+    "discardUntrackedBody": "未追跡ファイル「{path}」をディスクから完全に削除します。",
     "stageGroup": "このセクションをすべてステージ",
     "unstageAll": "すべてのステージを解除",
     "commitTree": "コミットグラフ",
@@ -3567,6 +3625,30 @@
       "rebase": "Git リベースが進行中です。",
       "cherry-pick": "Git チェリーピックが進行中です。",
       "revert": "Git リバートが進行中です。"
+    },
+    "abortOperation": {
+      "merge": "マージを中止",
+      "rebase": "リベースを中止",
+      "cherry-pick": "チェリーピックを中止",
+      "revert": "リバートを中止"
+    },
+    "abortDialogTitle": {
+      "merge": "Git マージを中止しますか？",
+      "rebase": "Git リベースを中止しますか？",
+      "cherry-pick": "Git チェリーピックを中止しますか？",
+      "revert": "Git リバートを中止しますか？"
+    },
+    "abortDialogBody": {
+      "merge": "進行中のマージを中止し、マージ前の HEAD の状態に戻します。",
+      "rebase": "進行中のリベースを中止し、元のブランチの状態に戻します。",
+      "cherry-pick": "進行中のチェリーピックを中止し、HEAD の状態に戻します。",
+      "revert": "進行中のリバートを中止し、HEAD の状態に戻します。"
+    },
+    "abortSuccess": {
+      "merge": "Git マージを中止しました。",
+      "rebase": "Git リベースを中止しました。",
+      "cherry-pick": "Git チェリーピックを中止しました。",
+      "revert": "Git リバートを中止しました。"
     }
   }
 }

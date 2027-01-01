@@ -68,6 +68,14 @@ function isViewActive(viewId: string): boolean {
   return activeId.value === viewId && !overviewOpen.value && !zooming.value && !layout.sidebarOpen
 }
 
+function blurFocusedInput(): void {
+  const active = document.activeElement
+  if (!(active instanceof HTMLElement)) return
+  if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement || active instanceof HTMLSelectElement || active.isContentEditable) {
+    active.blur()
+  }
+}
+
 function reveal(index: number): void {
   const item = props.windows[index]
   // A peek or overview must not start a lazy live connection (terminal, remote desktop, web preview).
@@ -118,6 +126,8 @@ watch(() => props.windows, next => {
 })
 
 watch(() => layout.sidebarOpen, open => { if (open && overviewOpen.value) void transitionOverview(false) })
+watch(activeId, (next, previous) => { if (previous && next !== previous) blurFocusedInput() })
+watch(overviewOpen, open => { if (open) blurFocusedInput() })
 
 async function runAction(action: WindowAction): Promise<void> {
   if (busy.value || action.disabled) return
@@ -216,6 +226,18 @@ function dismissOverview(): void {
   }
 }
 
+const defaultViewId = computed(() => props.defaultActiveId ?? props.windows[0]?.id ?? "")
+
+function handleEscape(): void {
+  if (overviewOpen.value) {
+    dismissOverview()
+    return
+  }
+  if (defaultViewId.value && activeId.value !== defaultViewId.value) {
+    focus(defaultViewId.value)
+  }
+}
+
 const { scrolling } = useMobileViewportSwipe({
   scroller,
   width: () => viewportWidth.value,
@@ -231,7 +253,14 @@ defineExpose({ focus })
 </script>
 
 <template>
-  <component :is="as" data-mobile-windows class="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-ui-canvas" @keydown.esc="dismissOverview">
+  <component
+    :is="as"
+    data-mobile-windows
+    :data-mobile-default-view="defaultViewId || undefined"
+    :data-mobile-active-view="activeId || undefined"
+    class="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-ui-canvas"
+    @keydown.esc="handleEscape"
+  >
     <header
       class="box-content flex h-12 shrink-0 items-center gap-2 pr-3"
       :class="{

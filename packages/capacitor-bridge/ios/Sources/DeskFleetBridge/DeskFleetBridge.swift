@@ -57,7 +57,11 @@ private let viewerEventCallback: @convention(c) (UnsafePointer<CChar>?, UnsafePo
         if payload.contains("\"type\":\"textInputFocus\""),
            let entry = DeskFleetBridge.sessions[sessionId],
            entry.presentation != "hidden" {
-            entry.controller.applyRemoteTextInputFocus(payload)
+            let focused = (payload.data(using: .utf8))
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["focused"] as? Bool ?? false
+            if !focused || entry.presentation != "drawer" || entry.controller.holdsKeyboardFocus {
+                entry.controller.applyRemoteTextInputFocus(payload)
+            }
         }
         DeskFleetBridge.notifyViewerEvent(sessionId: sessionId, payload: payload)
     }
@@ -126,7 +130,10 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
         CAPPluginMethod(name: "iosScreenShareStartBroadcast", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "iosScreenShareStopBroadcast", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "iosScreenShareOpenLocalDevVpn", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "shareFile", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "shareFileBegin", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "shareFileAppend", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "shareFilePresent", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "shareFileAbort", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setSelectionMenu", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setTerminalKeyboard", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "windowBootstrap", returnType: CAPPluginReturnPromise),
@@ -160,6 +167,46 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
     private var screenShareWaitTimer: DispatchSourceTimer?
     private var screenSharePickerPresented = false
     private var screenShareStartDeadlineMs: UInt64 = 0
+    private let shareExportQueue = DispatchQueue(label: "ai.yetanother.deskfleet.share-export")
+    private let shareExportLock = NSLock()
+    private var shareExports: [String: ShareExportSession] = [:]
+    private var shareExportsDisposed = false
+
+    private struct ShareExportSession {
+        let directory: URL
+        let fileURL: URL
+        let handle: FileHandle
+        let name: String
+    }
+
+    private func takeShareExports() -> [ShareExportSession] {
+        shareExportLock.lock()
+        shareExportsDisposed = true
+        let pending = Array(shareExports.values)
+        shareExports.removeAll()
+        shareExportLock.unlock()
+        return pending
+    }
+
+    private func storeShareExport(_ exportId: String, _ session: ShareExportSession) -> Bool {
+        shareExportLock.lock()
+        defer { shareExportLock.unlock() }
+        if shareExportsDisposed { return false }
+        shareExports[exportId] = session
+        return true
+    }
+
+    private func shareExport(_ exportId: String) -> ShareExportSession? {
+        shareExportLock.lock()
+        defer { shareExportLock.unlock() }
+        return shareExportsDisposed ? nil : shareExports[exportId]
+    }
+
+    private func removeShareExport(_ exportId: String) -> ShareExportSession? {
+        shareExportLock.lock()
+        defer { shareExportLock.unlock() }
+        return shareExports.removeValue(forKey: exportId)
+    }
 
     private static func broadcastToBridges(_ eventName: String, data: [String: Any]) {
         portsQueue.async {
@@ -630,33 +677,78 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
     @objc func shareImport(_ call: CAPPluginCall) { shareInbox.importFiles(call) }
     @objc func shareDiscard(_ call: CAPPluginCall) { shareInbox.discard(call) }
 
-    @objc func shareFile(_ call: CAPPluginCall) {
+    @objc func shareFileBegin(_ call: CAPPluginCall) {
         let name = ShareInboxStore.sanitizeFileName(call.getString("name") ?? "File")
-        guard let encoded = call.getString("dataBase64"),
-              let data = Data(base64Encoded: encoded, options: [.ignoreUnknownCharacters]) else {
-            return call.reject("Missing or invalid file data")
-        }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        shareExportQueue.async { [weak self] in
+            guard let self else { return call.reject("Share export is unavailable") }
             let fm = FileManager.default
-            let exportDir: URL
-            let fileURL: URL
             do {
                 let cacheDir = try fm.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
                 let root = cacheDir.appendingPathComponent("DeskFleetShareExport", isDirectory: true)
                 ShareInboxStore.sweepStaleDirectories(in: root, maxAge: 3600, fileManager: fm)
-                exportDir = root.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+                let exportDir = root.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
                 try fm.createDirectory(at: exportDir, withIntermediateDirectories: true)
-                fileURL = exportDir.appendingPathComponent(name)
-                try data.write(to: fileURL, options: [.atomic])
+                let fileURL = exportDir.appendingPathComponent(name)
+                fm.createFile(atPath: fileURL.path, contents: nil)
+                let handle = try FileHandle(forWritingTo: fileURL)
+                let exportId = UUID().uuidString.lowercased()
+                let session = ShareExportSession(directory: exportDir, fileURL: fileURL, handle: handle, name: name)
+                guard self.storeShareExport(exportId, session) else {
+                    try? handle.close()
+                    try? fm.removeItem(at: exportDir)
+                    return call.reject("Share export is unavailable")
+                }
+                call.resolve(["exportId": exportId])
             } catch {
+                call.reject(error.localizedDescription)
+            }
+        }
+    }
+
+    @objc func shareFileAppend(_ call: CAPPluginCall) {
+        guard let exportId = call.getString("exportId"),
+              let encoded = call.getString("dataBase64"),
+              let data = Data(base64Encoded: encoded, options: [.ignoreUnknownCharacters]) else {
+            return call.reject("Missing or invalid share export chunk")
+        }
+        shareExportQueue.async { [weak self] in
+            guard let self, let session = self.shareExport(exportId) else {
+                return call.reject("Share export is closed")
+            }
+            do {
+                try session.handle.write(contentsOf: data)
+                call.resolve()
+            } catch {
+                call.reject(error.localizedDescription)
+            }
+        }
+    }
+
+    @objc func shareFilePresent(_ call: CAPPluginCall) {
+        guard let exportId = call.getString("exportId") else {
+            return call.reject("Missing share export id")
+        }
+        shareExportQueue.async { [weak self] in
+            guard let self, let session = self.removeShareExport(exportId) else {
+                return call.reject("Share export is closed")
+            }
+            do { try session.handle.close() } catch {
+                try? FileManager.default.removeItem(at: session.directory)
                 return call.reject(error.localizedDescription)
             }
+            let fileURL = session.fileURL
+            let exportDir = session.directory
+            let fm = FileManager.default
             DispatchQueue.main.async { [weak self] in
                 guard var presenter = self?.bridge?.viewController else {
                     try? fm.removeItem(at: exportDir)
                     return call.reject("Share sheet is unavailable")
                 }
                 while let next = presenter.presentedViewController, !next.isBeingDismissed { presenter = next }
+                if presenter.presentedViewController != nil || presenter.viewIfLoaded?.window == nil {
+                    try? fm.removeItem(at: exportDir)
+                    return call.reject("Share sheet is unavailable")
+                }
                 let sheet = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
                 if let popover = sheet.popoverPresentationController {
                     popover.sourceView = presenter.view
@@ -664,12 +756,33 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
                     popover.permittedArrowDirections = []
                 }
                 var settled = false
-                sheet.completionWithItemsHandler = { _, _, _, _ in
+                let settle: (Bool) -> Void = { success in
                     try? fm.removeItem(at: exportDir)
-                    if !settled { settled = true; call.resolve() }
+                    guard !settled else { return }
+                    settled = true
+                    if success { call.resolve() } else { call.reject("Share sheet is unavailable") }
                 }
+                sheet.completionWithItemsHandler = { _, _, _, _ in settle(true) }
                 presenter.present(sheet, animated: true)
+                // present(_:animated:) fails silently when another modal transition is active.
+                DispatchQueue.main.async {
+                    if sheet.presentingViewController == nil { settle(false) }
+                }
             }
+        }
+    }
+
+    @objc func shareFileAbort(_ call: CAPPluginCall) {
+        guard let exportId = call.getString("exportId") else {
+            return call.reject("Missing share export id")
+        }
+        shareExportQueue.async { [weak self] in
+            guard let self else { return call.resolve() }
+            if let session = self.removeShareExport(exportId) {
+                try? session.handle.close()
+                try? FileManager.default.removeItem(at: session.directory)
+            }
+            call.resolve()
         }
     }
 
@@ -976,6 +1089,10 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
             controller.onSheetDismissedToBackground = { [weak entry] in
                 if let entry { Self.notifyPresentationChanged(entry, "hidden") }
             }
+            controller.onDrawerPresentationChanged = { [weak entry] inDrawer in
+                guard let entry else { return }
+                Self.notifyPresentationChanged(entry, inDrawer ? "drawer" : "fullscreen")
+            }
             Self.sessions[sessionId] = entry
             sessionId.withCString { deskfleetIosStart($0, viewerEventCallback) }
             Self.presentSession(entry, inDrawer: false, animated: false) { call.resolve() }
@@ -1031,17 +1148,6 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
         }
     }
 
-    private static func isLoopbackHttpURL(_ url: URL) -> Bool {
-        guard url.scheme?.lowercased() == "http",
-              let host = url.host?.lowercased(),
-              host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]",
-              let port = url.port,
-              (1...65535).contains(port) else {
-            return false
-        }
-        return true
-    }
-
     private static func didPortCreateSucceed(_ response: String) -> Bool {
         guard let data = response.data(using: .utf8),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
@@ -1081,7 +1187,7 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
             call.reject("Invalid external URL")
             return
         }
-        if Self.isLoopbackHttpURL(url) {
+        if isLoopbackWebURL(url) {
             DispatchQueue.main.async { [weak self] in
                 let root = self?.bridge?.viewController
                     ?? UIApplication.shared.connectedScenes
@@ -1478,6 +1584,11 @@ public class DeskFleetBridge: CAPPlugin, CAPBridgedPlugin, ASWebAuthenticationPr
 
     deinit {
         localFiles.dispose()
+        // Take ownership under a lock — never sync onto shareExportQueue from deinit.
+        for session in takeShareExports() {
+            try? session.handle.close()
+            try? FileManager.default.removeItem(at: session.directory)
+        }
         let secondaryClick = secondaryClickBridge
         if Thread.isMainThread {
             secondaryClick.remove()

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ContextMenuContent, ContextMenuPortal, ContextMenuRoot, ContextMenuTrigger } from "reka-ui"
+import { useEventListener } from "@vueuse/core"
 import { computed, defineComponent, onScopeDispose, onUnmounted, provide, ref, useSlots, useTemplateRef, watch } from "vue"
 import SpringSurface from "./SpringSurface.ts"
 import UiScrollArea from "./UiScrollArea.vue"
@@ -11,12 +12,14 @@ const props = withDefaults(defineProps<{
   label: string; disabled?: boolean; menuClass?: string; triggerClass?: string; scrollable?: boolean
   touchLongPress?: boolean; preventOutsideDismiss?: boolean
   beforeOpen?: (event: Event) => boolean | void; closeAutoFocus?: (event: Event) => void
+  portalTo?: string | HTMLElement
 }>(), { menuClass: "w-48", touchLongPress: true })
 
 const slots = useSlots()
 const trigger = useTemplateRef<InstanceType<typeof ContextMenuTrigger>>("trigger")
 const open = ref(false)
 const cursor = ref<ContextMenuPoint>()
+const openingDialog = ref(false)
 let cancelNextOpen = false
 let closingForAnotherMenu = false
 let releaseActiveMenu: (() => void) | undefined
@@ -47,13 +50,17 @@ watch(open, value => {
   }
 })
 onScopeDispose(() => releaseActiveMenu?.())
+useEventListener(window, "blur", () => { if (open.value) open.value = false })
 
 const canOpen = computed(() => !props.disabled && !!slots.menu)
 
 function handleUpdateOpen(value: boolean): void {
   if (value && (cancelNextOpen || !canOpen.value)) { cancelNextOpen = false; open.value = false; return }
   cancelNextOpen = false
-  if (value) cursor.value = undefined
+  if (value) {
+    cursor.value = undefined
+    openingDialog.value = false
+  }
   open.value = value
 }
 
@@ -95,9 +102,15 @@ function openActions(event?: Event): void {
 
 function close(): void { open.value = false }
 function focusTrigger(): void { (trigger.value?.$el as HTMLElement | undefined)?.querySelector<HTMLElement>("a, button")?.focus() }
-function openDialog(show?: () => void): void { open.value = false; focusTrigger(); show?.() }
+function openDialog(show?: () => void): void {
+  openingDialog.value = true
+  open.value = false
+  focusTrigger()
+  show?.()
+}
 
 function handleCloseAutoFocus(event: Event): void {
+  if (openingDialog.value) { openingDialog.value = false; event.preventDefault(); return }
   if (closingForAnotherMenu) { closingForAnotherMenu = false; event.preventDefault(); return }
   if (props.closeAutoFocus) { props.closeAutoFocus(event); return }
   event.preventDefault()
@@ -117,7 +130,7 @@ defineExpose({ open, cursor, pointerReference, openAtElement: openActions, focus
     >
       <slot :open-actions="openActions" :close="close" />
     </ContextMenuTrigger>
-    <ContextMenuPortal>
+    <ContextMenuPortal :to="portalTo">
       <ContextMenuContent :as="SpringSurface" :reference="pointerReference" :aria-label="label" :collision-padding="8"
         class="ui-menu z-50 flex flex-col" :class="[scrollable && 'max-h-[var(--reka-popper-available-height)] overflow-hidden p-0', menuClass]" loop
         @close-auto-focus="handleCloseAutoFocus" @interact-outside="preventOutsideDismiss && $event.preventDefault()"

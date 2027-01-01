@@ -118,15 +118,21 @@ function parsePortErrorPeerId(rawJson: string): string | null {
   }
 }
 
-function isLoopbackHttpUrl(rawUrl: string): boolean {
+function isLoopbackWebUrl(rawUrl: string): boolean {
   try {
     const parsed = url.URL.parseURL(rawUrl.trim());
-    if (parsed.protocol !== 'http:') {
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    if (parsed.username !== '' || parsed.password !== '') {
       return false;
     }
     const host = parsed.hostname.toLowerCase();
     if (host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]' && host !== '::1') {
       return false;
+    }
+    if (parsed.port === '') {
+      return true;
     }
     const port = Number(parsed.port);
     return Number.isInteger(port) && port >= 1 && port <= 65535;
@@ -329,7 +335,10 @@ export class DeskFleetBridgePlugin extends CapacitorPlugin implements ShareRecei
       'testNat',
       'haptic',
       'capturePage',
-      'shareFile',
+      'shareFileBegin',
+      'shareFileAppend',
+      'shareFilePresent',
+      'shareFileAbort',
       'getNetworkCost',
       'getInstallSource',
       'setTelemetryConsent',
@@ -397,12 +406,28 @@ export class DeskFleetBridgePlugin extends CapacitorPlugin implements ShareRecei
       this.capturePage(call);
       return;
     }
-    if (methodName === 'shareFile') {
+    if (methodName === 'shareFileBegin') {
       if (!this.host) {
         call.unavailable('Bridge context unavailable');
         return;
       }
-      this.filesBridge.shareFile(this.host.getContext(), call);
+      this.filesBridge.shareFileBegin(this.host.getContext(), call);
+      return;
+    }
+    if (methodName === 'shareFileAppend') {
+      this.filesBridge.shareFileAppend(call);
+      return;
+    }
+    if (methodName === 'shareFilePresent') {
+      if (!this.host) {
+        call.unavailable('Bridge context unavailable');
+        return;
+      }
+      this.filesBridge.shareFilePresent(this.host.getContext(), call);
+      return;
+    }
+    if (methodName === 'shareFileAbort') {
+      this.filesBridge.shareFileAbort(call);
       return;
     }
     if (methodName === 'getNetworkCost') {
@@ -865,7 +890,7 @@ export class DeskFleetBridgePlugin extends CapacitorPlugin implements ShareRecei
       return;
     }
     portsHostContext = host.getContext();
-    if (isLoopbackHttpUrl(targetUrl) && activePortPeers.size > 0) {
+    if (isLoopbackWebUrl(targetUrl) && activePortPeers.size > 0) {
       syncPortsContinuousKeepalive();
       requestPortsSuspendDelay();
     }

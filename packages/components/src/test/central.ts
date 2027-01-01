@@ -1,4 +1,5 @@
 import { adminPlanQuotasFixture, creditRatesFixture, planCatalogFixture, quotaFixture } from "./plan-quotas.ts"
+import { CentralRequestError } from "@deskfleet/client/request-diagnostics"
 import { vi } from "vitest"
 import type { CreditRates, HostedPlan, PlanQuota, TrialSettings } from "@deskfleet/client/billing"
 import type { AdminPlanQuota } from "@deskfleet/client/central"
@@ -108,7 +109,20 @@ export function fakeCentral(options: FakeCentralOptions = {}) {
       revision: state.promptSnippetsRevision,
       updatedAt: state.promptSnippetsRevision ? "2026-12-19T00:00:00.000Z" : null,
     })),
-    updatePromptSnippets: vi.fn<CentralApi["updatePromptSnippets"]>(async snippets => {
+    updatePromptSnippets: vi.fn<CentralApi["updatePromptSnippets"]>(async (snippets, expectedRevision) => {
+      if (expectedRevision !== state.promptSnippetsRevision) {
+        throw new CentralRequestError("cloud sync revision mismatch", {
+          method: "PUT",
+          route: "/api/me/prompt-snippets",
+          elapsedMs: 1,
+          causes: [],
+          kind: "http",
+          transport: "browser_fetch",
+          phase: "fetch",
+          status: 409,
+          apiErrorCode: "conflict",
+        })
+      }
       state.promptSnippets = snippets.map(snippet => ({ ...snippet }))
       state.promptSnippetsRevision += 1
       return {
@@ -242,6 +256,10 @@ export function fakeCentral(options: FakeCentralOptions = {}) {
       state.machines = state.machines.filter(machine => machine.id !== machineId || machine.teamId !== teamId)
       if (state.enrollment?.machineId === machineId) state.enrollment = { ...state.enrollment, revoked: true }
     }),
+    forceArchiveSession: vi.fn(async (_teamId: string, _machineId: string, sessionId: string) => ({
+      sessionId, archiveState: "archived" as const,
+    })),
+    forceReleaseMachineCapacity: vi.fn(async () => ({ archivedSessionIds: [] as string[], releasedReservations: 0 })),
     enrollHeadless: vi.fn(async (teamId: string, input: { name: string; originId: string; localMachineId: string }) => {
       const machine = { ...machineFixture(`machine-${state.machines.length + 1}`, teamId, input.name, false), originId: input.originId, lastSeenAt: null }
       state.machines.push(machine)
@@ -257,7 +275,12 @@ export function fakeCentral(options: FakeCentralOptions = {}) {
       }),
     } : {}),
     onEvent: (listener: (event: CentralEvent) => void) => { listeners.add(listener); return () => { listeners.delete(listener) } },
-    rpc: vi.fn(async () => ({}) as never) as CentralApi["rpc"],
+    rpc: vi.fn(async (_teamId: string, _machineId: string, method: string) => {
+      if (method === "_deskfleet/super-agent/summary") {
+        return { workspaces: [], generatedAt: "2026-01-01T00:00:00.000Z" } as never
+      }
+      return {} as never
+    }) as CentralApi["rpc"],
   }
   return {
     central: central as typeof central & CentralApi,

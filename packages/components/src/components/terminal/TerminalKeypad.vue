@@ -4,6 +4,7 @@ import { useIntervalFn, useTimeoutFn } from "@vueuse/core"
 import type { Terminal } from "@xterm/xterm"
 import { nextTick, onBeforeUnmount, ref, useTemplateRef } from "vue"
 import { useI18n } from "vue-i18n"
+import { isImeKeyEvent } from "../../services/ime.ts"
 import { csiCursor, ctrlChar, encodeKey } from "./terminal-keys.ts"
 
 export type ModifierState = "off" | "armed" | "locked"
@@ -179,7 +180,27 @@ function submitPasteDraft(): void {
   const text = pasteDraft.value
   closePasteFallback(false)
   if (text) sendPaste(text)
-  else props.terminal.focus?.()
+}
+
+function onPasteKeydown(event: KeyboardEvent): void {
+  if (isImeKeyEvent(event)) return
+  if (event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+    closePasteFallback()
+    return
+  }
+  if (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+    event.preventDefault()
+    submitPasteDraft()
+  }
+}
+
+function onKeypadPointerDown(event: PointerEvent): void {
+  event.stopPropagation()
+  const target = event.target
+  if (target instanceof Element && target.closest("textarea, input")) return
+  event.preventDefault()
 }
 
 function reset(): void {
@@ -201,7 +222,7 @@ defineExpose({ transformInput, reset })
     :aria-label="t('terminal.keypad')"
     data-terminal-keypad
     class="flex shrink-0 select-none flex-col gap-1 border-t border-ui-border bg-ui-surface px-1.5 py-1 text-xs text-ui-text"
-    @pointerdown.stop
+    @pointerdown="onKeypadPointerDown"
   >
     <div v-if="expanded" data-terminal-keypad-expanded class="flex flex-col gap-1 pb-0.5">
       <div class="grid grid-cols-5 gap-1 sm:grid-cols-10">
@@ -244,8 +265,7 @@ defineExpose({ transformInput, reset })
         :placeholder="t('terminal.pasteFallbackPlaceholder')"
         class="h-7 min-w-0 flex-1 resize-none rounded border border-ui-border bg-ui-canvas px-2 py-1 font-mono text-xs text-ui-text outline-none focus:border-ui-accent"
         @paste="onFallbackPaste"
-        @keydown.esc.prevent.stop="closePasteFallback()"
-        @keydown.enter.exact.prevent="submitPasteDraft"
+        @keydown="onPasteKeydown"
       />
       <button
         type="button"

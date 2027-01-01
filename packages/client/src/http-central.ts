@@ -393,7 +393,7 @@ export class HttpCentralClient implements CentralApi, SiteAdministrationApi {
     return this.request<GithubRepositoryItemsPage>("GET", `/api/integrations/github/repository-items?${params}`)
   }
   promptSnippets() { return this.request<PromptSnippetsSnapshot>("GET", "/api/me/prompt-snippets") }
-  updatePromptSnippets(snippets: PromptSnippet[]) { return this.request<PromptSnippetsSnapshot>("PUT", "/api/me/prompt-snippets", { snippets }) }
+  updatePromptSnippets(snippets: PromptSnippet[], expectedRevision: number) { return this.request<PromptSnippetsSnapshot>("PUT", "/api/me/prompt-snippets", { snippets, expectedRevision }) }
   billing(teamId: string) { return this.request<TeamBilling>("GET", `${teamPath(teamId)}/billing`) }
   async checkout(teamId: string, request: CheckoutRequest) {
     const { url } = await this.request<{ url: string }>("POST", `${teamPath(teamId)}/billing/checkout`, request)
@@ -570,6 +570,14 @@ export class HttpCentralClient implements CentralApi, SiteAdministrationApi {
   session(teamId: string, machineId: string, sessionId: string, compact = false) {
     return this.request<{ snapshot: AgentSnapshot; lastEventSeq: string; lastObservedAt: string }>("GET",
       `${machinePath(teamId, machineId)}/sessions/${encodeURIComponent(sessionId)}${compact ? "?compact=true" : ""}`)
+  }
+  forceArchiveSession(teamId: string, machineId: string, sessionId: string) {
+    return this.request<{ sessionId: string; archiveState: "archived" }>("POST",
+      `${machinePath(teamId, machineId)}/sessions/${encodeURIComponent(sessionId)}/force-archive`)
+  }
+  forceReleaseMachineCapacity(teamId: string, machineId: string) {
+    return this.request<{ archivedSessionIds: string[]; releasedReservations: number }>("POST",
+      `${machinePath(teamId, machineId)}/force-release-capacity`)
   }
   events(teamId: string, machineId: string, sessionId: string, after: string, limit: number, preview = false, contentPage?: number, tail = false) {
     const query = new URLSearchParams({ after, limit: String(limit) })
