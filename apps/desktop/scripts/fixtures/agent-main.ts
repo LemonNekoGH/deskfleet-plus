@@ -254,15 +254,18 @@ async function exerciseAgent(context: AgentSmokeContext): Promise<AgentSmokeResu
     await until(() => !!button("Session actions") && !button("Session actions")!.disabled, "Session actions trigger")
     const trigger = button("Session actions")!
     require(trigger.getAttribute("aria-haspopup") === "menu" && trigger.getAttribute("aria-expanded") === "false", "Session action IconButton must retain its menu trigger attributes")
-    trigger.focus()
-    // A hidden BrowserWindow updates activeElement without emitting native focus.
-    trigger.dispatchEvent(new FocusEvent("focus"))
+    // UiTooltip ignores non-keyboard focus so programmatic focus no longer opens it; hover still
+    // exercises the Vapor as-child path that forwards aria-describedby onto the trigger.
+    trigger.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, cancelable: true, pointerType: "mouse", clientX: 1, clientY: 1 }))
     await until(() => {
       const tooltip = document.getElementById(trigger.getAttribute("aria-describedby") ?? "")
       return tooltip?.getAttribute("role") === "tooltip" && tooltip.textContent?.trim() === "Session actions"
     }, "IconButton tooltip and accessible description")
-    trigger.dispatchEvent(new FocusEvent("blur"))
+    trigger.dispatchEvent(new PointerEvent("pointerleave", { bubbles: true, cancelable: true, pointerType: "mouse" }))
     await until(() => !trigger.hasAttribute("aria-describedby"), "Closed IconButton tooltip")
+    trigger.focus()
+    // A hidden BrowserWindow updates activeElement without emitting native focus.
+    trigger.dispatchEvent(new FocusEvent("focus"))
     trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }))
     const menu = () => document.querySelector<HTMLElement>('[role="menu"][aria-label="Session actions"]')
     await until(() => !!menu() && trigger.getAttribute("aria-expanded") === "true" && !!menu()!.querySelector('[role="menuitem"]'), "Session action menu opened by keyboard")
@@ -454,7 +457,8 @@ async function exerciseAgent(context: AgentSmokeContext): Promise<AgentSmokeResu
     const closeShell = shellTab()!.querySelector<HTMLButtonElement>("button")
     require(closeShell, "The shell tab must support hangup")
     closeShell.click()
-    await until(() => !shellTab(), "Closed Session shell")
+    // The tab disappears as soon as hangup starts, before the daemon removes the shell.
+    await until(async () => !shellTab() && (await shells()).length === 0, "Closed Session shell")
     const remaining = await api.terminal.list()
     require(remaining.length === 1 && remaining[0]?.id === agentTerminalId, "Closing the shell must preserve the Agent transcript")
     await click("New terminal")

@@ -23,13 +23,9 @@ import { usePinnedSessionsStore } from "../../stores/pinned-sessions.ts"
 import WindowToolbar from "../chrome/WindowToolbar.vue"
 import UiButton from "../common/UiButton.vue"
 import UiScrollArea from "../common/UiScrollArea.vue"
-import AccountNotices from "./AccountNotices.vue"
-import ActiveRemoteDesktops from "./ActiveRemoteDesktops.vue"
-import AppUpdateNotice from "./AppUpdateNotice.vue"
 import MachineSection from "./MachineSection.vue"
 import MachineSidebarSurface from "./MachineSidebarSurface.vue"
 import PinnedSessions from "./PinnedSessions.vue"
-import ProviderUpdateNotice from "./ProviderUpdateNotice.vue"
 import SidebarDesktopsPanel from "./SidebarDesktopsPanel.vue"
 import SidebarFooter from "./SidebarFooter.vue"
 import SidebarLink from "./SidebarLink.vue"
@@ -38,7 +34,6 @@ import SidebarSchedulesPanel from "./SidebarSchedulesPanel.vue"
 import SidebarSearchPanel from "./SidebarSearchPanel.vue"
 import { provideSidebarLocate, type SidebarLocateTarget } from "./sidebar-locate.ts"
 import SuperAgentSection from "./SuperAgentSection.vue"
-import WindowsDesktopServiceNotice from "./WindowsDesktopServiceNotice.vue"
 
 const { t } = useI18n()
 const route = useRoute()
@@ -290,7 +285,7 @@ function refresh(): void {
       class="app-drag flex h-12 shrink-0 items-center justify-end pr-2"
       :class="platform === 'darwin' ? 'pl-20' : 'pl-2'"
     >
-      <WindowToolbar :sidebar="compact" />
+      <WindowToolbar :sidebar="compact" :history="compact" />
     </div>
 
     <SidebarNavigation v-if="shellScope.showGlobalNavigation" />
@@ -394,11 +389,6 @@ function refresh(): void {
     <SidebarDesktopsPanel v-else-if="activePanel === 'desktops'" />
     <SidebarSearchPanel v-else-if="activePanel === 'search'" />
 
-    <AccountNotices />
-    <ProviderUpdateNotice />
-    <WindowsDesktopServiceNotice />
-    <AppUpdateNotice />
-    <ActiveRemoteDesktops />
     <SidebarFooter />
 
     <div

@@ -44,7 +44,9 @@ body,
 #root {
   position: relative;
   top: var(--app-viewport-top, 0px);
-  height: calc(var(--app-viewport-height, 100%) - var(--app-keyboard-inset, 0px));
+  /* visualViewportSizing already shrinks --app-viewport-height with the keyboard;
+     --app-keyboard-inset remains for body-portaled overlays only. */
+  height: var(--app-viewport-height, 100%);
   --safe-area-top: var(--safe-area-inset-top, env(safe-area-inset-top, 0px));
   --safe-area-bottom: var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
   /* Reserve the status bar once for every route, including welcome and announcements. */
@@ -557,6 +559,7 @@ textarea {
 }
 .ui-markdown pre {
   overflow-x: auto;
+  overscroll-behavior-x: contain;
   padding: 0.75rem 0.875rem;
   border: 1px solid var(--ui-color-border);
   border-radius: 0.625rem;
@@ -580,6 +583,7 @@ textarea {
 .ui-markdown table {
   display: block;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
   border-collapse: collapse;
   font-size: 0.9375em;
 }
@@ -782,6 +786,12 @@ span[style*="--shiki-light"] {
 }
 .diff-tailwindcss-wrapper .git-diff-view {
   font-family: var(--ui-font-mono);
+}
+.diff-tailwindcss-wrapper .git-diff-view,
+.diff-tailwindcss-wrapper .overflow-x-auto,
+.diff-tailwindcss-wrapper .diff-line-syntax-raw pre,
+.diff-tailwindcss-wrapper .diff-line-syntax-raw pre code.hljs {
+  overscroll-behavior-x: contain;
 }
 .diff-tailwindcss-wrapper .diff-line-content-operator {
   color: var(--ui-color-text-faint);

@@ -1920,6 +1920,37 @@ test("Git write and log RPCs enforce user authentication and workspace trust", a
 
   const commitDiff = await f.service.handle("_deskfleet/git/commit-diff", { sessionId: f.sessionId, repositoryId, oid: commit.oid, path: "README.md" }, actor) as { patch: string }
   assert.match(commitDiff.patch, /\+source control edit/u)
+
+  // Fetch, fast-forward pull, discard, and operation abort require a verified user and operate on the session worktree.
+  const remote = join(f.directory, "origin.git")
+  await mkdir(remote, { recursive: true })
+  await execute("git", ["-C", remote, "init", "--bare", "--initial-branch=feature"])
+  await execute("git", ["-C", checkout, "checkout", "-B", "feature"])
+  await execute("git", ["-C", checkout, "remote", "add", "origin", remote])
+  await execute("git", ["-C", checkout, "push", "-u", "origin", "feature"])
+
+  await assert.rejects(
+    f.service.handle("_deskfleet/git/fetch", { sessionId: f.sessionId, repositoryId }, { kind: "local_token" }),
+    /verified user/u,
+  )
+  const fetched = await f.service.handle("_deskfleet/git/fetch", { sessionId: f.sessionId, repositoryId }, actor) as { remote: string }
+  assert.equal(fetched.remote, "origin")
+  const pulled = await f.service.handle("_deskfleet/git/pull", { sessionId: f.sessionId, repositoryId }, actor) as { remote: string; branch: string }
+  assert.equal(pulled.remote, "origin")
+
+  await writeFile(join(checkout, "untracked-temp.txt"), "discard me\n")
+  await f.service.handle("_deskfleet/git/discard", {
+    sessionId: f.sessionId,
+    repositoryId,
+    path: "untracked-temp.txt",
+    kind: "untracked",
+  }, actor)
+  await assert.rejects(readFile(join(checkout, "untracked-temp.txt"), "utf8"), { code: "ENOENT" })
+
+  await assert.rejects(
+    f.service.handle("_deskfleet/git/abort", { sessionId: f.sessionId, repositoryId }, actor),
+    /No Git merge, rebase, cherry-pick, or revert/u,
+  )
 })
 
 test("Git subscribe and status complete during a blocked scan and reconcile an edit before any watch exists", async t => {
@@ -2823,4 +2854,59 @@ test("withActiveSession, requireActive, and setYolo do not read full AgentSnapsh
   } finally {
     await cleanup.close()
   }
+})
+
+test("input submit and withdraw preempt queued ACP update bursts in a single commit each", async t => {
+  const f = await setup(t)
+  await f.submit("active turn").result
+  await until(f.read, state => state.turns.some(turn => turn.state === "running"))
+  let markBlocked!: () => void
+  const blocked = new Promise<void>(resolve => { markBlocked = resolve })
+  let releaseGate!: () => void
+  const gate = new Promise<void>(resolve => { releaseGate = resolve })
+  const blocker = f.service.journal.serial(f.sessionId, async () => { markBlocked(); await gate }, { flushStreaming: false })
+  await blocked
+  // Queue a burst of non-text ACP updates behind the active serial turn.
+  const acpBurst = Array.from({ length: 40 }, (_, index) =>
+    f.provider.client.onUpdate({
+      sessionId: "provider-conversation",
+      update: { sessionUpdate: "tool_call_update", toolCallId: `burst-${index}`, status: "in_progress" },
+    }))
+  const commitSpy = t.mock.method(f.catalog.native, "agentCommit")
+  const submitCall = f.submit("queued during burst")
+  // Let submit finish its pre-queue command/id lookups so it is waiting in the high-priority lane.
+  await delay(20)
+  releaseGate()
+  const submitted = await submitCall.result
+  assert.ok(submitted.inputId)
+  // Submit ran immediately ahead of the 40 queued ACP updates (1 commit for submit, plus at most 1 flush if text was buffered).
+  const commitsAfterSubmit = commitSpy.mock.callCount()
+  assert.ok(commitsAfterSubmit <= 2, `expected submit to preempt ACP burst in <=2 commits, got ${commitsAfterSubmit}`)
+  await Promise.all([blocker, ...acpBurst])
+  // Now hold the queue again with another ACP burst and verify withdraw also preempts in 1 commit.
+  let markBlocked2!: () => void
+  const blocked2 = new Promise<void>(resolve => { markBlocked2 = resolve })
+  let releaseGate2!: () => void
+  const gate2 = new Promise<void>(resolve => { releaseGate2 = resolve })
+  const blocker2 = f.service.journal.serial(f.sessionId, async () => { markBlocked2(); await gate2 }, { flushStreaming: false })
+  await blocked2
+  const acpBurst2 = Array.from({ length: 40 }, (_, index) =>
+    f.provider.client.onUpdate({
+      sessionId: "provider-conversation",
+      update: { sessionUpdate: "tool_call_update", toolCallId: `burst2-${index}`, status: "in_progress" },
+    }))
+  const beforeWithdrawCommits = commitSpy.mock.callCount()
+  const withdrawCall = f.service.handle("_deskfleet/input/withdraw", {
+    sessionId: f.sessionId, operationId: randomUUID(), inputId: submitted.inputId,
+  }, f.actor) as Promise<AgentReceipt>
+  await delay(20)
+  releaseGate2()
+  const withdrawn = await withdrawCall
+  assert.equal(withdrawn.inputId, submitted.inputId)
+  assert.equal(commitSpy.mock.callCount() - beforeWithdrawCommits, 1, "withdraw should commit in a single high-priority transaction")
+  await Promise.all([blocker2, ...acpBurst2])
+  // All 40 background updates coalesced into 1 single commit after withdraw.
+  assert.equal(commitSpy.mock.callCount() - beforeWithdrawCommits, 2, "40 queued ACP updates should coalesce into 1 commit")
+  const finalState = await f.read()
+  assert.equal(finalState.inputs.find(input => input.id === submitted.inputId)?.state, "withdrawn")
 })

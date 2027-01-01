@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { GitBranch, LoaderCircle, RefreshCw, ShieldCheck, X } from "@lucide/vue"
+import { AlertTriangle, GitBranch, LoaderCircle, RefreshCw, ShieldCheck, Undo2, X } from "@lucide/vue"
 import { storeToRefs } from "pinia"
 import { DialogTitle, SplitterGroup, SplitterPanel, SplitterResizeHandle } from "reka-ui"
 import { computed, onBeforeUnmount, reactive, ref, shallowRef, useTemplateRef, watch } from "vue"
@@ -12,6 +12,7 @@ import {
   type GitCommitNode,
   type GitFileChange,
   type GitLogScope,
+  type GitOperationState,
 } from "@deskfleet/protocol/git"
 import { useRouteWorktree } from "../../composables/useRouteWorktree.ts"
 import { useSessionGit } from "../../composables/useSessionGit.ts"
@@ -35,8 +36,6 @@ const fleet = useFleetStore()
 const layout = useLayoutStore()
 const { compact } = storeToRefs(layout)
 
-const sessionId = computed(() => worktree.value?.session.id ?? "")
-const enabled = computed(() => Boolean(props.active && worktree.value?.machine.online && !unavailable.value))
 const unavailable = computed(() => {
   const session = worktree.value && agents.sessions[worktree.value.session.id]
   const archiveState = session?.archiveState ?? worktree.value?.session.archiveState
@@ -44,6 +43,16 @@ const unavailable = computed(() => {
   if (session && session.lifecycle !== "ready") return t(`agent.lifecycle.${session.lifecycle}`)
   return null
 })
+
+// Dockview keeps hidden tabs mounted. Preserve Source Control across tab switches,
+// but don't start a new Session's Git work until its Source Control tab is visible.
+const mountedSessionId = computed<string | undefined>(previous => {
+  const id = worktree.value?.session.id
+  if (unavailable.value || (!props.active && previous !== id)) return undefined
+  return id
+})
+const sessionId = computed(() => mountedSessionId.value ?? "")
+const enabled = computed(() => Boolean(mountedSessionId.value && worktree.value?.machine.online))
 
 const workspaceLocation = computed(() => worktree.value?.workspace ? fleet.findWorkspace(worktree.value.workspace.id) : null)
 const agentWorking = computed(() => Boolean(sessionId.value && agents.isWorking(sessionId.value)))
@@ -74,7 +83,8 @@ const unstagedCount = computed(() => activeRepository.value?.changes.filter(item
 
 interface RepositoryAction {
   draft: string
-  busy?: "stage" | "commit" | "push"
+  amend: boolean
+  busy?: "stage" | "commit" | "push" | "fetch" | "pull" | "discard" | "abort"
   error?: string
   output?: string
 }
@@ -87,7 +97,7 @@ const action = computed(() => {
   const key = JSON.stringify([scope.value, activeRepository.value?.id])
   let state = actions.get(key)
   if (!state) {
-    state = reactive<RepositoryAction>({ draft: "" })
+    state = reactive<RepositoryAction>({ draft: "", amend: false })
     actions.set(key, state)
   }
   return state
@@ -150,7 +160,9 @@ function toggleFilePreview(change: GitFileChange): void {
 type Write =
   | { kind: "commit"; payload: { message: string; amend: boolean; stageAllIfEmpty: boolean; pushAfter: boolean } }
   | { kind: "stage" | "unstage"; paths?: string[] }
-  | { kind: "push" }
+  | { kind: "push" | "fetch" | "pull" }
+  | { kind: "discard"; path: string; changeKind: "unstaged" | "untracked" }
+  | { kind: "abort"; operation: GitOperationState }
   | { kind: "trust-only" }
 interface Intent {
   epoch: number
@@ -158,18 +170,27 @@ interface Intent {
   request: { sessionId: string; repositoryId: string; expectedCheckout: GitCheckout }
   write: Write
 }
+type ConfirmTarget =
+  | { kind: "discard"; path: string; changeKind: "unstaged" | "untracked" }
+  | { kind: "abort"; operation: GitOperationState }
 const trustDialog = useTemplateRef<InstanceType<typeof UiDialog>>("trustDialog")
+const confirmDialog = useTemplateRef<InstanceType<typeof UiDialog>>("confirmDialog")
+const confirmCancelButton = useTemplateRef<InstanceType<typeof UiButton>>("confirmCancelButton")
 const trustDialogOpen = ref(false)
+const confirmDialogOpen = ref(false)
+const confirmTarget = shallowRef<ConfirmTarget>()
 const trusting = ref(false)
 const trustError = ref<string | null>(null)
 const pendingAction = shallowRef<Intent>()
 let epoch = 0
 
-// A checkout can be selected again while an old trust, stage or commit
-// response is pending. Only a continuation of the original intent may write.
+// A checkout can be selected again while an old trust, confirmation, stage or
+// commit response is pending. Only a continuation of the original intent may write.
 function invalidateIntent(): void {
   epoch++
   trustDialogOpen.value = false
+  confirmDialogOpen.value = false
+  confirmTarget.value = undefined
   pendingAction.value = undefined
   trusting.value = false
 }
@@ -180,6 +201,22 @@ function promptWorkspaceTrust(intent: Intent): void {
   pendingAction.value = intent
   trustError.value = null
   trustDialogOpen.value = true
+}
+
+function focusSafeCancel(event: Event): void {
+  const el = (confirmCancelButton.value as { $el?: unknown } | null)?.$el
+  if (el instanceof HTMLElement) {
+    event.preventDefault()
+    el.focus()
+  }
+}
+
+function confirmDestructiveIntent(): void {
+  const intent = pendingAction.value
+  if (!intent || intent.epoch !== epoch) return
+  pendingAction.value = undefined
+  confirmDialog.value?.close()
+  void executeWrite(intent)
 }
 async function confirmWorkspaceTrust(): Promise<void> {
   const intent = pendingAction.value
@@ -201,13 +238,22 @@ async function confirmWorkspaceTrust(): Promise<void> {
   }
 }
 
+function requestDiscard(change: GitFileChange): void {
+  if ((change.kind !== "unstaged" && change.kind !== "untracked") || change.status === "conflicted" || change.path.endsWith("/")) return
+  requestWrite({ kind: "discard", path: change.path, changeKind: change.kind })
+}
+
 function requestWrite(write: Write): void {
   const repo = activeRepository.value
   if (!repo || !enabled.value || !connected.value || !sessionId.value || action.value.busy || pendingAction.value) return
   const expectedCheckout = { branch: repo.branch, head: repo.head }
   const request = { sessionId: sessionId.value, repositoryId: repo.id, expectedCheckout }
   const intent = { request, state: action.value, epoch, write }
-  if (write.kind === "trust-only" || ((write.kind === "commit" || write.kind === "push") && !workspaceTrusted.value && workspaceLocation.value)) {
+  if (write.kind === "discard" || write.kind === "abort") {
+    pendingAction.value = intent
+    confirmTarget.value = write
+    confirmDialogOpen.value = true
+  } else if (write.kind === "trust-only" || ((write.kind === "commit" || write.kind === "push") && !workspaceTrusted.value && workspaceLocation.value)) {
     promptWorkspaceTrust(intent)
   } else void executeWrite(intent)
 }
@@ -217,13 +263,34 @@ async function executeWrite(intent: Intent): Promise<void> {
   if (intent.epoch !== epoch || state.busy || write.kind === "trust-only") return
   state.busy = write.kind === "unstage" ? "stage" : write.kind
   state.error = undefined
-  if (write.kind === "commit") state.output = undefined
+  if (write.kind === "commit" || write.kind === "fetch" || write.kind === "pull" || write.kind === "abort") {
+    state.output = undefined
+  }
   let next = intent
   try {
     if (write.kind === "stage" || write.kind === "unstage") {
       const change = { ...request, ...(write.paths ? { paths: write.paths } : { all: true }) }
       if (write.kind === "stage") await agents.gitStage(change)
       else await agents.gitUnstage(change)
+      return
+    }
+    if (write.kind === "discard") {
+      await agents.gitDiscard({ ...request, path: write.path, kind: write.changeKind })
+      return
+    }
+    if (write.kind === "abort") {
+      const result = await agents.gitAbort(request)
+      state.output = result.output ?? t(`sourceControl.abortSuccess.${result.operation}`)
+      return
+    }
+    if (write.kind === "fetch") {
+      const result = await agents.gitFetch(request)
+      state.output = result.output ?? t("sourceControl.fetchSuccess", { remote: result.remote })
+      return
+    }
+    if (write.kind === "pull") {
+      const result = await agents.gitPull(request)
+      state.output = result.output ?? t("sourceControl.pullSuccess", { remote: result.remote, branch: result.branch })
       return
     }
     if (write.kind === "commit") {
@@ -255,7 +322,7 @@ async function executeWrite(intent: Intent): Promise<void> {
   } finally {
     state.busy = undefined
     if (intent.epoch === epoch) {
-      if (write.kind === "stage" || write.kind === "unstage") void refresh()
+      if (write.kind === "stage" || write.kind === "unstage" || write.kind === "discard") void refresh()
       else void refreshAll()
     }
   }
@@ -404,9 +471,10 @@ function refreshAll(): void {
     <div v-if="!worktree || unavailable" class="flex min-h-0 flex-1 flex-col px-4 pt-2">
       <p class="m-0 text-[13px] text-ui-text-muted">{{ unavailable ?? t("panel.noWorktree") }}</p>
     </div>
-    <div v-else-if="!enabled" class="flex min-h-0 flex-1 flex-col px-4 pt-2">
+    <div v-else-if="!worktree.machine.online" class="flex min-h-0 flex-1 flex-col px-4 pt-2">
       <p class="m-0 text-[13px] text-ui-text-muted" role="status">{{ t("panel.gitUnavailable") }}</p>
     </div>
+    <div v-else-if="!mountedSessionId" class="flex min-h-0 flex-1 flex-col" />
     <div v-else class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <div class="flex shrink-0 items-center justify-between gap-2 border-b border-ui-border px-3 py-1.5">
         <div class="flex min-w-0 flex-1 items-center gap-1.5 text-xs">
@@ -443,6 +511,7 @@ function refreshAll(): void {
           <CommitComposer
             :key="activeRepository.id"
             v-model:message="action.draft"
+            v-model:amend="action.amend"
             :branch="activeRepository.branch"
             :upstream="activeRepository.upstream"
             :ahead="activeRepository.ahead"
@@ -455,11 +524,17 @@ function refreshAll(): void {
             :has-workspace="Boolean(workspaceLocation)"
             :committing="action.busy === 'commit'"
             :pushing="action.busy === 'push'"
-            :disabled="!connected || action.busy === 'stage'"
+            :fetching="action.busy === 'fetch'"
+            :pulling="action.busy === 'pull'"
+            :aborting="action.busy === 'abort'"
+            :disabled="!connected || action.busy === 'stage' || action.busy === 'discard'"
             :error="action.error ?? activeRepository.error ?? error"
             :output="action.output"
             @commit="payload => requestWrite({ kind: 'commit', payload })"
             @push="requestWrite({ kind: 'push' })"
+            @fetch="requestWrite({ kind: 'fetch' })"
+            @pull="requestWrite({ kind: 'pull' })"
+            @abort-operation="activeRepository.operationState && requestWrite({ kind: 'abort', operation: activeRepository.operationState })"
             @trust-workspace="requestWrite({ kind: 'trust-only' })"
           />
 
@@ -470,13 +545,13 @@ function refreshAll(): void {
             :busy="!!action.busy"
             :disabled="!connected"
             @stage="paths => requestWrite({ kind: 'stage', paths })"
-            @stage-all="requestWrite({ kind: 'stage' })"
             @unstage="paths => requestWrite({ kind: 'unstage', paths })"
             @unstage-all="requestWrite({ kind: 'unstage' })"
+            @discard="requestDiscard"
             @select="toggleFilePreview"
           />
 
-          <div v-if="selectedFile" class="flex max-h-56 shrink-0 flex-col border-t border-ui-border bg-ui-surface" data-sc-file-preview>
+          <div v-if="selectedFile" class="flex min-h-0 flex-1 flex-col border-t border-ui-border bg-ui-surface" data-sc-file-preview>
             <div class="flex shrink-0 items-center justify-between gap-2 border-b border-ui-border px-2.5 py-1 text-xs">
               <span class="min-w-0 truncate font-mono text-[11px]">{{ selectedFile.change.path }}</span>
               <UiButton variant="ghost" size="icon" class="!h-6 !w-6 shrink-0" :label="t('panel.closeDiff')" @click="clearSelectedFile">
@@ -553,6 +628,46 @@ function refreshAll(): void {
           {{ t("sourceControl.trustAndContinue") }}
         </UiButton>
       </div>
+    </UiDialog>
+
+    <UiDialog
+      v-if="confirmDialogOpen"
+      ref="confirmDialog"
+      v-slot="{ close }"
+      class="w-[26rem]"
+      @open-auto-focus="focusSafeCancel"
+      @close="confirmDialogOpen = false; confirmTarget = undefined; pendingAction = undefined"
+    >
+      <template v-if="confirmTarget">
+        <div class="flex items-center gap-2">
+          <Undo2 v-if="confirmTarget.kind === 'discard'" :size="18" :stroke-width="1.75" class="shrink-0 text-ui-danger" aria-hidden="true" />
+          <AlertTriangle v-else :size="18" :stroke-width="1.75" class="shrink-0 text-ui-warning" aria-hidden="true" />
+          <DialogTitle class="ui-dialog-title">
+            {{ confirmTarget.kind === 'discard'
+              ? t(confirmTarget.changeKind === 'untracked' ? 'sourceControl.discardUntrackedTitle' : 'sourceControl.discardDialogTitle')
+              : t(`sourceControl.abortDialogTitle.${confirmTarget.operation}`) }}
+          </DialogTitle>
+        </div>
+        <p class="m-0 mt-3 break-words text-sm leading-relaxed text-ui-text-muted">
+          {{ confirmTarget.kind === 'discard'
+            ? t(confirmTarget.changeKind === 'untracked' ? 'sourceControl.discardUntrackedBody' : 'sourceControl.discardDialogBody', { path: confirmTarget.path })
+            : t(`sourceControl.abortDialogBody.${confirmTarget.operation}`) }}
+        </p>
+        <div class="ui-dialog-actions">
+          <UiButton ref="confirmCancelButton" type="button" data-sc-cancel-confirm @click="close">{{ t("catalog.cancel") }}</UiButton>
+          <UiButton
+            variant="danger"
+            type="button"
+            :data-sc-confirm-discard="confirmTarget.kind === 'discard' ? '' : undefined"
+            :data-sc-confirm-abort="confirmTarget.kind === 'abort' ? '' : undefined"
+            @click="confirmDestructiveIntent"
+          >
+            {{ confirmTarget.kind === 'discard'
+              ? t(confirmTarget.changeKind === 'untracked' ? 'sourceControl.deleteFileAction' : 'sourceControl.discardAction')
+              : t(`sourceControl.abortOperation.${confirmTarget.operation}`) }}
+          </UiButton>
+        </div>
+      </template>
     </UiDialog>
   </aside>
 </template>

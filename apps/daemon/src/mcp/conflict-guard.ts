@@ -24,25 +24,36 @@ interface Admission {
 // under the submission operation ID in the target registration meanwhile.
 const admissions = new WeakMap<Agents, Map<string, Admission>>()
 
-async function destinationClaim(agents: Agents, target: Destination, locks: string[]): Promise<Claim> {
+/** Publish what the request already knows. No journal I/O. */
+function provisionalClaim(target: Destination, locks: string[]): Claim {
   if ("createId" in target) {
-    const created = await agents.journal.command(target.createId)
-    return { sessionId: created?.sessionId, directoryWorkspace: target.directoryWorkspace, locks }
+    return { directoryWorkspace: target.directoryWorkspace, locks }
   }
-  const { sessionId } = target
+  return { sessionId: target.sessionId, locks }
+}
+
+async function enrichClaim(agents: Agents, target: Destination, claim: Claim): Promise<Claim> {
+  if ("createId" in target) {
+    if (claim.sessionId) return claim
+    const created = await agents.journal.command(target.createId)
+    return created?.sessionId ? { ...claim, sessionId: created.sessionId } : claim
+  }
+  if (claim.directoryWorkspace !== undefined) return claim
   try {
-    const { session } = await agents.journal.read(sessionId)
+    const session = await agents.journal.session(target.sessionId)
     const directoryWorkspace = session.context === "directory" && !session.superAgent ? session.workspaceId : undefined
-    return { sessionId, directoryWorkspace, locks }
+    return { ...claim, directoryWorkspace }
   } catch (error) {
     if (!isMissingSessionError(error)) throw error
     // The command handler owns validation of missing/deleted Sessions.
-    return { sessionId, locks }
+    return claim
   }
 }
 
-function directoryConflict(workspaceId: string, holder: string): Error {
-  return new Error(
+export class DirectoryConflictError extends Error {}
+
+export function directoryConflict(workspaceId: string, holder: string): DirectoryConflictError {
+  return new DirectoryConflictError(
     `Directory Workspace ${workspaceId} already has active directory Session(s): ${holder}. `
     + 'Use context="worktree" for isolated Git work, choose another machine, or pass allowConcurrentDirectory=true to override.',
   )
@@ -54,9 +65,14 @@ function resourceConflict(detail: string): Error {
   )
 }
 
-function checkPending(pending: Map<string, Admission>, target: Claim, options: Options): void {
-  for (const { claim } of pending.values()) {
-    if (!claim || (target.sessionId && target.sessionId === claim.sessionId)) continue
+function checkPending(
+  pending: Map<string, Admission>,
+  submitId: string,
+  target: Claim,
+  options: Options,
+): void {
+  for (const [id, { claim }] of pending) {
+    if (id === submitId || !claim || (target.sessionId && target.sessionId === claim.sessionId)) continue
     if (!options.allowConcurrentDirectory && target.directoryWorkspace && target.directoryWorkspace === claim.directoryWorkspace) {
       throw directoryConflict(target.directoryWorkspace, claim.sessionId ?? "dispatch in progress")
     }
@@ -67,19 +83,29 @@ function checkPending(pending: Map<string, Admission>, target: Claim, options: O
   }
 }
 
+/** Busy directory Sessions that would collide with a new directory Session in this Workspace. */
+export async function findBusyDirectoryConflicts(
+  agents: Pick<Agents, "journal">,
+  workspaceId: string,
+  excludeSessionId?: string,
+): Promise<string[]> {
+  const conflicts: string[] = []
+  for (const session of await agents.journal.list()) {
+    if (session.workspaceId !== workspaceId || session.context !== "directory" || session.superAgent
+      || session.archiveState === "archived" || session.lifecycle === "deleting" || session.id === excludeSessionId) continue
+    try {
+      if (summarizeSessionSnapshot(await agents.journal.read(session.id)).busy) conflicts.push(session.id)
+    } catch (error) {
+      if (!isMissingSessionError(error)) throw error
+    }
+  }
+  return conflicts
+}
+
 async function checkActive(agents: Agents, claim: Claim, options: Options): Promise<void> {
   const { directoryWorkspace, sessionId, locks } = claim
   if (directoryWorkspace && !options.allowConcurrentDirectory) {
-    const conflicts: string[] = []
-    for (const session of await agents.journal.list()) {
-      if (session.workspaceId !== directoryWorkspace || session.context !== "directory" || session.superAgent
-        || session.archiveState === "archived" || session.lifecycle === "deleting" || session.id === sessionId) continue
-      try {
-        if (summarizeSessionSnapshot(await agents.journal.read(session.id)).busy) conflicts.push(session.id)
-      } catch (error) {
-        if (!isMissingSessionError(error)) throw error
-      }
-    }
+    const conflicts = await findBusyDirectoryConflicts(agents, directoryWorkspace, sessionId)
     if (conflicts.length) throw directoryConflict(directoryWorkspace, conflicts.join(", "))
   }
   if (locks.length && !options.forceResourceLock) {
@@ -99,18 +125,25 @@ export async function withDispatchReservation<T>(
     pending = new Map()
     admissions.set(agents, pending)
   }
-  // Serialize only duplicate request IDs. Each caller still replays its own
-  // parameters and actor through the daemon's normal command validation.
+  // Serialize only duplicate request IDs. Re-check after each waiter so two
+  // duplicates cannot both observe a free slot.
   while (pending.has(submitId)) await pending.get(submitId)!.done
   let finish!: () => void
+  // Claim the submitId slot before any await so concurrent duplicates cannot
+  // both pass the wait. Leave claim unset until after the receipt check so a
+  // replay does not advertise locks, and a peer holding them cannot block it.
   const entry: Admission = { done: new Promise<void>(resolve => { finish = resolve }) }
   pending.set(submitId, entry)
   try {
-    // A create receipt alone cannot prove that its first input was accepted.
     if (await agents.journal.command(submitId)) return await deliver(true)
-    const claim = await destinationClaim(agents, target, options.resourceLocks ?? [])
-    // No await between testing all dimensions and publishing the whole claim.
-    checkPending(pending, claim, options)
+    const locks = options.resourceLocks ?? []
+    // Publish directory (create) and locks before any further await so peers
+    // cannot slip through enrichment / busy scans.
+    entry.claim = provisionalClaim(target, locks)
+    checkPending(pending, submitId, entry.claim, options)
+    const claim = await enrichClaim(agents, target, entry.claim)
+    // No await between testing all dimensions and publishing the enriched claim.
+    checkPending(pending, submitId, claim, options)
     entry.claim = claim
     await checkActive(agents, claim, options)
     return await deliver(false)

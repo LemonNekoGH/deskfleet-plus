@@ -359,6 +359,75 @@ test("Owner Agent surfaces share SessionWorkspaceView mobile chrome for workspac
   expect(wrapper.get('[data-mobile-view="chat"]').attributes("aria-hidden")).toBe("false")
 })
 
+test("Escape returns from a companion tab to the default chat view before leaving the session", async () => {
+  const localPinia = createPinia()
+  const view = mount(MobileWindowManager, {
+    attachTo: document.body,
+    props: {
+      headerId: "mobile-header",
+      windows: [
+        { id: "chat", title: "Chat" },
+        { id: "changes", title: "Changes" },
+      ],
+      actions: [],
+      defaultActiveId: "chat",
+      onCloseWindow: () => {},
+    },
+    slots: {
+      "panel-chat": "<div data-panel-chat>Chat</div>",
+      "panel-changes": "<div data-panel-changes>Changes</div>",
+    },
+    global: { plugins: [localPinia, router, i18n], provide: { [platformClientKey as symbol]: { platform: "android", mobile: true } } },
+  })
+  await flushPromises()
+  expect(view.get("[data-mobile-windows]").attributes("data-mobile-default-view")).toBe("chat")
+  expect(view.get("[data-mobile-windows]").attributes("data-mobile-active-view")).toBe("chat")
+  ;(view.vm as { focus(id: string): boolean }).focus("changes")
+  await flushPromises()
+  expect(view.get("[data-mobile-windows]").attributes("data-mobile-active-view")).toBe("changes")
+  await view.get("[data-mobile-windows]").trigger("keydown.esc")
+  await flushPromises()
+  expect(view.get("[data-mobile-windows]").attributes("data-mobile-active-view")).toBe("chat")
+  view.unmount()
+  disposePinia(localPinia)
+})
+
+test("pager page changes and overview open blur a focused field so the soft keyboard can close", async () => {
+  const localPinia = createPinia()
+  const view = mount(MobileWindowManager, {
+    attachTo: document.body,
+    props: {
+      headerId: "mobile-header",
+      windows: [{ id: "chat", title: "Chat" }, { id: "changes", title: "Changes" }],
+      actions: [],
+      defaultActiveId: "chat",
+      onCloseWindow: () => {},
+    },
+    slots: {
+      "panel-chat": '<input data-chat-input />',
+      "panel-changes": '<input data-changes-input />',
+    },
+    global: { plugins: [localPinia, router, i18n] },
+  })
+  await flushPromises()
+  const input = view.get("[data-chat-input]").element as HTMLInputElement
+  input.focus()
+  expect(document.activeElement).toBe(input)
+  expect((view.vm as unknown as { focus: (id: string) => boolean }).focus("changes")).toBe(true)
+  await flushPromises()
+  expect(document.activeElement).not.toBe(input)
+
+  const changesInput = view.get("[data-changes-input]").element as HTMLInputElement
+  changesInput.focus()
+  expect(document.activeElement).toBe(changesInput)
+  await view.get("[data-open-overview]").trigger("click")
+  await flushPromises()
+  expect(document.activeElement).not.toBe(changesInput)
+
+  view.unmount()
+  disposePinia(localPinia)
+})
+
 test("compact chromeless window exposes Back + Home controls when route diverges", async () => {
   const initialPath = "/sessions/30?window=chromeless&machine=local-daemon"
   window.location.hash = `#${initialPath}`
